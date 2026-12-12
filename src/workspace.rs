@@ -1,5 +1,5 @@
+use crate::prism::{Action, Edit};
 use std::collections::HashSet;
-use std::ffi::OsString;
 
 use eframe::egui::{self, *};
 
@@ -14,6 +14,7 @@ pub struct Workspace {
     sort: Sort,
     selected: Option<String>,
     checked: HashSet<String>,
+    bar: crate::bulk::Bar,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -44,6 +45,16 @@ enum Sort {
 }
 
 impl Workspace {
+    pub fn refresh(&mut self, project: &Project, edited: bool) {
+        self.bar.cancel_confirmation();
+        if edited {
+            self.checked.clear();
+        } else {
+            let paths: HashSet<_> = project.files.iter().map(|f| f.path.as_str()).collect();
+            self.checked.retain(|p| paths.contains(p.as_str()));
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -51,7 +62,7 @@ impl Workspace {
         project: &Project,
         diagnostics: bool,
         can_edit: bool,
-    ) -> Option<OsString> {
+    ) -> Option<Edit> {
         ui.heading(egui::RichText::new(&project.name).size(27.0));
         ui.horizontal_wrapped(|ui| {
             if let Some(version) = &project.minecraft {
@@ -74,6 +85,11 @@ impl Workspace {
             return None;
         }
 
+        let anchor = ui.max_rect().center_bottom() - vec2(0., 4.);
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.checked.clear();
+            self.bar.cancel_confirmation();
+        }
         self.toolbar(ui, text);
         if project.prism_game.is_some() && cfg!(windows) {
             ui.weak(text.prism_edit_hint);
@@ -82,7 +98,9 @@ impl Workspace {
 
         if project.files.is_empty() {
             ui.weak(text.empty);
-            return None;
+            return self
+                .bar
+                .show(ui.ctx(), anchor, text, project, &mut self.checked, can_edit);
         }
         let query = self.search.trim().to_lowercase();
         let mut files: Vec<_> = project
@@ -102,7 +120,9 @@ impl Workspace {
         }
         if files.is_empty() {
             ui.weak(text.no_matches);
-            return None;
+            return self
+                .bar
+                .show(ui.ctx(), anchor, text, project, &mut self.checked, can_edit);
         }
 
         if let Some(key) = &self.selected
@@ -175,22 +195,34 @@ impl Workspace {
                 ScrollArea::vertical()
                     .id_salt("file_rows")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 44., files.len(), |ui, range| {
-                        for index in range {
-                            let file = files[index];
-                            let (row, _) = ui.allocate_exact_size(vec2(width, 44.), Sense::hover());
-                            if ui
-                                .push_id(&file.path, |ui| {
-                                    self.row(ui, text, file, &columns, row, can_edit)
-                                })
-                                .inner
-                            {
-                                toggle = file.editable_mod.clone();
+                    .show_rows(
+                        ui,
+                        44.,
+                        files.len() + if self.checked.is_empty() { 0 } else { 2 },
+                        |ui, range| {
+                            for index in range.take_while(|i| *i < files.len()) {
+                                let file = files[index];
+                                let (row, _) =
+                                    ui.allocate_exact_size(vec2(width, 44.), Sense::hover());
+                                if ui
+                                    .push_id(&file.path, |ui| {
+                                        self.row(ui, text, file, &columns, row, can_edit)
+                                    })
+                                    .inner
+                                {
+                                    toggle = Some(Edit {
+                                        action: Action::SetEnabled(file.enabled == Some(false)),
+                                        paths: vec![file.path.clone()],
+                                    });
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
             });
-        toggle
+        toggle.or_else(|| {
+            self.bar
+                .show(ui.ctx(), anchor, text, project, &mut self.checked, can_edit)
+        })
     }
 
     fn toolbar(&mut self, ui: &mut Ui, text: &Text) {
@@ -359,13 +391,7 @@ impl Workspace {
         cell(ui, col(6), &format_size(file.bytes), 13., muted);
         divider(ui, row);
         if let Some(enabled) = file.enabled {
-            return switch(
-                ui,
-                col(7),
-                enabled,
-                can_edit && file.editable_mod.is_some(),
-                text,
-            );
+            return switch(ui, col(7), enabled, can_edit && file.editable, text);
         }
         cell(ui, col(7), "—", 13., muted);
         false
@@ -626,7 +652,7 @@ mod tests {
                     path: format!("mods/Test{i:03}.jar"),
                     bytes: 1024,
                     mods: vec![],
-                    editable_mod: None,
+                    editable: false,
                     enabled: Some(true),
                     index: None,
                     catalog: Some("Modrinth"),
@@ -700,6 +726,122 @@ mod tests {
         click(&mut workspace);
         assert!(workspace.checked.is_empty());
         assert!(workspace.selected.is_none());
+    }
+
+    #[test]
+    fn bulk_bar_actions_and_dismissal() {
+        for language in [Language::Russian, Language::English] {
+            let ctx = Context::default();
+            crate::design::apply_theme(&ctx, false);
+            let mut project = sample_project();
+            project.prism_game = Some("test".into());
+            for file in &mut project.files {
+                file.editable = true;
+            }
+            let mut workspace = Workspace::default();
+            workspace
+                .checked
+                .extend(project.files.iter().map(|f| f.path.clone()));
+            let text = language.text();
+            let frame = |ws: &mut Workspace, events: Vec<Event>| {
+                let mut edit = None;
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(930., 500.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default()
+                            .frame(Frame::new().inner_margin(20))
+                            .show(ctx, |ui| {
+                                edit = ws.show(ui, text, &project, false, true);
+                            });
+                    },
+                );
+                (output, edit)
+            };
+            let click = |ws: &mut Workspace, pos: Pos2| {
+                let mut action = None;
+                for pressed in [true, false] {
+                    let (_, edit) = frame(
+                        ws,
+                        vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    action = action.or(edit);
+                }
+                action
+            };
+            for _ in 0..15 {
+                frame(&mut workspace, vec![]);
+            }
+            let (output, _) = frame(&mut workspace, vec![]);
+            let rect = ctx
+                .memory(|m| m.area_rect(Id::new("bulk_actions")))
+                .unwrap();
+            assert!(
+                (rect.center().x - 465.).abs() <= 1. && (rect.bottom() - 476.).abs() <= 1.,
+                "{rect:?}"
+            );
+            let pos = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let edit = click(&mut workspace, pos(text.disable)).unwrap();
+            assert!(edit.action == Action::SetEnabled(false));
+            assert_eq!(edit.paths.len(), 200);
+            assert!(click(&mut workspace, pos(text.delete)).is_none());
+            for _ in 0..10 {
+                frame(&mut workspace, vec![]);
+            }
+            let (dialog, _) = frame(&mut workspace, vec![]);
+            let confirm = dialog
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == text.delete && t.pos.y < rect.top() => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("confirmation dialog");
+            let deletion = click(&mut workspace, confirm).expect("confirmed delete");
+            assert!(deletion.action == Action::Delete);
+            assert_eq!(deletion.paths.len(), 200);
+            frame(
+                &mut workspace,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert!(workspace.checked.is_empty());
+            workspace.checked.insert(project.files[0].path.clone());
+            for _ in 0..15 {
+                frame(&mut workspace, vec![]);
+            }
+            click(&mut workspace, pos("×"));
+            assert!(workspace.checked.is_empty());
+        }
     }
 
     #[test]

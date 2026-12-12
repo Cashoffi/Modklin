@@ -148,44 +148,114 @@ pub fn mod_index(game: &Path) -> BTreeMap<String, IndexedMod> {
         .collect()
 }
 
-pub fn mod_enabled(name: &OsStr) -> Option<bool> {
-    let path = Path::new(name);
-    let extension = path.extension()?.to_str()?;
-    if extension.eq_ignore_ascii_case("jar") {
-        Some(true)
-    } else if extension == "disabled"
-        && Path::new(path.file_stem()?)
-            .extension()?
-            .to_str()?
-            .eq_ignore_ascii_case("jar")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub fn toggle_mod(game: &Path, name: &OsStr) -> io::Result<()> {
-    let mut components = Path::new(name).components();
-    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    let enabled = mod_enabled(name).ok_or(io::ErrorKind::InvalidInput)?;
-    let folder = game.join("mods").canonicalize()?;
-    let from = folder.join(name);
-    if !from.symlink_metadata()?.file_type().is_file() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
-    }
-    let to = if enabled {
-        let mut disabled = name.to_owned();
-        disabled.push(".disabled");
-        folder.join(disabled)
-    } else {
-        from.with_extension("")
+pub fn file_enabled(folder: &str, name: &OsStr) -> Option<bool> {
+    let extension = match folder {
+        "mods" => "jar",
+        "resourcepacks" | "shaderpacks" => "zip",
+        _ => return None,
     };
-    rename_without_replacing(&from, &to)
+    let path = Path::new(name);
+    let enabled = path.extension()? != "disabled";
+    let base = if enabled {
+        path
+    } else {
+        Path::new(path.file_stem()?)
+    };
+    base.extension()?
+        .to_str()?
+        .eq_ignore_ascii_case(extension)
+        .then_some(enabled)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    SetEnabled(bool),
+    Delete,
+}
+
+pub struct Edit {
+    pub action: Action,
+    pub paths: Vec<String>,
+}
+
+fn checked_folder(path: &Path) -> io::Result<()> {
+    if !path.symlink_metadata()?.file_type().is_dir() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
+}
+
+fn trash_folder(game: &Path) -> io::Result<PathBuf> {
+    let trash = game.join(".modklin-trash");
+    match fs::create_dir(&trash) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => checked_folder(&trash)?,
+        Err(e) => return Err(e),
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let batch = trash.join(stamp.to_string());
+    fs::create_dir(&batch)?;
+    Ok(batch)
+}
+
+pub fn apply(game: &Path, edit: &Edit) -> io::Result<()> {
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut trash = None;
+    for relative in &edit.paths {
+        let (folder, name) = relative
+            .split_once('/')
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if name.contains(['/', '\\', ':', '\0'])
+            || !matches!(
+                Path::new(name).components().next(),
+                Some(Component::Normal(_))
+            )
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let enabled = file_enabled(folder, OsStr::new(name)).ok_or(io::ErrorKind::InvalidInput)?;
+        let dir = game.join(folder);
+        checked_folder(&dir)?;
+        let from = dir.join(name);
+        if !from.symlink_metadata()?.file_type().is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let to = match edit.action {
+            Action::SetEnabled(target) if target == enabled => continue,
+            Action::SetEnabled(true) => from.with_extension(""),
+            Action::SetEnabled(false) => dir.join(format!("{name}.disabled")),
+            Action::Delete => {
+                if trash.is_none() {
+                    trash = Some(trash_folder(game)?);
+                }
+                let target = trash.as_ref().unwrap().join(folder);
+                fs::create_dir_all(&target)?;
+                checked_folder(&target)?;
+                target.join(name)
+            }
+        };
+        if to.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        moves.push((from, to));
+    }
+    // Check the whole batch before writing. Never overwrite a concurrent change.
+    for (index, (from, to)) in moves.iter().enumerate() {
+        if let Err(error) = rename_without_replacing(from, to) {
+            let mut failure = error;
+            for (original, moved) in moves[..index].iter().rev() {
+                if let Err(err) = rename_without_replacing(moved, original) {
+                    failure = err;
+                }
+            }
+            return Err(failure);
+        }
+    }
+    Ok(())
+}
 #[cfg(windows)]
 fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -203,4 +273,55 @@ fn rename_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(not(windows))]
 fn rename_without_replacing(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn batch_checks_conflicts_and_preserves_deleted_files() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let paths = [
+            "mods/Test.jar",
+            "resourcepacks/Texture.zip",
+            "shaderpacks/Sky.zip",
+        ];
+        for name in paths {
+            let path = root.join(name);
+            fs::create_dir(path.parent().unwrap())?;
+            fs::write(path, name)?;
+        }
+        let mut edit = Edit {
+            action: Action::SetEnabled(false),
+            paths: paths.map(String::from).to_vec(),
+        };
+        let conflict = root.join("shaderpacks/Sky.zip.disabled");
+        fs::write(&conflict, b"collision")?;
+        assert!(apply(root, &edit).is_err());
+        assert_eq!(fs::read(&conflict)?, b"collision");
+        assert!(paths.iter().all(|p| root.join(p).exists()));
+        fs::remove_file(conflict)?;
+        apply(root, &edit)?;
+        let disabled = crate::project::open(root.to_owned())?;
+        assert_eq!(disabled.files.len(), 3);
+        assert!(disabled.files.iter().all(|f| f.enabled == Some(false)));
+        edit.paths = disabled.files.into_iter().map(|f| f.path).collect();
+        edit.action = Action::SetEnabled(true);
+        apply(root, &edit)?;
+        edit.paths = paths.map(String::from).to_vec();
+        apply(root, &edit)?;
+        edit.action = Action::Delete;
+        apply(root, &edit)?;
+        let batch = fs::read_dir(root.join(".modklin-trash"))?
+            .next()
+            .unwrap()?
+            .path();
+        for path in paths {
+            assert!(!root.join(path).exists());
+            rename_without_replacing(&batch.join(path), &root.join(path))?;
+            assert_eq!(fs::read_to_string(root.join(path))?, path);
+        }
+        Ok(())
+    }
 }

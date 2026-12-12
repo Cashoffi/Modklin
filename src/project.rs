@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -26,7 +25,7 @@ pub struct ProjectFile {
     pub path: String,
     pub bytes: u64,
     pub mods: Vec<neoforge::Mod>,
-    pub editable_mod: Option<OsString>,
+    pub editable: bool,
     pub enabled: Option<bool>,
     pub index: Option<prism::IndexedMod>,
     pub catalog: Option<&'static str>,
@@ -136,8 +135,8 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
 
     for (folder, extensions) in [
         ("mods", &["jar", "disabled"][..]),
-        ("resourcepacks", &["zip"][..]),
-        ("shaderpacks", &["zip"][..]),
+        ("resourcepacks", &["zip", "disabled"][..]),
+        ("shaderpacks", &["zip", "disabled"][..]),
     ] {
         let entries = match fs::read_dir(game.join(folder)) {
             Ok(entries) => entries,
@@ -152,10 +151,11 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
                 let filename = entry.file_name();
                 let label = filename.to_string_lossy();
                 let path = format!("{folder}/{label}");
-                let enabled = (folder == "mods")
-                    .then(|| prism::mod_enabled(&filename))
-                    .flatten();
-                let index = if enabled.is_some() {
+                let Some(active) = prism::file_enabled(folder, &filename) else {
+                    continue;
+                };
+                let enabled = Some(active);
+                let index = if folder == "mods" {
                     mod_index
                         .as_ref()
                         .and_then(|index| {
@@ -165,7 +165,7 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
                 } else {
                     None
                 };
-                let mods = if let Some(active) = enabled {
+                let mods = if folder == "mods" {
                     match neoforge::read(&disk_path) {
                         Ok(Metadata {
                             mods,
@@ -198,8 +198,7 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
                     path,
                     bytes: metadata.len(),
                     mods,
-                    editable_mod: (cfg!(windows) && instance.is_some() && enabled.is_some())
-                        .then_some(filename),
+                    editable: cfg!(windows) && instance.is_some() && filename.to_str().is_some(),
                     enabled,
                     catalog: index.as_ref().and_then(prism::IndexedMod::source),
                     index,
@@ -307,7 +306,7 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
             path: file.path,
             bytes: file.file_size,
             mods: Vec::new(),
-            editable_mod: None,
+            editable: false,
             enabled: None,
             index: None,
             catalog: file.downloads.iter().find_map(|url| {
@@ -377,7 +376,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn toggles_prism_mod_without_replacing_existing_file() -> io::Result<()> {
-        use std::ffi::OsStr;
+        let change = |game: &Path, name: &str| {
+            prism::apply(
+                game,
+                &prism::Edit {
+                    action: prism::Action::SetEnabled(name.ends_with(".disabled")),
+                    paths: vec![format!("mods/{name}")],
+                },
+            )
+        };
 
         let directory = tempfile::tempdir()?;
         let game = directory.path();
@@ -387,18 +394,18 @@ mod tests {
         let disabled = mods.join("Мод.JAR.disabled");
         fs::write(&enabled, b"enabled")?;
         fs::write(&disabled, b"another file")?;
-        assert!(prism::toggle_mod(game, OsStr::new("Мод.JAR")).is_err());
+        assert!(change(game, "Мод.JAR").is_err());
         assert_eq!(fs::read(&enabled)?, b"enabled");
         assert_eq!(fs::read(&disabled)?, b"another file");
         fs::remove_file(&disabled)?;
 
-        prism::toggle_mod(game, OsStr::new("Мод.JAR"))?;
+        change(game, "Мод.JAR")?;
         assert!(!enabled.exists());
         assert_eq!(fs::read(&disabled)?, b"enabled");
-        prism::toggle_mod(game, OsStr::new("Мод.JAR.disabled"))?;
+        change(game, "Мод.JAR.disabled")?;
         assert!(!disabled.exists());
         assert_eq!(fs::read(&enabled)?, b"enabled");
-        assert!(prism::toggle_mod(game, OsStr::new("../Мод.JAR")).is_err());
+        assert!(change(game, "../Мод.JAR").is_err());
         Ok(())
     }
 

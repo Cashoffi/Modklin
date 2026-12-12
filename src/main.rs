@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod bulk;
 mod design;
 mod folder_snapshot;
 mod home;
@@ -9,7 +10,6 @@ mod prism;
 mod project;
 mod workspace;
 
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -120,14 +120,22 @@ impl Modklin {
         });
     }
 
-    fn toggle_mod(&mut self, context: &egui::Context, name: OsString) {
+    fn edit_files(&mut self, context: &egui::Context, edit: prism::Edit) {
         let Some(project) = &self.project else { return };
         let Some(game) = project.prism_game.clone() else {
             return;
         };
         let source = project.source.clone();
+        let Some(snapshot) = project.snapshot.clone() else {
+            return;
+        };
         self.start_task(context, false, move || {
-            prism::toggle_mod(&game, &name).map_err(OpenError::Edit)?;
+            if folder_snapshot::Snapshot::capture(&source, &game).map_err(OpenError::Edit)?
+                != *snapshot
+            {
+                return Err(OpenError::Edit(io::ErrorKind::Interrupted.into()));
+            }
+            prism::apply(&game, &edit).map_err(OpenError::Edit)?;
             project::open(source).map(Some).map_err(OpenError::Refresh)
         });
     }
@@ -193,6 +201,8 @@ impl Modklin {
                     .is_none_or(|current| current.source != project.source);
                 if changed_project {
                     self.workspace = workspace::Workspace::default();
+                } else {
+                    self.workspace.refresh(&project, !watch);
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);
@@ -423,7 +433,7 @@ impl eframe::App for Modklin {
                     }
                     Page::Files | Page::Diagnostics => {
                         if let Some(project) = &self.project
-                            && let Some(name) = self.workspace.show(
+                            && let Some(edit) = self.workspace.show(
                                 ui,
                                 text,
                                 project,
@@ -431,7 +441,7 @@ impl eframe::App for Modklin {
                                 self.pending.is_none(),
                             )
                         {
-                            self.toggle_mod(context, name);
+                            self.edit_files(context, edit);
                         }
                     }
                 }
