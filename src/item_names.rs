@@ -76,6 +76,7 @@ impl Languages {
             if key.len() <= 350
                 && (key.starts_with("item.")
                     || key.starts_with("block.")
+                    || key.starts_with("entity.")
                     || key.starts_with("tag."))
                 && let Value::String(label) = value
                 && !label.is_empty()
@@ -100,7 +101,25 @@ impl Languages {
             Kind::Item => vec![format!("item.{suffix}"), format!("block.{suffix}")],
             Kind::Block => vec![format!("block.{suffix}"), format!("item.{suffix}")],
             Kind::Tag => vec![format!("tag.{}.{suffix}", registry.unwrap_or("item"))],
-            Kind::Recipe | Kind::LootTable => return Names::default(),
+            Kind::Recipe => return Names::default(),
+            Kind::LootTable => {
+                if let Some(rest) = path.strip_prefix("entities/") {
+                    let full = format!("entity.{namespace}.{}", rest.replace('/', "."));
+                    if let Some((base, _)) = rest.split_once('/') {
+                        vec![full, format!("entity.{namespace}.{base}")]
+                    } else {
+                        vec![full]
+                    }
+                } else if let Some(rest) = path.strip_prefix("blocks/") {
+                    let dot = rest.replace('/', ".");
+                    vec![
+                        format!("block.{namespace}.{dot}"),
+                        format!("item.{namespace}.{dot}"),
+                    ]
+                } else {
+                    return Names::default();
+                }
+            }
         };
         let find = |dictionary: &BTreeMap<String, String>| {
             keys.iter()

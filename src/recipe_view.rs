@@ -234,7 +234,22 @@ pub(crate) fn recipe_result_row(
     icon: Option<&TextureHandle>,
     selected: bool,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+    item_pick_row(ui, t, entry, files, icon, selected, 27., 40.)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn item_pick_row(
+    ui: &mut Ui,
+    t: &Text,
+    entry: &Entry,
+    files: &[ProjectFile],
+    icon: Option<&TextureHandle>,
+    selected: bool,
+    icon_size: f32,
+    row_height: f32,
+) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
     let name = entry.display_name(t.russian);
     let mod_name = source_label(files, &entry.source);
     let subtitle = format!("{}, {mod_name}", entry.id);
@@ -252,12 +267,16 @@ pub(crate) fn recipe_result_row(
     }
     if selected || response.has_focus() {
         painter.rect_filled(
-            Rect::from_min_size(rect.left_top() + vec2(0., 5.), vec2(2., 30.)),
+            Rect::from_min_size(rect.left_top() + vec2(0., 5.), vec2(2., row_height - 10.)),
             1,
             crate::design::ACCENT,
         );
     }
-    let marker = Rect::from_center_size(pos2(rect.left() + 20., rect.center().y), Vec2::splat(27.));
+    let left_pad = icon_size + 14.;
+    let marker = Rect::from_center_size(
+        pos2(rect.left() + 6. + icon_size * 0.5, rect.center().y),
+        Vec2::splat(icon_size),
+    );
     if let Some(icon) = icon {
         painter.image(
             icon.id(),
@@ -278,20 +297,20 @@ pub(crate) fn recipe_result_row(
         }
     }
     for (value, size, color, y) in [
-        (name, 13., ui.visuals().text_color(), rect.top() + 4.),
+        (name, 13.5, ui.visuals().text_color(), rect.top() + 5.),
         (
             subtitle.as_str(),
             11.,
             ui.visuals().weak_text_color(),
-            rect.top() + 22.,
+            rect.top() + row_height * 0.54,
         ),
     ] {
         let mut job =
             text::LayoutJob::simple_singleline(value.to_owned(), FontId::proportional(size), color);
-        job.wrap.max_width = (rect.width() - 44.).max(0.);
+        job.wrap.max_width = (rect.width() - left_pad - 6.).max(0.);
         job.wrap.max_rows = 1;
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        painter.galley(pos2(rect.left() + 38., y), galley, color);
+        painter.galley(pos2(rect.left() + left_pad, y), galley, color);
     }
     response.on_hover_text(format!("{name}\n{}\n{}", entry.id, entry.source))
 }

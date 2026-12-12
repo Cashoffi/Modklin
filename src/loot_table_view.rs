@@ -4,7 +4,7 @@ use crate::{
     loot_tables::{self, Category, EntryKind, SaveMode},
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::{recipe_result_row, source_label},
+    recipe_view::{item_pick_row, source_label},
     recipes::valid_id,
     registry::{self, Entry, Kind as ResourceKind, Registry},
 };
@@ -242,8 +242,8 @@ impl LootTableView {
         let mode = loot_tables::save_mode(project);
 
         let area = ctx.content_rect();
-        let width = (area.width() - 32.).min(1080.);
-        let height = (area.height() - 36.).min(760.);
+        let width = (area.width() - 32.).min(1380.);
+        let height = (area.height() - 36.).min(880.);
         let frame = Frame::popup(&ctx.style())
             .inner_margin(16)
             .corner_radius(10);
@@ -274,9 +274,10 @@ impl LootTableView {
                     ui.set_max_height(body_height);
                     let wide = ui.available_width() >= 820.;
                     if wide {
-                        let left_w = 236.;
-                        let right_w = 248.;
-                        let center_w = (ui.available_width() - left_w - right_w - 24.).max(260.);
+                        let avail = ui.available_width();
+                        let left_w = (avail * 0.24).clamp(245., 310.);
+                        let right_w = (avail * 0.26).clamp(260., 335.);
+                        let center_w = (avail - left_w - right_w - 24.).max(300.);
                         ui.horizontal_top(|ui| {
                             ui.allocate_ui_with_layout(
                                 vec2(left_w, body_height),
@@ -286,6 +287,7 @@ impl LootTableView {
                                     self.show_table_list(
                                         ui,
                                         t,
+                                        project,
                                         root.clone(),
                                         registry,
                                         &assets,
@@ -332,7 +334,15 @@ impl LootTableView {
                             .id_salt("loot_dialog_narrow")
                             .max_height(body_height)
                             .show(ui, |ui| {
-                                self.show_table_list(ui, t, root.clone(), registry, &assets, 180.);
+                                self.show_table_list(
+                                    ui,
+                                    t,
+                                    project,
+                                    root.clone(),
+                                    registry,
+                                    &assets,
+                                    180.,
+                                );
                                 ui.separator();
                                 self.show_editor(
                                     ui,
@@ -441,10 +451,12 @@ impl LootTableView {
         action
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_table_list(
         &mut self,
         ui: &mut Ui,
         t: &Text,
+        project: &Project,
         root: Option<PathBuf>,
         registry: Option<&Registry>,
         assets: &Source,
@@ -467,29 +479,44 @@ impl LootTableView {
                 ui.selectable_value(&mut self.category, cat, label);
             }
         });
-        let needle = self.table_query.trim().to_ascii_lowercase();
-        let mut combined: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let needle = crate::item_names::normalize(&self.table_query);
+        let mut combined: BTreeMap<String, Option<&Entry>> = BTreeMap::new();
         if let Some(registry) = registry {
             for entry in &registry.entries {
                 if entry.kind == ResourceKind::LootTable {
-                    combined.insert(entry.id.clone(), Some(entry.source.to_string()));
+                    combined.insert(entry.id.clone(), Some(entry));
                 }
             }
         }
         for id in self.overrides.keys() {
             combined.entry(id.clone()).or_insert(None);
         }
-        let rows: Vec<_> = combined
+        let mut rows: Vec<(u8, String, Option<&Entry>)> = combined
             .into_iter()
-            .filter(|(id, _)| {
-                let is_edited = self.overrides.contains_key(id);
+            .filter_map(|(id, entry)| {
+                let is_edited = self.overrides.contains_key(&id);
                 let cat_ok = match self.category {
                     Category::Edited => is_edited,
-                    other => loot_tables::classify(id) == other,
+                    other => loot_tables::classify(&id) == other,
                 };
-                cat_ok && (needle.is_empty() || id.contains(&needle))
+                if !cat_ok {
+                    return None;
+                }
+                let score = if needle.is_empty() {
+                    0
+                } else if let Some(entry) = entry {
+                    entry.search_score(&needle)?
+                } else if id.to_ascii_lowercase().contains(&needle) {
+                    2
+                } else {
+                    return None;
+                };
+                Some((score, id, entry))
             })
             .collect();
+        if !needle.is_empty() {
+            rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
         let list_height = (max_height - 102.).max(90.);
         if rows.is_empty() {
             ui.weak(t.no_matches);
@@ -498,23 +525,35 @@ impl LootTableView {
         ScrollArea::vertical()
             .id_salt(("loot_table_rows", self.category, &needle))
             .max_height(list_height)
-            .show_rows(ui, 24., rows.len(), |ui, range| {
+            .show_rows(ui, 42., rows.len(), |ui, range| {
                 for index in range {
-                    let (id, source) = &rows[index];
+                    let (_, id, entry) = &rows[index];
                     let selected = self.selected_id.as_ref() == Some(id);
                     let display = loot_tables::display_id(id);
                     let edited = self.overrides.contains_key(id);
-                    let caption = if edited {
-                        format!("● {display}")
-                    } else {
-                        display.to_owned()
+                    let loc_name = entry
+                        .map(|e| e.display_name(t.russian))
+                        .filter(|name| *name != id && *name != display);
+                    let title = match loc_name {
+                        Some(name) if edited => format!("● {name}"),
+                        Some(name) => name.to_owned(),
+                        None if edited => format!("● {display}"),
+                        None => display.to_owned(),
                     };
-                    let btn = Button::selectable(selected, caption).truncate();
-                    let resp = ui
-                        .add_sized(vec2(ui.available_width(), 22.), btn)
-                        .on_hover_text(id);
+                    let subtitle = match entry {
+                        Some(entry) => {
+                            let mod_name = source_label(&project.files, &entry.source);
+                            if loc_name.is_some() {
+                                format!("{display}, {mod_name}")
+                            } else {
+                                format!("{id}, {mod_name}")
+                            }
+                        }
+                        None => id.clone(),
+                    };
+                    let resp = table_pick_row(ui, id, &title, &subtitle, selected);
                     if resp.clicked() {
-                        clicked_row = Some((id.clone(), source.clone()));
+                        clicked_row = Some((id.clone(), entry.map(|e| e.source.to_string())));
                     }
                 }
             });
@@ -649,21 +688,25 @@ impl LootTableView {
                                 {
                                     self.selected_pool = pool_idx;
                                 }
-                                ui.weak(t.lt_rolls);
+                                ui.weak(t.lt_rolls).on_hover_text(t.lt_rolls_hint);
                                 let mut rmin = pool.rolls_min;
                                 let mut rmax = pool.rolls_max;
                                 let mut rolls_changed = false;
-                                rolls_changed |=
-                                    ui.add(DragValue::new(&mut rmin).range(0..=1000)).changed();
+                                rolls_changed |= ui
+                                    .add(DragValue::new(&mut rmin).range(0..=1000))
+                                    .on_hover_text(t.lt_rolls_hint)
+                                    .changed();
                                 ui.weak("–");
-                                rolls_changed |=
-                                    ui.add(DragValue::new(&mut rmax).range(0..=1000)).changed();
+                                rolls_changed |= ui
+                                    .add(DragValue::new(&mut rmax).range(0..=1000))
+                                    .on_hover_text(t.lt_rolls_hint)
+                                    .changed();
                                 if rolls_changed {
                                     changed |= loot_tables::set_pool_rolls(
                                         &mut value, pool_idx, rmin, rmax,
                                     );
                                 }
-                                ui.weak(t.lt_chance);
+                                ui.weak(t.lt_chance).on_hover_text(t.lt_chance_hint);
                                 let mut chance = pool.chance_pct;
                                 if ui
                                     .add(
@@ -672,6 +715,7 @@ impl LootTableView {
                                             .speed(0.5)
                                             .fixed_decimals(0),
                                     )
+                                    .on_hover_text(t.lt_chance_hint)
                                     .changed()
                                 {
                                     changed |=
@@ -687,74 +731,132 @@ impl LootTableView {
                                     }
                                 });
                             });
-                            ui.add_space(4.);
+                            ui.add_space(6.);
                             for (entry_idx, entry) in pool.entries.iter().enumerate() {
                                 ui.push_id((pool_idx, entry_idx), |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        let (label_text, icon_id) = match &entry.kind {
-                                            EntryKind::Item(id) => {
-                                                visible_items.push(id.clone());
-                                                let name = registry
-                                                    .and_then(|reg| find_resource(reg, id))
-                                                    .map_or(id.as_str(), |e| {
-                                                        e.display_name(t.russian)
-                                                    });
-                                                (name.to_owned(), Some(id.as_str()))
-                                            }
-                                            EntryKind::Tag(tag) => (format!("#{tag}"), None),
-                                            EntryKind::Empty => (t.lt_empty_entry.to_owned(), None),
-                                            EntryKind::Other(kind) => (kind.clone(), None),
-                                        };
-                                        if let Some(id) = icon_id
-                                            && let Some(Some(tex)) = self.textures.get(id)
-                                        {
-                                            ui.add(Image::new((tex.id(), vec2(20., 20.))));
+                                    let (label_text, sub_text, icon_id, is_tag) = match &entry.kind
+                                    {
+                                        EntryKind::Item(id) => {
+                                            visible_items.push(id.clone());
+                                            let name = registry
+                                                .and_then(|reg| find_resource(reg, id))
+                                                .map_or(id.as_str(), |e| {
+                                                    e.display_name(t.russian)
+                                                });
+                                            (
+                                                name.to_owned(),
+                                                Some(id.clone()),
+                                                Some(id.as_str()),
+                                                false,
+                                            )
                                         }
-                                        ui.add(Label::new(label_text).truncate())
-                                            .on_hover_text(icon_id.unwrap_or(""));
-                                        ui.weak(t.lt_weight);
-                                        let mut weight = entry.weight;
-                                        if ui
-                                            .add(DragValue::new(&mut weight).range(1..=100_000))
-                                            .changed()
-                                        {
-                                            changed |= loot_tables::set_entry_weight(
-                                                &mut value, pool_idx, entry_idx, weight,
-                                            );
+                                        EntryKind::Tag(tag) => {
+                                            (format!("#{tag}"), None, None, true)
                                         }
-                                        if matches!(
-                                            entry.kind,
-                                            EntryKind::Item(_) | EntryKind::Tag(_)
-                                        ) {
-                                            ui.weak(t.lt_count_range);
-                                            let mut cmin = entry.count_min;
-                                            let mut cmax = entry.count_max;
-                                            let mut cc = false;
-                                            cc |= ui
-                                                .add(DragValue::new(&mut cmin).range(0..=1000))
-                                                .changed();
-                                            ui.weak("–");
-                                            cc |= ui
-                                                .add(DragValue::new(&mut cmax).range(0..=1000))
-                                                .changed();
-                                            if cc {
-                                                changed |= loot_tables::set_entry_count(
-                                                    &mut value, pool_idx, entry_idx, cmin, cmax,
+                                        EntryKind::Empty => {
+                                            (t.lt_empty_entry.to_owned(), None, None, false)
+                                        }
+                                        EntryKind::Other(kind) => (kind.clone(), None, None, false),
+                                    };
+                                    let pct = entry.weight as f64 / total_weight as f64 * 100.0;
+                                    let has_count = matches!(
+                                        entry.kind,
+                                        EntryKind::Item(_) | EntryKind::Tag(_)
+                                    );
+                                    let tex = icon_id
+                                        .and_then(|id| self.textures.get(id))
+                                        .and_then(Option::as_ref);
+                                    Frame::NONE
+                                        .fill(ui.visuals().faint_bg_color)
+                                        .corner_radius(6)
+                                        .inner_margin(vec2(8., 6.))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            let avail = ui.available_width();
+                                            let wide_row = avail >= 470.;
+                                            let controls_w = if has_count { 248. } else { 150. };
+                                            ui.horizontal(|ui| {
+                                                let info_w = if wide_row {
+                                                    (avail - controls_w - 8.).max(120.)
+                                                } else {
+                                                    avail
+                                                };
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(info_w, 34.),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.set_max_width(info_w);
+                                                        entry_icon(ui, tex, is_tag);
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 1.;
+                                                            let title_resp = ui.add(
+                                                                Label::new(
+                                                                    RichText::new(&label_text)
+                                                                        .size(13.5),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                            if let Some(sub) = &sub_text {
+                                                                title_resp.on_hover_text(sub);
+                                                                ui.add(
+                                                                    Label::new(
+                                                                        RichText::new(sub)
+                                                                            .size(11.)
+                                                                            .color(
+                                                                                ui.visuals()
+                                                                                    .weak_text_color(
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            }
+                                                        });
+                                                    },
                                                 );
+                                                if wide_row {
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                entry_controls(
+                                                                    ui,
+                                                                    t,
+                                                                    &mut value,
+                                                                    pool_idx,
+                                                                    entry_idx,
+                                                                    entry.weight,
+                                                                    entry.count_min,
+                                                                    entry.count_max,
+                                                                    pct,
+                                                                    has_count,
+                                                                    &mut changed,
+                                                                );
+                                                            });
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            if !wide_row {
+                                                ui.add_space(4.);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    entry_controls(
+                                                        ui,
+                                                        t,
+                                                        &mut value,
+                                                        pool_idx,
+                                                        entry_idx,
+                                                        entry.weight,
+                                                        entry.count_min,
+                                                        entry.count_max,
+                                                        pct,
+                                                        has_count,
+                                                        &mut changed,
+                                                    );
+                                                });
                                             }
-                                        }
-                                        let pct = entry.weight as f64 / total_weight as f64 * 100.0;
-                                        ui.weak(format!("{pct:.0}%"));
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text(t.recipe_remove)
-                                            .clicked()
-                                        {
-                                            changed |= loot_tables::remove_entry(
-                                                &mut value, pool_idx, entry_idx,
-                                            );
-                                        }
-                                    });
+                                        });
+                                    ui.add_space(3.);
                                 });
                             }
                         });
@@ -852,14 +954,15 @@ impl LootTableView {
         ScrollArea::vertical()
             .id_salt(("loot_item_picker", &needle))
             .max_height((max_height - 76.).max(80.))
-            .show_rows(ui, 40., matches.len(), |ui, range| {
+            .show_rows(ui, 46., matches.len(), |ui, range| {
                 for index in range {
                     let entry = matches[index].1;
                     visible_items.push(entry.id.clone());
                     let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
                     let clicked = ui
                         .add_enabled_ui(can_add, |ui| {
-                            recipe_result_row(ui, t, entry, &project.files, icon, false).clicked()
+                            item_pick_row(ui, t, entry, &project.files, icon, false, 32., 46.)
+                                .clicked()
                         })
                         .inner;
                     if clicked {
@@ -900,6 +1003,120 @@ fn find_resource<'a>(registry: &'a Registry, id: &str) -> Option<&'a Entry> {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn entry_controls(
+    ui: &mut Ui,
+    t: &Text,
+    value: &mut serde_json::Value,
+    pool_idx: usize,
+    entry_idx: usize,
+    mut weight: i64,
+    mut cmin: i64,
+    mut cmax: i64,
+    pct: f64,
+    has_count: bool,
+    changed: &mut bool,
+) {
+    ui.weak(t.lt_weight).on_hover_text(t.lt_weight_hint);
+    if ui
+        .add(DragValue::new(&mut weight).range(1..=100_000))
+        .on_hover_text(t.lt_weight_hint)
+        .changed()
+    {
+        *changed |= loot_tables::set_entry_weight(value, pool_idx, entry_idx, weight);
+    }
+    ui.weak(format!("({pct:.0}%)"))
+        .on_hover_text(t.lt_weight_hint);
+    if has_count {
+        ui.add_space(4.);
+        ui.weak(t.lt_count_range).on_hover_text(t.lt_count_hint);
+        let mut cc = false;
+        cc |= ui
+            .add(DragValue::new(&mut cmin).range(0..=1000))
+            .on_hover_text(t.lt_count_hint)
+            .changed();
+        ui.weak("–");
+        cc |= ui
+            .add(DragValue::new(&mut cmax).range(0..=1000))
+            .on_hover_text(t.lt_count_hint)
+            .changed();
+        if cc {
+            *changed |= loot_tables::set_entry_count(value, pool_idx, entry_idx, cmin, cmax);
+        }
+    }
+    if ui
+        .small_button("×")
+        .on_hover_text(t.recipe_remove)
+        .clicked()
+    {
+        *changed |= loot_tables::remove_entry(value, pool_idx, entry_idx);
+    }
+}
+
+fn entry_icon(ui: &mut Ui, tex: Option<&TextureHandle>, is_tag: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
+    let painter = ui.painter_at(rect);
+    if let Some(tex) = tex {
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(rect, 4, ui.visuals().extreme_bg_color);
+        if is_tag {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "#",
+                FontId::monospace(15.),
+                ui.visuals().weak_text_color(),
+            );
+        }
+    }
+}
+
+fn table_pick_row(ui: &mut Ui, id: &str, title: &str, subtitle: &str, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            true,
+            selected,
+            format!("{title} · {id}"),
+        )
+    });
+    let painter = ui.painter_at(rect);
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 6, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    if selected || response.has_focus() {
+        painter.rect_filled(
+            Rect::from_min_size(rect.left_top() + vec2(0., 5.), vec2(2., 30.)),
+            1,
+            crate::design::ACCENT,
+        );
+    }
+    for (value, size, color, y) in [
+        (title, 13.5, ui.visuals().text_color(), rect.top() + 5.),
+        (
+            subtitle,
+            11.,
+            ui.visuals().weak_text_color(),
+            rect.top() + 22.,
+        ),
+    ] {
+        let mut job =
+            text::LayoutJob::simple_singleline(value.to_owned(), FontId::proportional(size), color);
+        job.wrap.max_width = (rect.width() - 16.).max(0.);
+        job.wrap.max_rows = 1;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        painter.galley(pos2(rect.left() + 8., y), galley, color);
+    }
+    response.on_hover_text(format!("{title}\n{id}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,9 +1146,14 @@ mod tests {
         zip.start_file("assets/ecologics/items/crab_claw.json", opts)?;
         zip.write_all(b"{}")?;
         zip.start_file("assets/ecologics/lang/en_us.json", opts)?;
-        zip.write_all(br#"{"item.ecologics.crab_claw":"Crab Claw"}"#)?;
+        zip.write_all(
+            br#"{"item.ecologics.crab_claw":"Crab Claw","entity.ecologics.coconut_crab":"Coconut Crab"}"#,
+        )?;
         zip.start_file("assets/ecologics/lang/ru_ru.json", opts)?;
-        zip.write_all(r#"{"item.ecologics.crab_claw":"Клешня краба"}"#.as_bytes())?;
+        zip.write_all(
+            r#"{"item.ecologics.crab_claw":"Клешня краба","entity.ecologics.coconut_crab":"Кокосовый краб"}"#
+                .as_bytes(),
+        )?;
         zip.finish()?;
 
         let project = crate::project::open(root.into())?;
@@ -961,19 +1183,20 @@ mod tests {
                     )
                 };
                 let position = |output: &FullOutput, label: &str| {
-                    fn find(shape: &Shape, label: &str) -> Option<Pos2> {
+                    fn find(shape: &Shape, label: &str, clip: Rect) -> Option<Pos2> {
                         match shape {
                             Shape::Text(text) if text.galley.text() == label => {
-                                Some(text.pos + text.galley.size() * 0.5)
+                                let center = text.pos + text.galley.size() * 0.5;
+                                clip.contains(center).then_some(center)
                             }
-                            Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                            Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label, clip)),
                             _ => None,
                         }
                     }
                     output
                         .shapes
                         .iter()
-                        .find_map(|clipped| find(&clipped.shape, label))
+                        .find_map(|clipped| find(&clipped.shape, label, clipped.clip_rect))
                 };
                 let click = |view: &mut LootTableView, point: Pos2| {
                     for pressed in [true, false] {
@@ -992,9 +1215,19 @@ mod tests {
                     }
                 };
 
+                view.table_query = if language == Language::Russian {
+                    "краб".into()
+                } else {
+                    "crab".into()
+                };
                 frame(&mut view, vec![]);
                 let output = frame(&mut view, vec![]);
-                let row = position(&output, "ecologics:entities/coconut_crab").unwrap();
+                let expected_table = if language == Language::Russian {
+                    "Кокосовый краб"
+                } else {
+                    "Coconut Crab"
+                };
+                let row = position(&output, expected_table).unwrap();
                 click(&mut view, row);
 
                 let expected_item = if language == Language::Russian {
@@ -1006,9 +1239,7 @@ mod tests {
                 let mut loaded = false;
                 while start.elapsed() < Duration::from_secs(3) {
                     let output = frame(&mut view, vec![]);
-                    if position(&output, expected_item).is_some()
-                        && position(&output, text.lt_add_pool).is_some()
-                    {
+                    if position(&output, expected_item).is_some() {
                         loaded = true;
                         break;
                     }
@@ -1016,8 +1247,33 @@ mod tests {
                 }
                 assert!(loaded, "loot table pool and localized item should render");
 
-                let output = frame(&mut view, vec![]);
-                let add_pool = position(&output, text.lt_add_pool).unwrap();
+                let mut output = frame(&mut view, vec![]);
+                for _ in 0..8 {
+                    if position(&output, text.lt_add_pool).is_some() {
+                        break;
+                    }
+                    let target = position(&output, text.lt_mobs)
+                        .or_else(|| position(&output, expected_item))
+                        .unwrap_or(pos2(size.x * 0.5, size.y * 0.5));
+                    let _ = frame(
+                        &mut view,
+                        vec![
+                            Event::PointerMoved(target),
+                            Event::MouseWheel {
+                                unit: MouseWheelUnit::Point,
+                                delta: vec2(0., -60.),
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    output = frame(&mut view, vec![]);
+                }
+                let add_pool = position(&output, text.lt_add_pool).unwrap_or_else(|| {
+                    panic!(
+                        "lt_add_pool not visible (russian={}) at {size:?}",
+                        text.russian
+                    )
+                });
                 click(&mut view, add_pool);
                 assert!(view.dirty);
             }
