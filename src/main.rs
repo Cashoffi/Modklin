@@ -2,6 +2,7 @@
 
 mod bulk;
 mod design;
+pub mod fabric;
 mod folder_snapshot;
 mod home;
 mod locale;
