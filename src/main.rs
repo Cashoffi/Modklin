@@ -8,6 +8,7 @@ mod folder_snapshot;
 mod home;
 mod jar;
 mod locale;
+mod maven;
 mod neoforge;
 mod prism;
 mod project;

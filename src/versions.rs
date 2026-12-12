@@ -1,6 +1,6 @@
 use crate::jar::Loader;
 
-// Compare numeric releases only. Unknown syntax must never imply a mismatch.
+// The Fabric matcher currently supports numeric versions.
 fn parts(s: &str) -> Option<Vec<u64>> {
     s.split('.').map(|n| n.parse().ok()).collect()
 }
@@ -17,28 +17,7 @@ pub fn matches(loader: Loader, actual: &str, range: &str) -> Option<bool> {
         return Some(true);
     }
     match loader {
-        Loader::NeoForge => {
-            let value = parts(actual)?;
-            let inner = range.strip_prefix(['[', '('])?.strip_suffix([']', ')'])?;
-            if let Some((lo, hi)) = inner.split_once(',') {
-                let bound = |s: &str, lower: bool| -> Option<bool> {
-                    if s.trim().is_empty() {
-                        return Some(true);
-                    }
-                    let ord = compare(&value, &parts(s.trim())?);
-                    Some(if lower {
-                        ord.is_gt() || ord.is_eq() && range.starts_with('[')
-                    } else {
-                        ord.is_lt() || ord.is_eq() && range.ends_with(']')
-                    })
-                };
-                Some(bound(lo, true)? && bound(hi, false)?)
-            } else if range.starts_with('[') && range.ends_with(']') {
-                Some(compare(&value, &parts(inner.trim())?).is_eq())
-            } else {
-                None
-            }
-        }
+        Loader::NeoForge => crate::maven::matches(actual, range),
         Loader::Fabric => {
             let actual = actual.split('+').next()?;
             let mut result = Some(false);
@@ -160,7 +139,7 @@ mod tests {
             (Loader::NeoForge, "2", "[2.0,)", Some(true)),
             (Loader::NeoForge, "2", "(,2]", Some(true)),
             (Loader::NeoForge, "1.21.1", "[1.21]", Some(false)),
-            (Loader::NeoForge, "2-beta", "[1,2)", None),
+            (Loader::NeoForge, "2-beta", "[1,2)", Some(true)),
             (
                 Loader::Fabric,
                 "1.21.1+build",
