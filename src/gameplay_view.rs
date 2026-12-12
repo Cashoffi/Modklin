@@ -102,50 +102,68 @@ impl GameplayView {
             .id_salt("gameplay_cards")
             .max_height(ui.available_height())
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let width = ui.available_width();
-                let cols = if width >= 860. {
+                let content_width = ui.available_width().min(1020.);
+                ui.set_width(content_width);
+                let cols = if content_width >= 820. {
                     3
-                } else if width >= 540. {
+                } else if content_width >= 520. {
                     2
                 } else {
                     1
                 };
+                let gap = 12.;
+                let card_width =
+                    ((content_width - gap * (cols as f32 - 1.)) / cols as f32).max(160.);
                 for section in Section::ALL {
-                    ui.add_space(6.);
+                    ui.add_space(10.);
                     ui.label(
                         RichText::new(section_title(t, section))
                             .size(13.)
                             .color(ui.visuals().text_color()),
                     );
-                    ui.add_space(4.);
+                    ui.add_space(6.);
                     let features = section.features();
                     for chunk in features.chunks(cols) {
-                        if cols == 1 {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
                             for &feature in chunk {
-                                self.feature_card(ui, t, project, feature);
-                                ui.add_space(6.);
+                                ui.allocate_ui_with_layout(
+                                    vec2(card_width, 0.),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        self.feature_card(
+                                            ui,
+                                            t,
+                                            project,
+                                            feature,
+                                            card_width,
+                                            cols > 1,
+                                        );
+                                    },
+                                );
                             }
-                        } else {
-                            ui.columns(cols, |columns| {
-                                for (idx, &feature) in chunk.iter().enumerate() {
-                                    self.feature_card(&mut columns[idx], t, project, feature);
-                                }
-                            });
-                            ui.add_space(6.);
-                        }
+                        });
+                        ui.add_space(10.);
                     }
                 }
             });
         action
     }
 
-    fn feature_card(&mut self, ui: &mut Ui, t: &Text, project: &Project, feature: Feature) {
+    fn feature_card(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        project: &Project,
+        feature: Feature,
+        card_width: f32,
+        uniform_height: bool,
+    ) {
         let selected = self.selected == Some(feature);
         let status = feature.status(project);
         let count = self.scan.as_ref().map_or(0, |scan| scan.count(feature));
         let bg = if ui.visuals().dark_mode {
-            Color32::from_gray(32)
+            Color32::from_gray(35)
         } else {
             ui.visuals().extreme_bg_color
         };
@@ -157,14 +175,17 @@ impl GameplayView {
             Color32::from_black_alpha(20)
         };
         let (title, description) = feature_copy(t, feature);
+        let inner_width = (card_width - 28.).max(120.);
         let frame = Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0_f32, border))
             .corner_radius(8)
             .inner_margin(14)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(98.);
+                ui.set_width(inner_width);
+                if uniform_height {
+                    ui.set_min_height(104.);
+                }
                 ui.horizontal(|ui| {
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
                     feature_icon(
@@ -206,16 +227,24 @@ impl GameplayView {
                     }
                 });
                 ui.add_space(4.);
-                ui.add(
-                    Label::new(
-                        RichText::new(description)
-                            .size(12.5)
-                            .color(ui.visuals().weak_text_color()),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(8.);
-                requirement_badge(ui, t, &status);
+                ui.horizontal(|ui| {
+                    ui.add_space(24.);
+                    ui.vertical(|ui| {
+                        ui.set_max_width((inner_width - 24.).max(80.));
+                        ui.add(
+                            Label::new(
+                                RichText::new(description)
+                                    .size(12.5)
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.);
+                        ui.horizontal(|ui| {
+                            requirement_badge(ui, t, &status);
+                        });
+                    });
+                });
             });
         let click = ui.interact(
             frame.response.rect,
@@ -263,7 +292,7 @@ impl GameplayView {
             .corner_radius(8)
             .inner_margin(14)
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(ui.available_width().min(1020.));
                 ui.horizontal(|ui| {
                     ui.strong(RichText::new(title).size(15.));
                     requirement_badge(ui, t, &status);
@@ -550,7 +579,7 @@ mod tests {
                     text.gp_loot_tables,
                 ),
                 (
-                    vec2(1200., 740.),
+                    vec2(2200., 900.),
                     true,
                     Feature::OreGeneration,
                     text.gp_ore_gen,
@@ -617,6 +646,11 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 let target_pos = target_pos.expect("feature card and count badge should appear");
+                let third_col = position(&frame(&mut view, vec![]), text.gp_villagers);
+                assert!(
+                    third_col.is_some_and(|pos| pos.x < 1040.),
+                    "third column should stay bounded on wide screens: {third_col:?}"
+                );
                 click(&mut view, target_pos);
                 assert_eq!(view.selected, Some(target_feature));
 
