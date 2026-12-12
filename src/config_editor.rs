@@ -206,6 +206,7 @@ pub struct ConfigEditor {
     registry: RegistryView,
     recipe_view: recipe_view::RecipeView,
     recipe_visible: bool,
+    recipe_registry_requested: bool,
     search_query: String,
     case_sensitive: bool,
     results: Option<files::Search>,
@@ -890,6 +891,11 @@ impl ConfigEditor {
             ui.vertical(|ui| self.show_tabs(ui, t, writable, busy, root));
         });
         if self.recipe_visible {
+            if self.registry.index.is_none() && !busy && !self.recipe_registry_requested {
+                self.recipe_registry_requested = true;
+                self.build_registry(ui.ctx(), project, root);
+            }
+            let busy = self.busy();
             let assets = recipe_assets::Source {
                 game: root.clone(),
                 asset_sources: self
@@ -946,6 +952,7 @@ impl ConfigEditor {
                                 ui,
                                 t,
                                 self.registry.index.as_ref(),
+                                &project.files,
                                 &assets,
                                 mode,
                             )
@@ -955,9 +962,13 @@ impl ConfigEditor {
                 });
             if response.should_close() {
                 self.recipe_visible = false;
+                self.recipe_registry_requested = false;
             }
             match response.inner {
-                Some(recipe_view::Action::Close) => self.recipe_visible = false,
+                Some(recipe_view::Action::Close) => {
+                    self.recipe_visible = false;
+                    self.recipe_registry_requested = false;
+                }
                 Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
                 Some(recipe_view::Action::Save(filename, script)) => {
                     let root = root.clone();
@@ -1222,6 +1233,10 @@ mod tests {
         let jar = fs::File::create(root.join("minecraft/mods/create-test.jar"))?;
         let mut zip = zip::ZipWriter::new(jar);
         let options = SimpleFileOptions::default();
+        zip.start_file("META-INF/neoforge.mods.toml", options)?;
+        zip.write_all(
+            b"modLoader=\"javafml\"\n[[mods]]\nmodId=\"create\"\ndisplayName=\"Create\"\n",
+        )?;
         zip.start_file("data/create/recipe/crush_one.json", options)?;
         zip.write_all(
             br#"{"type":"create:crushing","ingredients":[{"item":"minecraft:cobblestone"}],"results":[{"id":"minecraft:gravel","count":1}],"processing_time":120}"#,
@@ -1285,11 +1300,10 @@ mod tests {
 
                 frame(&mut editor, vec![]);
                 finish_job(&mut editor);
-                editor.build_registry(&context, &project, &root.join("minecraft"));
-                finish_job(&mut editor);
 
                 editor.recipe_visible = true;
                 frame(&mut editor, vec![]);
+                finish_job(&mut editor);
                 let output = frame(&mut editor, vec![]);
                 let kind_button = position(&output, text.recipe_shaped).unwrap();
                 click(&mut editor, kind_button);
@@ -1301,16 +1315,25 @@ mod tests {
                 assert!(machine_button.y > 0. && machine_button.y < size.y);
                 click(&mut editor, machine_button);
 
+                let expected_subtitle = format!("Create, {}: 2", text.recipe_machine_count);
                 let start = std::time::Instant::now();
                 let mut crushing = None;
+                let mut has_subtitle = false;
+                let mut has_hint = false;
                 while start.elapsed() < Duration::from_secs(3) {
                     let output = frame(&mut editor, vec![]);
+                    has_hint |= position(&output, text.recipe_pick_machine_or_existing).is_some();
+                    has_subtitle |= position(&output, &expected_subtitle).is_some();
                     if let Some(point) = position(&output, "create:crushing") {
                         crushing = Some(point);
-                        break;
+                        if has_subtitle {
+                            break;
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(15));
                 }
+                assert!(has_hint, "empty machine state should show calm hint");
+                assert!(has_subtitle, "machine row should show mod name and count");
                 let crushing = crushing.expect("machine list should include create:crushing");
                 click(&mut editor, crushing);
 
