@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod locale;
+mod neoforge;
 mod project;
 
 use std::io;
@@ -9,9 +10,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui;
 use locale::{Language, Text};
+use neoforge::Side;
 use project::Project;
 
 fn main() -> eframe::Result {
+    let path = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
@@ -21,7 +24,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Modklin",
         options,
-        Box::new(|context| Ok(Box::new(Modklin::new(context)))),
+        Box::new(|context| {
+            let mut app = Modklin::new(context);
+            if let Some(path) = path {
+                app.open(&context.egui_ctx, path);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -29,6 +38,7 @@ struct Modklin {
     language: Language,
     project: Option<Project>,
     search: String,
+    diagnostics_open: bool,
     pending: Option<Receiver<io::Result<Project>>>,
     error: Option<OpenError>,
 }
@@ -56,6 +66,7 @@ impl Modklin {
             language,
             project: None,
             search: String::new(),
+            diagnostics_open: false,
             pending: None,
             error: None,
         }
@@ -80,6 +91,7 @@ impl Modklin {
             Ok(Ok(project)) => {
                 self.project = Some(project);
                 self.search.clear();
+                self.diagnostics_open = false;
             }
             Ok(Err(error)) => self.error = Some(OpenError::Read(error)),
             Err(TryRecvError::Disconnected) => self.error = Some(OpenError::Worker),
@@ -161,7 +173,13 @@ impl eframe::App for Modklin {
             }
 
             if let Some(project) = &self.project {
-                show_project(ui, text, project, &mut self.search);
+                show_project(
+                    ui,
+                    text,
+                    project,
+                    &mut self.search,
+                    &mut self.diagnostics_open,
+                );
             } else if self.pending.is_none() {
                 ui.add_space(36.0);
                 ui.heading(text.heading);
@@ -171,7 +189,13 @@ impl eframe::App for Modklin {
     }
 }
 
-fn show_project(ui: &mut egui::Ui, text: &Text, project: &Project, search: &mut String) {
+fn show_project(
+    ui: &mut egui::Ui,
+    text: &Text,
+    project: &Project,
+    search: &mut String,
+    diagnostics_open: &mut bool,
+) {
     ui.heading(&project.name);
     ui.weak(project.source.display().to_string());
     ui.horizontal_wrapped(|ui| {
@@ -184,6 +208,17 @@ fn show_project(ui: &mut egui::Ui, text: &Text, project: &Project, search: &mut 
         ui.label(format!("{} · {}", text.files, project.files.len()));
     });
     ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.selectable_value(diagnostics_open, false, text.files);
+        ui.selectable_value(diagnostics_open, true, text.diagnostics);
+    });
+    ui.separator();
+
+    if *diagnostics_open {
+        show_diagnostics(ui, text, project);
+        return;
+    }
+
     ui.add(egui::TextEdit::singleline(search).hint_text(text.search));
     ui.separator();
 
@@ -195,19 +230,39 @@ fn show_project(ui: &mut egui::Ui, text: &Text, project: &Project, search: &mut 
     let files: Vec<_> = project
         .files
         .iter()
-        .filter(|file| query.is_empty() || file.path.to_lowercase().contains(&query))
+        .filter(|file| {
+            query.is_empty()
+                || file.path.to_lowercase().contains(&query)
+                || file.mods.iter().any(|entry| {
+                    entry.id.contains(&query) || entry.name().to_lowercase().contains(&query)
+                })
+        })
         .collect();
     if files.is_empty() {
         ui.weak(text.no_matches);
         return;
     }
 
-    file_row(ui, text.file, text.size, true);
+    file_row(ui, text.file, text.file, text.version, text.size, true);
     egui::ScrollArea::vertical().show_rows(ui, 24.0, files.len(), |ui, range| {
         for file in &files[range] {
+            let names = file
+                .mods
+                .iter()
+                .map(|entry| entry.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let versions = file
+                .mods
+                .iter()
+                .map(|entry| entry.version.as_deref().unwrap_or("—"))
+                .collect::<Vec<_>>()
+                .join(", ");
             file_row(
                 ui,
+                if names.is_empty() { &file.path } else { &names },
                 &file.path,
+                &versions,
                 &format!("{:.1} KiB", file.bytes as f64 / 1024.0),
                 false,
             );
@@ -215,7 +270,7 @@ fn show_project(ui: &mut egui::Ui, text: &Text, project: &Project, search: &mut 
     });
 }
 
-fn file_row(ui: &mut egui::Ui, name: &str, size: &str, header: bool) {
+fn file_row(ui: &mut egui::Ui, name: &str, path: &str, version: &str, size: &str, header: bool) {
     let width = ui.available_width();
     ui.horizontal(|ui| {
         let style = |label| {
@@ -223,10 +278,68 @@ fn file_row(ui: &mut egui::Ui, name: &str, size: &str, header: bool) {
             if header { label.strong() } else { label }
         };
         ui.add_sized(
-            [width - 100.0, 24.0],
-            egui::Label::new(style(name)).truncate(),
+            [(width - 246.0).max(0.0), 24.0],
+            egui::Label::new(style(name))
+                .halign(egui::Align::Min)
+                .truncate(),
         )
-        .on_hover_text(name);
+        .on_hover_text(path);
+        ui.add_sized(
+            [140.0, 24.0],
+            egui::Label::new(style(version))
+                .halign(egui::Align::Min)
+                .truncate(),
+        )
+        .on_hover_text(version);
         ui.label(style(size));
+    });
+}
+
+fn show_diagnostics(ui: &mut egui::Ui, text: &Text, project: &Project) {
+    let Some(report) = &project.diagnostics else {
+        ui.label(text.diagnostics_local_only);
+        return;
+    };
+
+    ui.weak(text.dependency_scope);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("{} · {}", text.recognized, report.recognized_jars));
+        ui.label(format!(
+            "{} · {}",
+            text.unrecognized, report.unrecognized_jars
+        ));
+        ui.label(format!("{} · {}", text.unreadable, report.unreadable.len()));
+    });
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if report.recognized_jars == 0 {
+            ui.label(text.no_metadata);
+        } else if report.missing.is_empty() {
+            ui.label(text.none_missing);
+        } else {
+            ui.heading(text.possible_missing);
+            for issue in &report.missing {
+                let side = match issue.side {
+                    Side::Both => text.both,
+                    Side::Client => text.client,
+                    Side::Server => text.server,
+                };
+                let dependency = match &issue.version_range {
+                    Some(range) => format!("{} {range}", issue.dependency_id),
+                    None => issue.dependency_id.clone(),
+                };
+                ui.label(format!(
+                    "{} ({}) {} {dependency} · {side}",
+                    issue.mod_name, issue.mod_id, text.requires
+                ))
+                .on_hover_text(&issue.source);
+            }
+        }
+        if !report.unreadable.is_empty() {
+            ui.separator();
+            ui.heading(text.unreadable);
+            for (file, error) in &report.unreadable {
+                ui.label(file).on_hover_text(error);
+            }
+        }
     });
 }

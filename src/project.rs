@@ -1,8 +1,11 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::neoforge::{self, Metadata, Side};
 
 pub struct Project {
     pub name: String,
@@ -10,11 +13,30 @@ pub struct Project {
     pub minecraft: Option<String>,
     pub loader: Option<String>,
     pub files: Vec<ProjectFile>,
+    pub diagnostics: Option<Diagnostics>,
 }
 
 pub struct ProjectFile {
     pub path: String,
     pub bytes: u64,
+    pub mods: Vec<neoforge::Mod>,
+}
+
+#[derive(Default)]
+pub struct Diagnostics {
+    pub recognized_jars: usize,
+    pub unrecognized_jars: usize,
+    pub unreadable: Vec<(String, String)>,
+    pub missing: Vec<MissingDependency>,
+}
+
+pub struct MissingDependency {
+    pub source: String,
+    pub mod_name: String,
+    pub mod_id: String,
+    pub dependency_id: String,
+    pub version_range: Option<String>,
+    pub side: Side,
 }
 
 #[derive(Deserialize)]
@@ -23,7 +45,7 @@ struct PackIndex {
     format_version: u32,
     game: String,
     name: String,
-    dependencies: std::collections::BTreeMap<String, String>,
+    dependencies: BTreeMap<String, String>,
     files: Vec<PackFile>,
 }
 
@@ -49,6 +71,8 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
         .to_string_lossy()
         .into_owned();
     let mut files = Vec::new();
+    let mut bundled = Vec::new();
+    let mut diagnostics = Diagnostics::default();
 
     for (folder, extensions) in [
         ("mods", &["jar", "disabled"][..]),
@@ -63,23 +87,90 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
         for entry in entries {
             let entry = entry?;
             let metadata = entry.metadata()?;
-            if metadata.is_file() && has_extension(&entry.path(), extensions) {
+            let disk_path = entry.path();
+            if metadata.is_file() && has_extension(&disk_path, extensions) {
+                let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+                let mods = if folder == "mods" && has_extension(&disk_path, &["jar"]) {
+                    match neoforge::read(&disk_path) {
+                        Ok(Metadata {
+                            mods,
+                            bundled: nested,
+                        }) => {
+                            if mods.is_empty() && nested.is_empty() {
+                                diagnostics.unrecognized_jars += 1;
+                            } else {
+                                diagnostics.recognized_jars += 1;
+                            }
+                            bundled.extend(nested.into_iter().map(|entry| (path.clone(), entry)));
+                            mods
+                        }
+                        Err(error) => {
+                            diagnostics
+                                .unreadable
+                                .push((path.clone(), error.to_string()));
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
                 files.push(ProjectFile {
-                    path: format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                    path,
                     bytes: metadata.len(),
+                    mods,
                 });
             }
         }
     }
 
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    diagnostics.unreadable.sort_unstable();
+    diagnostics.missing = missing_dependencies(&files, &bundled);
     Ok(Project {
         name,
         source,
         minecraft: None,
         loader: None,
         files,
+        diagnostics: Some(diagnostics),
     })
+}
+
+fn missing_dependencies(
+    files: &[ProjectFile],
+    bundled: &[(String, neoforge::Mod)],
+) -> Vec<MissingDependency> {
+    let mods = files
+        .iter()
+        .flat_map(|file| file.mods.iter().map(|entry| (file.path.as_str(), entry)))
+        .chain(bundled.iter().map(|(path, entry)| (path.as_str(), entry)));
+    let installed: HashSet<_> = mods.clone().map(|(_, entry)| entry.id.as_str()).collect();
+    let mut missing = Vec::new();
+    for (source, entry) in mods {
+        for dependency in &entry.dependencies {
+            if dependency.required()
+                && !matches!(dependency.id.as_str(), "minecraft" | "neoforge")
+                && !installed.contains(dependency.id.as_str())
+            {
+                missing.push(MissingDependency {
+                    source: source.to_owned(),
+                    mod_name: entry.name().to_owned(),
+                    mod_id: entry.id.clone(),
+                    dependency_id: dependency.id.clone(),
+                    version_range: dependency.version_range.clone(),
+                    side: dependency.side,
+                });
+            }
+        }
+    }
+    missing.sort_unstable_by(|left, right| {
+        (&left.source, &left.mod_id, &left.dependency_id).cmp(&(
+            &right.source,
+            &right.mod_id,
+            &right.dependency_id,
+        ))
+    });
+    missing
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -118,6 +209,7 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
         .map(|file| ProjectFile {
             path: file.path,
             bytes: file.file_size,
+            mods: Vec::new(),
         })
         .collect();
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
@@ -128,6 +220,7 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
         minecraft: index.dependencies.get("minecraft").cloned(),
         loader,
         files,
+        diagnostics: None,
     })
 }
 
@@ -136,6 +229,104 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    fn write_jar<W: Write + io::Seek>(
+        writer: W,
+        entries: &[(&str, &[u8])],
+    ) -> zip::result::ZipResult<W> {
+        let mut archive = zip::ZipWriter::new(writer);
+        for &(name, data) in entries {
+            archive.start_file(name, SimpleFileOptions::default())?;
+            archive.write_all(data)?;
+        }
+        archive.finish()
+    }
+
+    #[test]
+    fn diagnoses_neoforge_presence_without_counting_disabled_jars()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mods = root.join("mods");
+        fs::create_dir(&mods)?;
+        let embedded = write_jar(
+            io::Cursor::new(Vec::new()),
+            &[(
+                "META-INF/neoforge.mods.toml",
+                b"[[mods]]\nmodId = 'bundled_api'\n",
+            )],
+        )?
+        .into_inner();
+        let descriptor = br#"
+            [[mods]]
+            modId = 'consumer'
+            displayName = 'Consumer'
+            version = '${file.jarVersion}'
+            [[mods]]
+            modId = 'sibling'
+            [[dependencies.consumer]]
+            modId = 'bundled_api'
+            type = 'REQUIRED'
+            [[dependencies.consumer]]
+            modId = 'sibling'
+            [[dependencies.consumer]]
+            modId = 'missing_api'
+            type = 'REQUIRED'
+            side = 'CLIENT'
+            versionRange = '[2,)'
+            [[dependencies.consumer]]
+            modId = 'other_api'
+            type = 'OPTIONAL'
+            [[dependencies.consumer]]
+            modId = 'legacy_optional'
+            mandatory = false
+            [[dependencies.consumer]]
+            modId = 'neoforge'
+            [[dependencies.some.other.release]]
+            modId = 'ignore'
+        "#;
+        write_jar(
+            File::create(mods.join("consumer.jar"))?,
+            &[
+                ("META-INF/neoforge.mods.toml", descriptor),
+                (
+                    "META-INF/MANIFEST.MF",
+                    b"Manifest-Version: 1.0\r\nImplementation-Version: 1.\r\n 2\r\n\r\n",
+                ),
+                (
+                    "META-INF/jarjar/metadata.json",
+                    br#"{"jars":[{"path":"META-INF/jarjar/api.jar"}]}"#,
+                ),
+                ("META-INF/jarjar/api.jar", &embedded),
+            ],
+        )?;
+        write_jar(
+            File::create(mods.join("missing.jar.disabled"))?,
+            &[(
+                "META-INF/neoforge.mods.toml",
+                b"[[mods]]\nmodId = 'missing_api'\n",
+            )],
+        )?;
+        write_jar(
+            File::create(mods.join("forge.jar"))?,
+            &[("META-INF/mods.toml", b"[[mods]]\nmodId = 'forge_mod'\n")],
+        )?;
+        fs::write(mods.join("broken.jar"), b"broken")?;
+
+        let project = open(root.to_owned())?;
+        assert_eq!(project.files[1].mods[0].version.as_deref(), Some("1.2"));
+        let report = project.diagnostics.expect("folder diagnostics");
+        assert_eq!(report.recognized_jars, 1);
+        assert_eq!(report.unrecognized_jars, 1);
+        assert_eq!(report.unreadable[0].0, "mods/broken.jar");
+        assert_eq!(report.missing.len(), 1);
+        let issue = &report.missing[0];
+        assert_eq!(issue.mod_id, "consumer");
+        assert_eq!(issue.dependency_id, "missing_api");
+        assert_eq!(issue.version_range.as_deref(), Some("[2,)"));
+        assert!(issue.side == Side::Client);
+        Ok(())
+    }
 
     #[test]
     fn reads_modrinth_index_without_extracting() -> Result<(), Box<dyn std::error::Error>> {
@@ -160,6 +351,7 @@ mod tests {
         assert_eq!(project.loader.as_deref(), Some("fabric-loader 0.16.0"));
         assert_eq!(project.files[0].path, "mods/example.jar");
         assert_eq!(project.files[0].bytes, 128);
+        assert!(project.diagnostics.is_none());
         assert!(!directory.path().join("mods").exists());
         Ok(())
     }
