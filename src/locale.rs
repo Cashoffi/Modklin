@@ -7,6 +7,7 @@ pub enum Language {
 pub struct Text {
     pub config_jars: &'static str,
     pub config_choose_jar: &'static str,
+    pub config_find_jar: &'static str,
     pub config_close_tab: &'static str,
     pub config_tab_limit: &'static str,
     pub config_archive_readonly: &'static str,
@@ -138,6 +139,7 @@ impl Language {
 const ENGLISH: Text = Text {
     config_jars: "Mod files",
     config_choose_jar: "Select a mod archive",
+    config_find_jar: "Filter mod archives",
     config_close_tab: "Close tab",
     config_tab_limit: "Close a tab before opening another file.",
     config_archive_readonly: "Archive · Read only",
@@ -260,6 +262,7 @@ const ENGLISH: Text = Text {
 const RUSSIAN: Text = Text {
     config_jars: "Файлы модов",
     config_choose_jar: "Выберите архив мода",
+    config_find_jar: "Фильтр по имени архива",
     config_close_tab: "Закрыть вкладку",
     config_tab_limit: "Закройте вкладку, чтобы открыть ещё один файл.",
     config_archive_readonly: "Архив · Только чтение",

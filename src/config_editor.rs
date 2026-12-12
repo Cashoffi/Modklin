@@ -183,6 +183,7 @@ pub struct ConfigEditor {
     tab_limit: bool,
     mods_visible: bool,
     mod_path: Option<String>,
+    mod_picker_query: String,
     mod_tree: Option<files::Listing>,
     mod_filter: String,
     mod_expanded: BTreeSet<String>,
@@ -409,30 +410,72 @@ impl ConfigEditor {
     ) -> Option<ModAction> {
         let mut action = None;
         let width = ui.available_width();
-        ComboBox::from_id_salt("config_mod_jar")
-            .selected_text(self.mod_path.as_deref().unwrap_or(t.config_choose_jar))
-            .truncate()
-            .width(width)
-            .show_ui(ui, |ui| {
-                for file in project
-                    .files
-                    .iter()
-                    .filter(|file| file.path.starts_with("mods/"))
-                {
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            Button::selectable(
-                                self.mod_path.as_ref() == Some(&file.path),
-                                file.path.as_str(),
-                            )
-                            .truncate(),
-                        )
-                        .clicked()
-                    {
-                        action = Some(ModAction::List(file.path.clone()));
-                        ui.close();
-                    }
+        let caption = self.mod_path.as_deref().unwrap_or(t.config_choose_jar);
+        let picker = ui
+            .add_enabled(
+                !busy,
+                Button::new(caption).truncate().min_size(vec2(width, 28.)),
+            )
+            .on_hover_text(caption);
+        if picker.clicked() {
+            self.mod_picker_query.clear();
+        }
+        let visible = ui.ctx().content_rect();
+        let popup_width = 560_f32.min(visible.width() - 24.);
+        let align = if picker.rect.right() >= visible.center().x {
+            RectAlign::BOTTOM_END
+        } else {
+            RectAlign::BOTTOM_START
+        };
+        Popup::menu(&picker)
+            .align(align)
+            .width(popup_width)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(popup_width);
+                let search = ui.add(
+                    TextEdit::singleline(&mut self.mod_picker_query)
+                        .hint_text(t.config_find_jar)
+                        .desired_width(ui.available_width()),
+                );
+                if picker.clicked() {
+                    search.request_focus();
+                }
+                let query = self.mod_picker_query.trim().to_lowercase();
+                let mut found = false;
+                ScrollArea::vertical()
+                    .max_height((visible.height() * 0.55).min(380.))
+                    .show(ui, |ui| {
+                        for file in project
+                            .files
+                            .iter()
+                            .filter(|file| file.path.starts_with("mods/"))
+                        {
+                            let name = file.path.strip_prefix("mods/").unwrap_or(&file.path);
+                            if !name.to_lowercase().contains(&query) {
+                                continue;
+                            }
+                            found = true;
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    Button::selectable(
+                                        self.mod_path.as_ref() == Some(&file.path),
+                                        name,
+                                    )
+                                    .wrap()
+                                    .min_size(vec2(ui.available_width(), 26.)),
+                                )
+                                .on_hover_text(&file.path)
+                                .clicked()
+                            {
+                                action = Some(ModAction::List(file.path.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
+                if !found {
+                    ui.weak(t.no_matches);
                 }
             });
         ui.add(
@@ -831,6 +874,69 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::{fs, time::Duration};
+
+    #[test]
+    fn archive_picker_shows_full_name_beside_a_narrow_panel() -> io::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mods = fixture.path().join("mods");
+        fs::create_dir(&mods)?;
+        let name = "ArmorStatuses-1.21.1-0.1.1-NeoForge-with-long-build-identifier.jar";
+        fs::write(mods.join(name), b"")?;
+        let project = crate::project::open(fixture.path().into())?;
+        let text = Language::Russian.text();
+        let context = Context::default();
+        crate::design::apply_theme(&context, false);
+        let mut editor = ConfigEditor::default();
+        let frame = |editor: &mut ConfigEditor, events| {
+            context.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 460.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(560.);
+                            ui.vertical(|ui| {
+                                editor.show_mods(ui, text, &project, false);
+                            });
+                        });
+                    });
+                },
+            )
+        };
+        let position = |output: &FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+        };
+        let output = frame(&mut editor, vec![]);
+        let point = position(&output, text.config_choose_jar).unwrap();
+        for pressed in [true, false] {
+            frame(
+                &mut editor,
+                vec![
+                    Event::PointerMoved(point),
+                    Event::PointerButton {
+                        pos: point,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let output = frame(&mut editor, vec![]);
+        let item = position(&output, name).unwrap();
+        assert!(item.x < point.x && item.x > 0.);
+        editor.mod_picker_query = "no matching archive".into();
+        assert!(position(&frame(&mut editor, vec![]), name).is_none());
+        Ok(())
+    }
 
     #[test]
     fn config_formats_have_distinct_badges_in_both_themes() {
