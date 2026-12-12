@@ -29,6 +29,7 @@ pub struct Entry {
 #[derive(Default)]
 pub struct Registry {
     pub entries: Vec<Entry>,
+    pub asset_sources: Arc<BTreeMap<String, Vec<Arc<str>>>>,
     pub missing_client: bool,
     pub limited: bool,
     pub unreadable: Vec<String>,
@@ -65,11 +66,26 @@ impl Builder {
             return;
         }
         let modern: HashSet<_> = archive.file_names().filter_map(modern_namespace).collect();
+        let mut namespaces = HashSet::new();
         for resource in archive.file_names() {
             if self.report.limited && self.ids.len() >= MAX_IDS {
                 break;
             }
             self.add(resource, &source, &modern);
+            if let Some((namespace, _)) = resource
+                .strip_prefix("assets/")
+                .and_then(|path| path.split_once('/'))
+                && valid_component(namespace)
+            {
+                namespaces.insert(namespace);
+            }
+        }
+        let assets = Arc::make_mut(&mut self.report.asset_sources);
+        for namespace in namespaces {
+            assets
+                .entry(namespace.into())
+                .or_default()
+                .push(source.clone());
         }
     }
 
@@ -104,6 +120,21 @@ impl Builder {
             .collect();
         for resource in &files {
             self.add(resource, &Arc::from(format!("kubejs/{resource}")), &modern);
+        }
+        let namespaces: HashSet<_> = files
+            .iter()
+            .filter_map(|path| {
+                path.strip_prefix("assets/")?
+                    .split_once('/')
+                    .map(|(ns, _)| ns)
+            })
+            .collect();
+        let assets = Arc::make_mut(&mut self.report.asset_sources);
+        for namespace in namespaces {
+            assets
+                .entry(namespace.into())
+                .or_default()
+                .insert(0, Arc::from("kubejs/"));
         }
     }
 
@@ -233,14 +264,11 @@ fn walk(
     Ok(())
 }
 
-pub fn build(
-    game: &Path,
+pub(crate) fn client_jar(
     prism_instance: Option<&Path>,
     minecraft: Option<&str>,
-    mods: &[String],
-) -> Registry {
-    let mut builder = Builder::default();
-    let client = prism_instance
+) -> Option<std::path::PathBuf> {
+    prism_instance
         .and_then(Path::parent)
         .filter(|instances| {
             instances
@@ -253,7 +281,17 @@ pub fn build(
             root.join("libraries/com/mojang/minecraft")
                 .join(version)
                 .join(format!("minecraft-{version}-client.jar"))
-        });
+        })
+}
+
+pub fn build(
+    game: &Path,
+    prism_instance: Option<&Path>,
+    minecraft: Option<&str>,
+    mods: &[String],
+) -> Registry {
+    let mut builder = Builder::default();
+    let client = client_jar(prism_instance, minecraft);
     let mut has_client = false;
     if let Some(client) = client
         && let Ok(file) = File::open(&client)

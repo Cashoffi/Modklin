@@ -3,7 +3,7 @@ use crate::{
     config_text::{Command, Editor},
     locale::Text,
     project::Project,
-    registry,
+    recipe_assets, recipe_view, recipes, registry,
     registry_view::RegistryView,
 };
 use eframe::egui::*;
@@ -20,6 +20,7 @@ enum Update {
     ModTree(String, files::Listing),
     Archive(String, files::Document),
     Registry(registry::Registry),
+    RecipeSaved(String, files::Document),
 }
 
 const MAX_TABS: usize = 16;
@@ -203,6 +204,8 @@ pub struct ConfigEditor {
     file_filter: String,
     browser_tab: BrowserTab,
     registry: RegistryView,
+    recipe_view: recipe_view::RecipeView,
+    recipe_visible: bool,
     search_query: String,
     case_sensitive: bool,
     results: Option<files::Search>,
@@ -246,6 +249,16 @@ impl ConfigEditor {
         match result {
             Err(error) => self.error = Some(error),
             Ok(Update::Registry(index)) => self.registry.index = Some(index),
+            Ok(Update::RecipeSaved(path, doc)) => {
+                self.select_parent(&path);
+                if self.tabs.len() < MAX_TABS && self.tabs.iter().all(|editor| editor.path != path)
+                {
+                    self.open_tab(Editor::new(path, Some(doc), None, false));
+                }
+                self.saved = true;
+                self.reload = true;
+                self.results = None;
+            }
             Ok(Update::Tree(tree)) => {
                 if self.folder.is_none()
                     && tree
@@ -548,6 +561,26 @@ impl ConfigEditor {
         action
     }
 
+    fn build_registry(&mut self, ctx: &Context, project: &Project, root: &std::path::Path) {
+        let root = root.to_path_buf();
+        let source = project.prism_game.as_ref().map(|_| project.source.clone());
+        let minecraft = project.minecraft.clone();
+        let mods: Vec<_> = project
+            .files
+            .iter()
+            .filter(|file| file.path.starts_with("mods/") && file.enabled == Some(true))
+            .map(|file| file.path.clone())
+            .collect();
+        self.spawn(ctx, move || {
+            Ok(Update::Registry(registry::build(
+                &root,
+                source.as_deref(),
+                minecraft.as_deref(),
+                &mods,
+            )))
+        });
+    }
+
     pub fn show(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
         ui.heading(RichText::new(t.configs).size(27.));
         ui.weak(&project.name);
@@ -590,7 +623,19 @@ impl ConfigEditor {
                 self.reload = true;
                 ui.ctx().request_repaint();
             }
-            ui.toggle_value(&mut self.mods_visible, t.config_jars);
+            if self.recipe_visible {
+                if ui.button(t.recipe_back).clicked() {
+                    self.recipe_visible = false;
+                }
+            } else {
+                ui.menu_button(t.recipe_tools, |ui| {
+                    if ui.button(t.recipe_builder).clicked() {
+                        self.recipe_visible = true;
+                        ui.close();
+                    }
+                });
+                ui.toggle_value(&mut self.mods_visible, t.config_jars);
+            }
             if busy {
                 ui.spinner();
                 ui.weak(t.config_working);
@@ -619,6 +664,48 @@ impl ConfigEditor {
             if error.kind() == io::ErrorKind::Other {
                 ui.label(error.to_string());
             }
+        }
+        if self.recipe_visible {
+            ui.separator();
+            let assets = recipe_assets::Source {
+                game: root.clone(),
+                asset_sources: self
+                    .registry
+                    .index
+                    .as_ref()
+                    .map(|index| index.asset_sources.clone())
+                    .unwrap_or_default(),
+                client: registry::client_jar(
+                    project
+                        .prism_game
+                        .as_ref()
+                        .map(|_| project.source.as_path()),
+                    project.minecraft.as_deref(),
+                ),
+            };
+            let kubejs = project.files.iter().any(|file| {
+                file.enabled == Some(true) && file.mods.iter().any(|entry| entry.id == "kubejs")
+            });
+            let mode = recipe_view::Availability {
+                kubejs,
+                writable,
+                busy,
+            };
+            match self
+                .recipe_view
+                .show(ui, t, self.registry.index.as_ref(), &assets, mode)
+            {
+                Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
+                Some(recipe_view::Action::Save(filename, script)) => {
+                    let root = root.clone();
+                    self.spawn(ui.ctx(), move || {
+                        let (path, document) = recipes::save(&root, &filename, script)?;
+                        Ok(Update::RecipeSaved(path, document))
+                    });
+                }
+                None => {}
+            }
+            return;
         }
         let mut create_action = None;
         if let Some(directory) = self.create {
@@ -848,23 +935,7 @@ impl ConfigEditor {
             ui.vertical(|ui| self.show_tabs(ui, t, writable, busy, root));
         });
         if rebuild_registry {
-            let root = root.clone();
-            let source = project.prism_game.as_ref().map(|_| project.source.clone());
-            let minecraft = project.minecraft.clone();
-            let mods: Vec<_> = project
-                .files
-                .iter()
-                .filter(|file| file.path.starts_with("mods/") && file.enabled == Some(true))
-                .map(|file| file.path.clone())
-                .collect();
-            self.spawn(ui.ctx(), move || {
-                Ok(Update::Registry(registry::build(
-                    &root,
-                    source.as_deref(),
-                    minecraft.as_deref(),
-                    &mods,
-                )))
-            });
+            self.build_registry(ui.ctx(), project, root);
         } else if let Some(action) = mod_action {
             match action {
                 ModAction::List(path) => {
