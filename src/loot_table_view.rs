@@ -242,8 +242,8 @@ impl LootTableView {
         let mode = loot_tables::save_mode(project);
 
         let area = ctx.content_rect();
-        let width = (area.width() - 32.).min(1380.);
-        let height = (area.height() - 36.).min(880.);
+        let width = (area.width() - 48.).min(2160.);
+        let height = (area.height() - 48.).min(1260.);
         let frame = Frame::popup(&ctx.style())
             .inner_margin(16)
             .corner_radius(10);
@@ -271,12 +271,13 @@ impl LootTableView {
                 let body_height = (height - 104.).max(140.);
                 let mut visible_items = Vec::new();
                 ui.scope(|ui| {
+                    ui.set_min_height(body_height);
                     ui.set_max_height(body_height);
                     let wide = ui.available_width() >= 820.;
                     if wide {
                         let avail = ui.available_width();
-                        let left_w = (avail * 0.24).clamp(245., 310.);
-                        let right_w = (avail * 0.26).clamp(260., 335.);
+                        let left_w = (avail * 0.24).clamp(245., 440.);
+                        let right_w = (avail * 0.26).clamp(260., 480.);
                         let center_w = (avail - left_w - right_w - 24.).max(300.);
                         ui.horizontal_top(|ui| {
                             ui.allocate_ui_with_layout(
@@ -773,16 +774,16 @@ impl LootTableView {
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             let avail = ui.available_width();
-                                            let wide_row = avail >= 470.;
-                                            let controls_w = if has_count { 248. } else { 150. };
+                                            let wide_row = avail >= 500.;
+                                            let controls_w = if has_count { 315. } else { 165. };
                                             ui.horizontal(|ui| {
                                                 let info_w = if wide_row {
-                                                    (avail - controls_w - 8.).max(120.)
+                                                    (avail - controls_w - 8.).max(140.)
                                                 } else {
                                                     avail
                                                 };
                                                 ui.allocate_ui_with_layout(
-                                                    vec2(info_w, 34.),
+                                                    vec2(info_w, 38.),
                                                     Layout::left_to_right(Align::Center),
                                                     |ui| {
                                                         ui.set_max_width(info_w);
@@ -815,24 +816,23 @@ impl LootTableView {
                                                     },
                                                 );
                                                 if wide_row {
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
+                                                    ui.allocate_ui_with_layout(
+                                                        vec2(controls_w, 38.),
+                                                        Layout::left_to_right(Align::Center),
                                                         |ui| {
-                                                            ui.horizontal(|ui| {
-                                                                entry_controls(
-                                                                    ui,
-                                                                    t,
-                                                                    &mut value,
-                                                                    pool_idx,
-                                                                    entry_idx,
-                                                                    entry.weight,
-                                                                    entry.count_min,
-                                                                    entry.count_max,
-                                                                    pct,
-                                                                    has_count,
-                                                                    &mut changed,
-                                                                );
-                                                            });
+                                                            entry_controls(
+                                                                ui,
+                                                                t,
+                                                                &mut value,
+                                                                pool_idx,
+                                                                entry_idx,
+                                                                entry.weight,
+                                                                entry.count_min,
+                                                                entry.count_max,
+                                                                pct,
+                                                                has_count,
+                                                                &mut changed,
+                                                            );
                                                         },
                                                     );
                                                 }
@@ -954,14 +954,14 @@ impl LootTableView {
         ScrollArea::vertical()
             .id_salt(("loot_item_picker", &needle))
             .max_height((max_height - 76.).max(80.))
-            .show_rows(ui, 46., matches.len(), |ui, range| {
+            .show_rows(ui, 48., matches.len(), |ui, range| {
                 for index in range {
                     let entry = matches[index].1;
                     visible_items.push(entry.id.clone());
                     let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
                     let clicked = ui
                         .add_enabled_ui(can_add, |ui| {
-                            item_pick_row(ui, t, entry, &project.files, icon, false, 32., 46.)
+                            item_pick_row(ui, t, entry, &project.files, icon, false, 34., 48.)
                                 .clicked()
                         })
                         .inner;
@@ -1054,7 +1054,7 @@ fn entry_controls(
 }
 
 fn entry_icon(ui: &mut Ui, tex: Option<&TextureHandle>, is_tag: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(36., 36.), Sense::hover());
     let painter = ui.painter_at(rect);
     if let Some(tex) = tex {
         painter.image(
