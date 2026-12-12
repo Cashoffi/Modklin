@@ -916,31 +916,19 @@ impl ConfigEditor {
             };
             let ctx = ui.ctx().clone();
             let area = ctx.content_rect();
-            let width = (area.width() - 32.).min(820.);
-            let height = (area.height() - 36.).min(740.);
+            let width = (area.width() - 32.).min(880.);
+            let height = (area.height() - 36.).min(760.);
             let frame = Frame::popup(&ctx.style())
                 .inner_margin(16)
                 .corner_radius(10);
-            let mut close = false;
-            let response = Modal::new(Id::new("recipe_builder_dialog"))
+            let modal_id = Id::new("recipe_builder_dialog");
+            let modal_area = Modal::default_area(modal_id).order(Order::Middle);
+            let response = Modal::new(modal_id)
+                .area(modal_area)
                 .frame(frame)
                 .show(&ctx, |ui| {
                     ui.set_width(width - 32.);
-                    ui.horizontal(|ui| {
-                        ui.strong(t.recipe_builder);
-                        let label_width = ui.fonts_mut(|fonts| {
-                            fonts
-                                .layout_no_wrap(
-                                    t.config_close.into(),
-                                    FontId::proportional(14.),
-                                    Color32::WHITE,
-                                )
-                                .size()
-                                .x
-                        });
-                        ui.add_space((ui.available_width() - label_width - 28.).max(0.));
-                        close = ui.button(t.config_close).clicked();
-                    });
+                    let header_action = self.recipe_view.show_header(ui, t);
                     ui.separator();
                     if let Some(error) = &self.error {
                         ui.colored_label(ui.visuals().error_fg_color, t.config_error)
@@ -951,17 +939,25 @@ impl ConfigEditor {
                         ui.spinner();
                     }
                     let body_height = (height - 32. - ui.min_rect().height()).max(120.);
-                    ui.scope(|ui| {
-                        ui.set_max_height(body_height);
-                        self.recipe_view
-                            .show(ui, t, self.registry.index.as_ref(), &assets, mode)
-                    })
-                    .inner
+                    let body_action = ui
+                        .scope(|ui| {
+                            ui.set_max_height(body_height);
+                            self.recipe_view.show(
+                                ui,
+                                t,
+                                self.registry.index.as_ref(),
+                                &assets,
+                                mode,
+                            )
+                        })
+                        .inner;
+                    body_action.or(header_action)
                 });
-            if close || response.should_close() {
+            if response.should_close() {
                 self.recipe_visible = false;
             }
             match response.inner {
+                Some(recipe_view::Action::Close) => self.recipe_visible = false,
                 Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
                 Some(recipe_view::Action::Save(filename, script)) => {
                     let root = root.clone();
@@ -1298,6 +1294,7 @@ mod tests {
                 let kind_button = position(&output, text.recipe_shaped).unwrap();
                 click(&mut editor, kind_button);
 
+                frame(&mut editor, vec![]);
                 let output = frame(&mut editor, vec![]);
                 let machine_button = position(&output, text.recipe_machine).unwrap();
                 assert!(machine_button.x > 0. && machine_button.x < size.x);
@@ -1321,13 +1318,21 @@ mod tests {
                 let mut loaded = false;
                 while start.elapsed() < Duration::from_secs(3) {
                     let output = frame(&mut editor, vec![]);
-                    if position(&output, text.recipe_machine_fields).is_some() {
+                    if position(&output, text.recipe_ingredients).is_some()
+                        && position(&output, text.recipe_results).is_some()
+                    {
                         loaded = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                assert!(loaded, "machine template fields should be visible");
+                assert!(loaded, "machine ingredients and results should be visible");
+
+                let output = frame(&mut editor, vec![]);
+                assert!(position(&output, text.recipe_json).is_some());
+                assert!(position(&output, text.recipe_machine_choose).is_some());
+                let add = position(&output, text.recipe_add).unwrap();
+                click(&mut editor, add);
 
                 let output = frame(&mut editor, vec![]);
                 let close = position(&output, text.config_close).unwrap();

@@ -106,87 +106,429 @@ pub fn valid_id(value: &str) -> bool {
     value.len() <= 300 && component(namespace) && path.split('/').all(component)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FieldKind {
-    Id,
-    Tag,
-    Number,
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineSlot {
+    pub is_result: bool,
+    pub entry_pointer: String,
+    pub id_pointer: String,
+    pub parent_pointer: String,
+    pub id_key: String,
+    pub id: String,
+    pub array_pointer: Option<String>,
+    pub array_index: Option<usize>,
+    pub count_container_pointer: Option<String>,
+    pub count_pointer: Option<String>,
+    pub count: Option<u64>,
+    pub chance_pointer: Option<String>,
+    pub chance: Option<f64>,
+    pub supports_count: bool,
+    pub supports_chance: bool,
 }
 
-pub fn template_fields(recipe: &Value) -> Vec<(String, FieldKind)> {
-    fn scan(node: &Value, pointer: &str, key: &str, out: &mut Vec<(String, FieldKind)>) {
-        if out.len() >= 64 {
-            return;
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineParam {
+    pub pointer: String,
+    pub key: String,
+    pub value: serde_json::Number,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineTemplate {
+    pub kind_id: String,
+    pub ingredients: Vec<MachineSlot>,
+    pub ingredients_array: Option<String>,
+    pub results: Vec<MachineSlot>,
+    pub results_array: Option<String>,
+    pub params: Vec<MachineParam>,
+}
+
+fn pointer_segment(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+fn is_ingredient_key(key: &str) -> bool {
+    matches!(
+        key,
+        "ingredients"
+            | "inputs"
+            | "input"
+            | "ingredient"
+            | "template"
+            | "base"
+            | "addition"
+            | "catalyst"
+    )
+}
+
+fn is_result_key(key: &str) -> bool {
+    matches!(key, "results" | "outputs" | "result" | "output")
+}
+
+fn extract_machine_slot(
+    node: &Value,
+    entry_ptr: &str,
+    array: Option<(&str, usize)>,
+    is_result: bool,
+) -> Option<MachineSlot> {
+    let array_pointer = array.map(|(ptr, _)| ptr.to_owned());
+    let array_index = array.map(|(_, index)| index);
+    match node {
+        Value::String(id) => Some(MachineSlot {
+            is_result,
+            entry_pointer: entry_ptr.to_owned(),
+            id_pointer: entry_ptr.to_owned(),
+            parent_pointer: String::new(),
+            id_key: String::new(),
+            id: id.clone(),
+            array_pointer,
+            array_index,
+            count_container_pointer: None,
+            count_pointer: None,
+            count: None,
+            chance_pointer: None,
+            chance: None,
+            supports_count: false,
+            supports_chance: false,
+        }),
+        Value::Array(alternatives) => alternatives.first().and_then(|first| {
+            extract_machine_slot(first, &format!("{entry_ptr}/0"), array, is_result)
+        }),
+        Value::Object(map) => {
+            let (parent_pointer, id_key, id_pointer, id) =
+                if let Some(Value::String(tag)) = map.get("tag") {
+                    let display = if tag.starts_with('#') {
+                        tag.clone()
+                    } else {
+                        format!("#{tag}")
+                    };
+                    (
+                        entry_ptr.to_owned(),
+                        "tag".to_owned(),
+                        format!("{entry_ptr}/tag"),
+                        display,
+                    )
+                } else if let Some(Value::String(item)) = map.get("item") {
+                    (
+                        entry_ptr.to_owned(),
+                        "item".to_owned(),
+                        format!("{entry_ptr}/item"),
+                        item.clone(),
+                    )
+                } else if let Some(Value::String(id)) = map.get("id") {
+                    (
+                        entry_ptr.to_owned(),
+                        "id".to_owned(),
+                        format!("{entry_ptr}/id"),
+                        id.clone(),
+                    )
+                } else if let Some(Value::Object(inner)) = map.get("item")
+                    && let Some(Value::String(id)) = inner.get("id")
+                {
+                    (
+                        format!("{entry_ptr}/item"),
+                        "id".to_owned(),
+                        format!("{entry_ptr}/item/id"),
+                        id.clone(),
+                    )
+                } else if let Some(Value::Object(inner)) = map.get("ingredient") {
+                    let inner_ptr = format!("{entry_ptr}/ingredient");
+                    if let Some(Value::String(tag)) = inner.get("tag") {
+                        let display = if tag.starts_with('#') {
+                            tag.clone()
+                        } else {
+                            format!("#{tag}")
+                        };
+                        (
+                            inner_ptr.clone(),
+                            "tag".to_owned(),
+                            format!("{inner_ptr}/tag"),
+                            display,
+                        )
+                    } else if let Some(Value::String(item)) = inner.get("item") {
+                        (
+                            inner_ptr.clone(),
+                            "item".to_owned(),
+                            format!("{inner_ptr}/item"),
+                            item.clone(),
+                        )
+                    } else if let Some(Value::String(id)) = inner.get("id") {
+                        (
+                            inner_ptr.clone(),
+                            "id".to_owned(),
+                            format!("{inner_ptr}/id"),
+                            id.clone(),
+                        )
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                };
+
+            let (count_container_pointer, count_pointer, count) =
+                if let Some(n) = map.get("count").and_then(Value::as_u64) {
+                    (
+                        Some(entry_ptr.to_owned()),
+                        Some(format!("{entry_ptr}/count")),
+                        Some(n),
+                    )
+                } else if let Some(n) = map.get("amount").and_then(Value::as_u64) {
+                    (
+                        Some(entry_ptr.to_owned()),
+                        Some(format!("{entry_ptr}/amount")),
+                        Some(n),
+                    )
+                } else if let Some(Value::Object(inner)) = map.get("item")
+                    && let Some(n) = inner.get("count").and_then(Value::as_u64)
+                {
+                    (
+                        Some(format!("{entry_ptr}/item")),
+                        Some(format!("{entry_ptr}/item/count")),
+                        Some(n),
+                    )
+                } else if map.get("item").is_some_and(Value::is_object) {
+                    (Some(format!("{entry_ptr}/item")), None, None)
+                } else {
+                    (Some(entry_ptr.to_owned()), None, None)
+                };
+
+            let (chance_pointer, chance) = map
+                .get("chance")
+                .and_then(Value::as_f64)
+                .map_or((None, None), |v| {
+                    (Some(format!("{entry_ptr}/chance")), Some(v))
+                });
+
+            let supports_count = is_result || count_pointer.is_some();
+            let supports_chance = chance_pointer.is_some() || (is_result && array.is_some());
+
+            Some(MachineSlot {
+                is_result,
+                entry_pointer: entry_ptr.to_owned(),
+                id_pointer,
+                parent_pointer,
+                id_key,
+                id,
+                array_pointer,
+                array_index,
+                count_container_pointer,
+                count_pointer,
+                count,
+                chance_pointer,
+                chance,
+                supports_count,
+                supports_chance,
+            })
         }
-        match node {
-            Value::Object(object) => {
-                for (key, value) in object {
-                    // Mod conditions and recipe serializers remain intact.
-                    if !matches!(
-                        key.as_str(),
-                        "type"
-                            | "conditions"
-                            | "neoforge:conditions"
-                            | "fabric:load_conditions"
-                            | "components"
-                    ) {
-                        let escaped = key.replace('~', "~0").replace('/', "~1");
-                        scan(value, &format!("{pointer}/{escaped}"), key, out);
+        _ => None,
+    }
+}
+
+pub fn parse_machine_template(recipe: &Value) -> Option<MachineTemplate> {
+    let Value::Object(root) = recipe else {
+        return None;
+    };
+    let kind_id = root.get("type").and_then(Value::as_str)?.to_owned();
+    let mut ingredients = Vec::new();
+    let mut ingredients_array = None;
+    let mut results = Vec::new();
+    let mut results_array = None;
+    let mut params = Vec::new();
+
+    for (key, value) in root {
+        if matches!(
+            key.as_str(),
+            "type" | "conditions" | "neoforge:conditions" | "fabric:load_conditions" | "components"
+        ) {
+            continue;
+        }
+        let ptr = format!("/{}", pointer_segment(key));
+        if is_ingredient_key(key) {
+            match value {
+                Value::Array(items) => {
+                    if ingredients_array.is_none() {
+                        ingredients_array = Some(ptr.clone());
+                    }
+                    for (index, item) in items.iter().enumerate().take(32) {
+                        if let Some(slot) = extract_machine_slot(
+                            item,
+                            &format!("{ptr}/{index}"),
+                            Some((&ptr, index)),
+                            false,
+                        ) {
+                            ingredients.push(slot);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(slot) = extract_machine_slot(value, &ptr, None, false) {
+                        ingredients.push(slot);
                     }
                 }
             }
-            Value::Array(values) => {
-                for (index, value) in values.iter().enumerate() {
-                    scan(value, &format!("{pointer}/{index}"), key, out);
-                    if out.len() >= 64 {
-                        break;
+        } else if is_result_key(key) {
+            match value {
+                Value::Array(items) => {
+                    if results_array.is_none() {
+                        results_array = Some(ptr.clone());
+                    }
+                    for (index, item) in items.iter().enumerate().take(32) {
+                        if let Some(slot) = extract_machine_slot(
+                            item,
+                            &format!("{ptr}/{index}"),
+                            Some((&ptr, index)),
+                            true,
+                        ) {
+                            results.push(slot);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(slot) = extract_machine_slot(value, &ptr, None, true) {
+                        results.push(slot);
                     }
                 }
             }
-            Value::String(_) if key == "tag" => out.push((pointer.into(), FieldKind::Tag)),
-            Value::String(_)
-                if matches!(
-                    key,
-                    "item"
-                        | "id"
-                        | "ingredient"
-                        | "ingredients"
-                        | "input"
-                        | "inputs"
-                        | "result"
-                        | "results"
-                        | "output"
-                        | "outputs"
-                        | "template"
-                        | "base"
-                        | "addition"
-                ) =>
-            {
-                out.push((pointer.into(), FieldKind::Id))
-            }
-            Value::Number(_)
-                if matches!(
-                    key,
-                    "count"
-                        | "amount"
-                        | "chance"
-                        | "duration"
-                        | "processing_time"
-                        | "processingTime"
-                        | "experience"
-                        | "cookingtime"
-                        | "ticks"
-                        | "time"
-                ) =>
-            {
-                out.push((pointer.into(), FieldKind::Number))
-            }
-            _ => {}
+        } else if let Value::Number(number) = value {
+            params.push(MachineParam {
+                pointer: ptr,
+                key: key.clone(),
+                value: number.clone(),
+            });
         }
     }
-    let mut fields = Vec::new();
-    scan(recipe, "", "", &mut fields);
-    fields
+
+    Some(MachineTemplate {
+        kind_id,
+        ingredients,
+        ingredients_array,
+        results,
+        results_array,
+        params,
+    })
+}
+
+pub fn set_machine_slot_id(recipe: &mut Value, slot: &MachineSlot, new_id: &str) -> bool {
+    let trimmed = new_id.trim();
+    let is_tag = trimmed.starts_with('#');
+    let bare = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !slot.parent_pointer.is_empty()
+        && matches!(slot.id_key.as_str(), "item" | "tag")
+        && let Some(Value::Object(parent)) = recipe.pointer_mut(&slot.parent_pointer)
+    {
+        let next_key = if is_tag { "tag" } else { "item" };
+        if next_key != slot.id_key {
+            parent.remove(&slot.id_key);
+        }
+        parent.insert(next_key.into(), Value::String(bare.to_owned()));
+        return true;
+    }
+    if let Some(Value::String(existing)) = recipe.pointer_mut(&slot.id_pointer) {
+        *existing = if slot.id_key == "tag" {
+            bare.to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        return true;
+    }
+    false
+}
+
+pub fn set_machine_slot_count(recipe: &mut Value, slot: &MachineSlot, count: u64) -> bool {
+    if let Some(ptr) = &slot.count_pointer
+        && let Some(target) = recipe.pointer_mut(ptr)
+    {
+        *target = json!(count);
+        return true;
+    }
+    if let Some(container) = &slot.count_container_pointer
+        && let Some(Value::Object(map)) = recipe.pointer_mut(container)
+    {
+        if count > 1 || map.contains_key("count") {
+            map.insert("count".into(), json!(count));
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+pub fn set_machine_slot_chance(recipe: &mut Value, slot: &MachineSlot, chance: f64) -> bool {
+    let clamped = chance.clamp(0.0, 1.0);
+    let rounded = (clamped * 1000.0).round() / 1000.0;
+    if let Some(ptr) = &slot.chance_pointer
+        && let Some(target) = recipe.pointer_mut(ptr)
+    {
+        if let Some(number) = serde_json::Number::from_f64(rounded) {
+            *target = Value::Number(number);
+            return true;
+        }
+        return false;
+    }
+    if rounded < 1.0
+        && let Some(Value::Object(map)) = recipe.pointer_mut(&slot.entry_pointer)
+        && let Some(number) = serde_json::Number::from_f64(rounded)
+    {
+        map.insert("chance".into(), Value::Number(number));
+        return true;
+    }
+    false
+}
+
+pub fn append_machine_entry(
+    recipe: &mut Value,
+    array_pointer: &str,
+    is_result: bool,
+    item_id: Option<&str>,
+) -> bool {
+    let Some(Value::Array(items)) = recipe.pointer_mut(array_pointer) else {
+        return false;
+    };
+    if items.len() >= 32 {
+        return false;
+    }
+    let id_value = item_id.unwrap_or("").trim();
+    let is_tag = !is_result && id_value.starts_with('#');
+    let bare = id_value.strip_prefix('#').unwrap_or(id_value);
+
+    let entry = if let Some(template) = items.last().cloned() {
+        let mut next = template;
+        if let Some(slot) = extract_machine_slot(&next, "", None, is_result) {
+            if let Value::Object(map) = &mut next {
+                map.remove("chance");
+                if map.contains_key("count") {
+                    map.insert("count".into(), json!(1));
+                }
+            }
+            set_machine_slot_id(&mut next, &slot, id_value);
+            next
+        } else if is_result {
+            json!({ "id": bare, "count": 1 })
+        } else if is_tag {
+            json!({ "tag": bare })
+        } else {
+            json!({ "item": bare })
+        }
+    } else if is_result {
+        json!({ "id": bare, "count": 1 })
+    } else if is_tag {
+        json!({ "tag": bare })
+    } else {
+        json!({ "item": bare })
+    };
+    items.push(entry);
+    true
+}
+
+pub fn remove_machine_entry(recipe: &mut Value, array_pointer: &str, index: usize) -> bool {
+    let Some(Value::Array(items)) = recipe.pointer_mut(array_pointer) else {
+        return false;
+    };
+    if index >= items.len() {
+        return false;
+    }
+    items.remove(index);
+    true
 }
 
 impl Draft {
@@ -337,19 +679,65 @@ pub fn save(
 mod tests {
     use super::*;
     #[test]
-    fn machine_template_fields_preserve_type_and_conditions() {
-        let recipe = json!({"type":"create:mixing","ingredients":[{"item":"minecraft:wheat"}],
-           "results":[{"id":"create:dough","count":2,"chance":0.5}],"processing_time":100,
-           "neoforge:conditions":[{"item":"example:condition"}]});
-        let fields = template_fields(&recipe);
-        assert!(fields.contains(&("/ingredients/0/item".into(), FieldKind::Id)));
-        assert!(fields.contains(&("/results/0/id".into(), FieldKind::Id)));
-        assert!(fields.contains(&("/results/0/count".into(), FieldKind::Number)));
-        assert!(fields.contains(&("/processing_time".into(), FieldKind::Number)));
-        assert!(
-            !fields
-                .iter()
-                .any(|(path, _)| path.contains("conditions") || path == "/type")
+    fn machine_template_parses_edits_and_preserves_conditions() {
+        let mut recipe = json!({
+            "type": "create:milling",
+            "ingredients": [{"item": "minecraft:allium"}],
+            "results": [
+                {"id": "minecraft:magenta_dye", "count": 2},
+                {"id": "minecraft:purple_dye", "count": 2, "chance": 0.1}
+            ],
+            "processing_time": 50,
+            "neoforge:conditions": [{"item": "example:condition"}]
+        });
+        let template = parse_machine_template(&recipe).unwrap();
+        assert_eq!(template.kind_id, "create:milling");
+        assert_eq!(template.ingredients.len(), 1);
+        assert_eq!(template.ingredients[0].id, "minecraft:allium");
+        assert_eq!(template.results.len(), 2);
+        assert_eq!(template.results[0].count, Some(2));
+        assert_eq!(template.results[1].chance, Some(0.1));
+        assert_eq!(template.params.len(), 1);
+        assert_eq!(template.params[0].key, "processing_time");
+
+        assert!(set_machine_slot_id(
+            &mut recipe,
+            &template.ingredients[0],
+            "#c:flowers"
+        ));
+        assert_eq!(recipe["ingredients"][0], json!({"tag": "c:flowers"}));
+
+        assert!(set_machine_slot_count(&mut recipe, &template.results[0], 4));
+        assert_eq!(recipe["results"][0]["count"], json!(4));
+
+        assert!(set_machine_slot_chance(
+            &mut recipe,
+            &template.results[0],
+            0.25
+        ));
+        assert_eq!(recipe["results"][0]["chance"], json!(0.25));
+
+        assert!(append_machine_entry(
+            &mut recipe,
+            template.results_array.as_deref().unwrap(),
+            true,
+            Some("minecraft:bone_meal")
+        ));
+        assert_eq!(recipe["results"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            recipe["results"][2],
+            json!({"id": "minecraft:bone_meal", "count": 1})
+        );
+
+        assert!(remove_machine_entry(
+            &mut recipe,
+            template.results_array.as_deref().unwrap(),
+            1
+        ));
+        assert_eq!(recipe["results"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            recipe["neoforge:conditions"],
+            json!([{"item": "example:condition"}])
         );
     }
     #[test]
