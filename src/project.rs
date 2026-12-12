@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::neoforge::{self, Metadata, Side};
+use crate::prism;
 
 pub struct Project {
     pub name: String,
@@ -14,12 +16,14 @@ pub struct Project {
     pub loader: Option<String>,
     pub files: Vec<ProjectFile>,
     pub diagnostics: Option<Diagnostics>,
+    pub prism_game: Option<PathBuf>,
 }
 
 pub struct ProjectFile {
     pub path: String,
     pub bytes: u64,
     pub mods: Vec<neoforge::Mod>,
+    pub editable_mod: Option<OsString>,
 }
 
 #[derive(Default)]
@@ -57,6 +61,7 @@ struct PackFile {
 }
 
 pub fn open(source: PathBuf) -> io::Result<Project> {
+    let source = std::path::absolute(source)?;
     if source.is_dir() {
         open_folder(source)
     } else {
@@ -65,11 +70,20 @@ pub fn open(source: PathBuf) -> io::Result<Project> {
 }
 
 fn open_folder(source: PathBuf) -> io::Result<Project> {
-    let name = source
-        .file_name()
-        .unwrap_or(source.as_os_str())
-        .to_string_lossy()
-        .into_owned();
+    let instance = prism::find(&source)?;
+    let source = instance
+        .as_ref()
+        .map_or(source, |instance| instance.root.clone());
+    let game = instance
+        .as_ref()
+        .map_or(source.as_path(), |instance| instance.game.as_path());
+    let folder_name = || {
+        source
+            .file_name()
+            .unwrap_or(source.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    };
     let mut files = Vec::new();
     let mut bundled = Vec::new();
     let mut diagnostics = Diagnostics::default();
@@ -79,7 +93,7 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
         ("resourcepacks", &["zip"][..]),
         ("shaderpacks", &["zip"][..]),
     ] {
-        let entries = match fs::read_dir(source.join(folder)) {
+        let entries = match fs::read_dir(game.join(folder)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -118,6 +132,11 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
                     path,
                     bytes: metadata.len(),
                     mods,
+                    editable_mod: (cfg!(windows)
+                        && folder == "mods"
+                        && instance.is_some()
+                        && prism::mod_enabled(&entry.file_name()).is_some())
+                    .then(|| entry.file_name()),
                 });
             }
         }
@@ -126,13 +145,23 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     diagnostics.unreadable.sort_unstable();
     diagnostics.missing = missing_dependencies(&files, &bundled);
+    let (name, minecraft, loader, prism_game) = match instance {
+        Some(instance) => (
+            instance.name.unwrap_or_else(folder_name),
+            instance.minecraft,
+            instance.loader,
+            Some(instance.game),
+        ),
+        None => (folder_name(), None, None, None),
+    };
     Ok(Project {
         name,
         source,
-        minecraft: None,
-        loader: None,
+        minecraft,
+        loader,
         files,
         diagnostics: Some(diagnostics),
+        prism_game,
     })
 }
 
@@ -210,6 +239,7 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
             path: file.path,
             bytes: file.file_size,
             mods: Vec::new(),
+            editable_mod: None,
         })
         .collect();
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
@@ -221,6 +251,7 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
         loader,
         files,
         diagnostics: None,
+        prism_game: None,
     })
 }
 
@@ -229,6 +260,69 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn opens_prism_instance_and_game_folder_as_the_same_project() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let game = root.join(".minecraft");
+        fs::create_dir_all(game.join("mods"))?;
+        fs::write(root.join("instance.cfg"), "[General]\nname=Сборка Prism\n")?;
+        fs::write(
+            root.join("mmc-pack.json"),
+            br#"{
+            "components":[
+                {"uid":"net.minecraft","version":"1.21.1"},
+                {"uid":"net.neoforged","version":"21.1.233"}
+            ]
+        }"#,
+        )?;
+        fs::write(game.join("mods/Example.jar.disabled"), b"disabled")?;
+        let from_instance = open(root.to_owned())?;
+        let from_game = open(game.clone())?;
+        assert_eq!(from_instance.name, "Сборка Prism");
+        assert_eq!(from_instance.minecraft.as_deref(), Some("1.21.1"));
+        assert_eq!(from_instance.loader.as_deref(), Some("NeoForge 21.1.233"));
+        assert_eq!(from_instance.prism_game.as_deref(), Some(game.as_path()));
+        assert_eq!(from_game.source, from_instance.source);
+        assert_eq!(from_game.files[0].path, "mods/Example.jar.disabled");
+        assert_eq!(from_game.diagnostics.unwrap().unreadable.len(), 0);
+
+        fs::create_dir(root.join("minecraft"))?;
+        assert_eq!(
+            open(root.to_owned())?.prism_game,
+            Some(root.join("minecraft"))
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn toggles_prism_mod_without_replacing_existing_file() -> io::Result<()> {
+        use std::ffi::OsStr;
+
+        let directory = tempfile::tempdir()?;
+        let game = directory.path();
+        let mods = game.join("mods");
+        fs::create_dir(&mods)?;
+        let enabled = mods.join("Мод.JAR");
+        let disabled = mods.join("Мод.JAR.disabled");
+        fs::write(&enabled, b"enabled")?;
+        fs::write(&disabled, b"another file")?;
+        assert!(prism::toggle_mod(game, OsStr::new("Мод.JAR")).is_err());
+        assert_eq!(fs::read(&enabled)?, b"enabled");
+        assert_eq!(fs::read(&disabled)?, b"another file");
+        fs::remove_file(&disabled)?;
+
+        prism::toggle_mod(game, OsStr::new("Мод.JAR"))?;
+        assert!(!enabled.exists());
+        assert_eq!(fs::read(&disabled)?, b"enabled");
+        prism::toggle_mod(game, OsStr::new("Мод.JAR.disabled"))?;
+        assert!(!disabled.exists());
+        assert_eq!(fs::read(&enabled)?, b"enabled");
+        assert!(prism::toggle_mod(game, OsStr::new("../Мод.JAR")).is_err());
+        Ok(())
+    }
 
     fn write_jar<W: Write + io::Seek>(
         writer: W,
