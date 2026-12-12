@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 
-use eframe::egui;
+use eframe::egui::{self, *};
 
 use crate::locale::Text;
 use crate::neoforge::Side;
@@ -72,32 +72,7 @@ impl Workspace {
             return None;
         }
 
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text(text.search)
-                    .desired_width(235.0),
-            );
-            egui::ComboBox::from_id_salt("file_sort")
-                .selected_text(match self.sort {
-                    Sort::Name => text.sort_name,
-                    Sort::Size => text.sort_size,
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.sort, Sort::Name, text.sort_name);
-                    ui.selectable_value(&mut self.sort, Sort::Size, text.sort_size);
-                });
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (filter, label) in [
-                (FileFilter::All, text.all_files),
-                (FileFilter::Mods, text.mods),
-                (FileFilter::ResourcePacks, text.resourcepacks),
-                (FileFilter::Shaders, text.shaders),
-            ] {
-                ui.selectable_value(&mut self.filter, filter, label);
-            }
-        });
+        self.toolbar(ui, text);
         if project.prism_game.is_some() && cfg!(windows) {
             ui.weak(text.prism_edit_hint);
         }
@@ -143,112 +118,314 @@ impl Workspace {
             show_details(ui, text, file, &mut self.selected);
         }
 
-        let width = (ui.available_width() - 5.0 * ui.spacing().item_spacing.x - 12.0).max(0.0);
-        let columns = [
-            width * 0.35,
-            width * 0.16,
-            width * 0.13,
-            width * 0.15,
-            width * 0.10,
-            width * 0.11,
-        ];
-        ui.horizontal(|ui| {
-            for (width, label) in columns.into_iter().zip([
-                text.name,
-                text.version,
-                text.source,
-                text.side,
-                text.size,
-                text.status,
-            ]) {
-                cell(ui, width, egui::RichText::new(label).weak().strong());
-            }
-        });
-        ui.separator();
         let mut toggle = None;
-        egui::ScrollArea::vertical().show_rows(ui, 30.0, files.len(), |ui, range| {
-            for index in range {
-                let file = files[index];
-                if index % 2 == 0 {
-                    let rect = egui::Rect::from_min_size(
-                        ui.cursor().min,
-                        egui::vec2(ui.available_width(), 30.0),
+        ScrollArea::horizontal()
+            .id_salt("table_x")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let width = ui.available_width().max(770.);
+                let (header, _) = ui.allocate_exact_size(vec2(width, 32.), Sense::hover());
+                let columns = Columns::new(header);
+                for (i, label) in [
+                    text.name,
+                    text.version,
+                    text.source,
+                    text.side,
+                    text.size,
+                    text.on,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    cell(
+                        ui,
+                        columns.at(i + 2, header),
+                        label,
+                        13.,
+                        ui.visuals().weak_text_color(),
                     );
-                    ui.painter()
-                        .rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
                 }
-                ui.horizontal(|ui| {
-                    let selected = self.selected.as_deref() == Some(&file.path);
-                    let size = egui::vec2(columns[0], 30.0);
-                    if ui
-                        .allocate_ui_with_layout(
-                            size,
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Button::selectable(selected, file.name())
-                                        .min_size(size)
-                                        .truncate(),
-                                )
-                            },
-                        )
-                        .inner
-                        .on_hover_text(&file.path)
-                        .clicked()
-                    {
-                        self.selected = Some(file.path.clone());
-                    }
-                    for (width, value) in columns[1..5].iter().zip([
-                        file.version().unwrap_or("—").to_owned(),
-                        file.catalog.unwrap_or("—").to_owned(),
-                        file.side()
-                            .map(|side| side_name(text, side))
-                            .unwrap_or("—")
-                            .to_owned(),
-                        format_size(file.bytes),
-                    ]) {
-                        cell(ui, *width, value);
-                    }
-                    if let Some(enabled) = file.enabled {
-                        let label = if enabled { text.on } else { text.off };
-                        let action = if enabled { text.disable } else { text.enable };
-                        if let Some(name) = &file.editable_mod {
-                            let response = ui
-                                .add_enabled_ui(can_edit, |ui| {
-                                    ui.add_sized(
-                                        [columns[5], 24.0],
-                                        egui::Button::selectable(enabled, label),
-                                    )
+                divider(ui, header);
+                ScrollArea::vertical()
+                    .id_salt("file_rows")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 44., files.len(), |ui, range| {
+                        for index in range {
+                            let file = files[index];
+                            let (row, _) = ui.allocate_exact_size(vec2(width, 44.), Sense::hover());
+                            if ui
+                                .push_id(&file.path, |ui| {
+                                    self.row(ui, text, file, &columns, row, can_edit)
                                 })
                                 .inner
-                                .on_hover_text(action);
-                            if response.clicked() {
-                                toggle = Some(name.clone());
+                            {
+                                toggle = file.editable_mod.clone();
                             }
-                        } else {
-                            cell(ui, columns[5], label);
                         }
-                    } else {
-                        cell(ui, columns[5], "—");
-                    }
-                });
-            }
-        });
+                    });
+            });
         toggle
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, text: &Text) {
+        ScrollArea::horizontal().id_salt("filters").show(ui, |ui| {
+            let tabs = [
+                (FileFilter::All, text.all_files),
+                (FileFilter::Mods, text.mods),
+                (FileFilter::ResourcePacks, text.resourcepacks),
+                (FileFilter::Shaders, text.shaders),
+            ];
+            let widths = tabs.map(|(_, label)| {
+                ui.painter()
+                    .layout_no_wrap(label.to_owned(), FontId::proportional(14.), Color32::WHITE)
+                    .size()
+                    .x
+                    .ceil()
+                    + 18.
+            });
+            let search_width =
+                (ui.available_width() - widths.iter().sum::<f32>() - 140. - 5. * 6.).max(150.);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                ui.spacing_mut().interact_size.y = 32.;
+                ui.spacing_mut().button_padding = vec2(8., 4.);
+                ui.add_sized(
+                    [search_width, 32.],
+                    TextEdit::singleline(&mut self.search)
+                        .hint_text(text.search)
+                        .margin(Margin::symmetric(10, 0))
+                        .vertical_align(Align::Center),
+                );
+                for ((filter, label), width) in tabs.into_iter().zip(widths) {
+                    let active = self.filter == filter;
+                    let v = ui.visuals();
+                    let color = if active {
+                        v.strong_text_color()
+                    } else {
+                        v.weak_text_color()
+                    };
+                    let fill = if active {
+                        v.faint_bg_color
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if ui
+                        .add_sized(
+                            [width, 32.],
+                            Button::new(RichText::new(label).color(color))
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(6),
+                        )
+                        .clicked()
+                    {
+                        self.filter = filter;
+                    }
+                }
+                ComboBox::from_id_salt("file_sort")
+                    .width(140.)
+                    .selected_text(match self.sort {
+                        Sort::Name => text.sort_name,
+                        Sort::Size => text.sort_size,
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.sort, Sort::Name, text.sort_name);
+                        ui.selectable_value(&mut self.sort, Sort::Size, text.sort_size);
+                    });
+            });
+        });
+    }
+
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        text: &Text,
+        file: &ProjectFile,
+        columns: &Columns,
+        row: Rect,
+        can_edit: bool,
+    ) -> bool {
+        let col = |i| columns.at(i, row);
+        let selected = self.selected.as_deref().is_some_and(|path| {
+            path == file.path || path.strip_suffix(".disabled").unwrap_or(path) == file.key()
+        });
+        let check = ui.interact(col(0), ui.id().with("check"), Sense::click());
+        check.widget_info(|| {
+            WidgetInfo::selected(WidgetType::Checkbox, true, selected, file.name())
+        });
+        let details = ui
+            .interact(
+                col(1).union(col(2)),
+                ui.id().with("details"),
+                Sense::click(),
+            )
+            .on_hover_text(&file.path);
+        details.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, file.name()));
+        if details.clicked() || check.clicked() {
+            self.selected = if check.clicked() && selected {
+                None
+            } else {
+                Some(file.path.clone())
+            };
+        }
+        let v = ui.visuals();
+        let fg = v.text_color();
+        let muted = v.weak_text_color();
+        let p = ui.painter();
+        if details.hovered() || details.has_focus() {
+            p.rect_filled(row, 0, v.faint_bg_color);
+        }
+        let box_rect = Rect::from_center_size(col(0).center(), Vec2::splat(15.));
+        if selected {
+            p.rect_filled(box_rect, 3, crate::design::ACCENT);
+            let c = box_rect.center();
+            p.add(Shape::line(
+                vec![c + vec2(-4., 0.), c + vec2(-1., 3.), c + vec2(4., -3.)],
+                Stroke::new(1.6_f32, Color32::from_gray(20)),
+            ));
+        } else {
+            p.rect_stroke(
+                box_rect,
+                3,
+                Stroke::new(
+                    1.0_f32,
+                    if check.hovered() || check.has_focus() {
+                        fg
+                    } else {
+                        muted
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        let tile = Rect::from_center_size(col(1).left_center() + vec2(14., 0.), Vec2::splat(28.));
+        p.rect_filled(tile, 6, v.faint_bg_color);
+        p.text(
+            tile.center(),
+            Align2::CENTER_CENTER,
+            file.name().chars().next().unwrap_or('?'),
+            FontId::proportional(14.),
+            fg,
+        );
+        cell(ui, col(2), file.name(), 14., fg);
+        cell(ui, col(3), file.version().unwrap_or("—"), 14., fg);
+        cell(ui, col(4), file.catalog.unwrap_or("—"), 13., muted);
+        if let Some(side) = file.side() {
+            let label = side_name(text, side);
+            let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(12.), fg);
+            let badge = Rect::from_min_size(
+                col(5).left_center() - vec2(0., 11.),
+                vec2(galley.size().x + 14., 22.),
+            );
+            p.rect_filled(badge, 4, v.faint_bg_color);
+            p.galley(badge.center() - galley.size() * 0.5, galley, fg);
+        } else {
+            cell(ui, col(5), "—", 13., muted);
+        }
+        cell(ui, col(6), &format_size(file.bytes), 13., muted);
+        divider(ui, row);
+        if let Some(enabled) = file.enabled {
+            return switch(
+                ui,
+                col(7),
+                enabled,
+                can_edit && file.editable_mod.is_some(),
+                text,
+            );
+        }
+        cell(ui, col(7), "—", 13., muted);
+        false
     }
 }
 
-fn cell(ui: &mut egui::Ui, width: f32, label: impl Into<egui::WidgetText>) {
-    let label = label.into();
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 30.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| ui.add(egui::Label::new(label.clone()).truncate()),
-    )
-    .inner
-    .on_hover_text(label);
+struct Columns([f32; 9]);
+
+impl Columns {
+    fn new(header: Rect) -> Self {
+        let mut edges = [header.left(); 9];
+        let widths = [32., 36., header.width() - 618., 180., 100., 120., 90., 60.];
+        for (i, width) in widths.into_iter().enumerate() {
+            edges[i + 1] = edges[i] + width;
+        }
+        Self(edges)
+    }
+    fn at(&self, i: usize, row: Rect) -> Rect {
+        Rect::from_x_y_ranges(self.0[i]..=self.0[i + 1], row.y_range())
+    }
 }
 
+fn divider(ui: &Ui, r: Rect) {
+    let color = if ui.visuals().dark_mode {
+        Color32::from_white_alpha(15)
+    } else {
+        Color32::from_black_alpha(15)
+    };
+    ui.painter()
+        .hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0_f32, color));
+}
+
+fn cell(ui: &Ui, r: Rect, label: &str, size: f32, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        FontId::proportional(size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 8.);
+    let galley = ui.painter().layout_job(job);
+    if galley.elided {
+        ui.interact(
+            r,
+            ui.id().with(("full", r.left().to_bits())),
+            Sense::hover(),
+        )
+        .on_hover_text(label);
+    }
+    ui.painter().galley(
+        r.left_center() - vec2(0., galley.size().y * 0.5),
+        galley,
+        color,
+    );
+}
+
+fn switch(ui: &Ui, r: Rect, on: bool, editable: bool, text: &Text) -> bool {
+    let track = Rect::from_center_size(r.left_center() + vec2(17., 0.), vec2(34., 18.));
+    let response = ui.interact(
+        track,
+        ui.id().with("switch"),
+        if editable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let action = if on { text.disable } else { text.enable };
+    let status = if on { text.on } else { text.off };
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, editable, on, action));
+    let fill = if on {
+        crate::design::ACCENT
+    } else {
+        Color32::from_gray(90)
+    };
+    ui.painter().rect_filled(track, 9, fill);
+    if editable && (response.has_focus() || response.hovered()) {
+        ui.painter().rect_stroke(
+            track.expand(2.),
+            11,
+            Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
+            StrokeKind::Outside,
+        );
+    }
+    ui.painter().circle_filled(
+        track.center() + vec2(if on { 8. } else { -8. }, 0.),
+        6.5,
+        Color32::WHITE,
+    );
+    response
+        .on_hover_text(if editable { action } else { status })
+        .clicked()
+        && editable
+}
 fn format_size(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     if bytes >= MIB {
@@ -362,4 +539,77 @@ fn show_diagnostics(ui: &mut egui::Ui, text: &Text, project: &Project) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale::Language;
+
+    #[test]
+    fn file_grid_aligns_in_both_languages() {
+        let project = Project {
+            name: "Test".into(),
+            source: Default::default(),
+            minecraft: None,
+            loader: None,
+            files: (0..200)
+                .map(|i| ProjectFile {
+                    path: format!("mods/Test{i:03}.jar"),
+                    bytes: 1024,
+                    mods: vec![],
+                    editable_mod: None,
+                    enabled: Some(true),
+                    index: None,
+                    catalog: Some("Modrinth"),
+                })
+                .collect(),
+            diagnostics: None,
+            prism_game: None,
+            snapshot: None,
+        };
+        for language in [Language::Russian, Language::English] {
+            let text = language.text();
+            for width in [490., 930., 1600.] {
+                let ctx = Context::default();
+                crate::design::apply_theme(&ctx, false);
+                let mut workspace = Workspace::default();
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        workspace.show(ui, text, &project, false, true);
+                    });
+                });
+                let positions = |label: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let names = positions("Test000.jar");
+                assert_eq!(names[0].x, positions(text.name)[0].x);
+                assert_eq!(positions("Test001.jar")[0].y - names[0].y, 44.);
+                let sources = positions("Modrinth");
+                assert!((2..20).contains(&sources.len()));
+                assert!(
+                    sources
+                        .iter()
+                        .all(|pos| pos.x == positions(text.source)[0].x)
+                );
+                assert_eq!(
+                    positions(text.side)[0].x - positions(text.source)[0].x,
+                    100.
+                );
+                assert_eq!(positions(text.on)[0].x - positions(text.version)[0].x, 490.);
+                assert_eq!(positions(text.mods)[0].y, positions(text.shaders)[0].y);
+            }
+        }
+    }
 }

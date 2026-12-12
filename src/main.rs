@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod design;
 mod folder_snapshot;
 mod home;
 mod locale;
@@ -22,7 +23,7 @@ fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 660.0])
+            .with_inner_size([1200.0, 740.0])
             .with_min_inner_size([760.0, 460.0]),
         ..Default::default()
     };
@@ -95,7 +96,7 @@ impl Modklin {
             .and_then(|storage| storage.get_string("theme"))
             .as_deref()
             == Some("light");
-        apply_theme(&context.egui_ctx, light_theme);
+        design::apply_theme(&context.egui_ctx, light_theme);
         let recent = context
             .storage
             .and_then(|storage| eframe::get_value(storage, home::RECENT_KEY))
@@ -283,41 +284,44 @@ impl Modklin {
                     ui.selectable_value(&mut self.light_theme, true, text.light);
                 });
                 if previous != self.light_theme {
-                    apply_theme(ui.ctx(), self.light_theme);
+                    design::apply_theme(ui.ctx(), self.light_theme);
                 }
             });
     }
 
     fn show_sidebar(&mut self, context: &egui::Context, text: &Text) {
-        let visuals = &context.style().visuals;
         egui::SidePanel::left("navigation")
             .resizable(false)
-            .exact_width(206.0)
+            .show_separator_line(false)
+            .exact_width(230.0)
             .frame(
                 egui::Frame::new()
-                    .fill(visuals.extreme_bg_color)
-                    .inner_margin(egui::Margin::symmetric(14, 18)),
+                    .fill(context.style().visuals.extreme_bg_color)
+                    .inner_margin(egui::Margin::symmetric(10, 16)),
             )
             .show(context, |ui| {
-                ui.set_min_width(178.0);
-                ui.label(egui::RichText::new("Modklin").size(23.0).strong());
-                ui.add_space(16.0);
-                navigation(ui, &mut self.page, Page::Projects, text.projects);
-                ui.add_space(5.0);
-                navigation(ui, &mut self.page, Page::Settings, text.settings);
-
+                ui.set_width(210.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Modklin").size(20.0).strong());
+                });
+                ui.add_space(22.0);
+                design::group(ui, text.navigation);
+                design::navigation(ui, &mut self.page, Page::Projects, text.projects);
                 if let Some(project) = &self.project {
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(9.0);
-                    ui.weak(text.current_project);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&project.name).strong()).truncate(),
-                    )
-                    .on_hover_text(project.source.display().to_string());
-                    ui.add_space(8.0);
-                    navigation(ui, &mut self.page, Page::Files, text.files);
-                    ui.add_space(4.0);
+                    ui.add_space(18.0);
+                    design::group(ui, text.current_project);
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&project.name).strong())
+                                .truncate(),
+                        )
+                        .on_hover_text(project.source.display().to_string());
+                    });
+                    ui.add_space(5.0);
+                    design::navigation(ui, &mut self.page, Page::Files, text.files);
                     let issues = project
                         .diagnostics
                         .as_ref()
@@ -327,62 +331,14 @@ impl Modklin {
                     } else {
                         text.diagnostics.to_owned()
                     };
-                    navigation(ui, &mut self.page, Page::Diagnostics, diagnostics);
+                    design::navigation(ui, &mut self.page, Page::Diagnostics, &diagnostics);
                 }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    design::navigation(ui, &mut self.page, Page::Settings, text.settings);
+                });
             });
     }
 }
-
-fn navigation(
-    ui: &mut egui::Ui,
-    page: &mut Page,
-    target: Page,
-    label: impl Into<egui::WidgetText>,
-) {
-    let active = *page == target;
-    let size = egui::vec2(ui.available_width(), 31.0);
-    let button = egui::Button::selectable(active, label)
-        .min_size(size)
-        .truncate();
-    if ui
-        .allocate_ui_with_layout(
-            size,
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| ui.add(button),
-        )
-        .inner
-        .clicked()
-    {
-        *page = target;
-    }
-}
-
-fn apply_theme(context: &egui::Context, light: bool) {
-    let mut visuals = if light {
-        egui::Visuals::light()
-    } else {
-        egui::Visuals::dark()
-    };
-    let rgb = egui::Color32::from_rgb;
-    if light {
-        visuals.panel_fill = rgb(249, 246, 239);
-        visuals.extreme_bg_color = rgb(239, 233, 223);
-        visuals.selection.bg_fill = rgb(233, 203, 169);
-    } else {
-        visuals.panel_fill = rgb(27, 35, 40);
-        visuals.extreme_bg_color = rgb(19, 26, 31);
-        visuals.faint_bg_color = rgb(33, 43, 49);
-        visuals.selection.bg_fill = rgb(102, 69, 45);
-        visuals.selection.stroke.color = rgb(255, 226, 192);
-        visuals.widgets.noninteractive.fg_stroke.color = rgb(207, 220, 224);
-    }
-    context.set_visuals(visuals);
-    context.style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 5.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    });
-}
-
 impl eframe::App for Modklin {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let value = match self.language {
@@ -404,9 +360,12 @@ impl eframe::App for Modklin {
 
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::central_panel(&context.style()).inner_margin(egui::Margin::same(22)),
+                egui::Frame::new()
+                    .fill(context.style().visuals.extreme_bg_color)
+                    .inner_margin(20),
             )
             .show(context, |ui| {
+                design::surface(ui);
                 if self.pending.as_ref().is_some_and(|job| !job.watch) {
                     ui.horizontal(|ui| {
                         ui.spinner();
