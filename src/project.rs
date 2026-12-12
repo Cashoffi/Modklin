@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use crate::folder_snapshot::Snapshot;
-use crate::neoforge::{self, Metadata, Side};
+use crate::jar::{self, Metadata, Side};
 use crate::prism;
 
 pub struct Project {
@@ -24,7 +24,7 @@ pub struct Project {
 pub struct ProjectFile {
     pub path: String,
     pub bytes: u64,
-    pub mods: Vec<neoforge::Mod>,
+    pub mods: Vec<jar::Mod>,
     pub editable: bool,
     pub enabled: Option<bool>,
     pub index: Option<prism::IndexedMod>,
@@ -43,7 +43,7 @@ impl ProjectFile {
     pub fn name(&self) -> &str {
         self.mods
             .first()
-            .map(neoforge::Mod::name)
+            .map(jar::Mod::name)
             .or_else(|| self.index.as_ref()?.name.as_deref())
             .unwrap_or_else(|| self.key().rsplit('/').next().unwrap_or(&self.path))
     }
@@ -56,11 +56,11 @@ impl ProjectFile {
     }
 
     pub fn side(&self) -> Option<Side> {
-        match self.index.as_ref()?.side.as_deref()? {
-            "both" => Some(Side::Both),
-            "client" => Some(Side::Client),
-            "server" => Some(Side::Server),
-            _ => None,
+        match self.index.as_ref().and_then(|index| index.side.as_deref()) {
+            Some("both") => Some(Side::Both),
+            Some("client") => Some(Side::Client),
+            Some("server") => Some(Side::Server),
+            _ => self.mods.first()?.side,
         }
     }
 }
@@ -112,6 +112,7 @@ pub fn open(source: PathBuf) -> io::Result<Project> {
 
 fn open_folder(source: PathBuf) -> io::Result<Project> {
     let instance = prism::find(&source)?;
+    let loader_hint = instance.as_ref().and_then(|instance| instance.mod_loader);
     let source = instance
         .as_ref()
         .map_or(source, |instance| instance.root.clone());
@@ -166,7 +167,7 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
                     None
                 };
                 let mods = if folder == "mods" {
-                    match neoforge::read(&disk_path) {
+                    match jar::read(&disk_path, loader_hint) {
                         Ok(Metadata {
                             mods,
                             bundled: nested,
@@ -233,20 +234,22 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
 
 fn missing_dependencies(
     files: &[ProjectFile],
-    bundled: &[(String, neoforge::Mod)],
+    bundled: &[(String, jar::Mod)],
 ) -> Vec<MissingDependency> {
     let mods = files
         .iter()
         .filter(|file| file.enabled == Some(true))
         .flat_map(|file| file.mods.iter().map(|entry| (file.path.as_str(), entry)))
         .chain(bundled.iter().map(|(path, entry)| (path.as_str(), entry)));
-    let installed: HashSet<_> = mods.clone().map(|(_, entry)| entry.id.as_str()).collect();
+    let installed: HashSet<_> = mods
+        .clone()
+        .flat_map(|(_, entry)| entry.provided_ids())
+        .collect();
     let mut missing = Vec::new();
     for (source, entry) in mods {
         for dependency in &entry.dependencies {
-            if dependency.required()
-                && !matches!(dependency.id.as_str(), "minecraft" | "neoforge")
-                && !installed.contains(dependency.id.as_str())
+            if entry.requires_mod(&dependency.id)
+                && !installed.contains(&(entry.loader, dependency.id.as_str()))
             {
                 missing.push(MissingDependency {
                     source: source.to_owned(),
@@ -419,6 +422,63 @@ mod tests {
             archive.write_all(data)?;
         }
         archive.finish()
+    }
+
+    #[test]
+    fn scans_fabric_dependencies_and_respects_prism_loader()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mods = root.join("minecraft/mods");
+        fs::create_dir_all(&mods)?;
+        let pack = root.join("mmc-pack.json");
+        fs::write(
+            &pack,
+            br#"{"components":[{"uid":"net.fabricmc.fabric-loader","version":"0.16"}]}"#,
+        )?;
+        let nested = write_jar(
+            io::Cursor::new(Vec::new()),
+            &[(
+                "fabric.mod.json",
+                br#"{"id":"lib","version":"2","provides":["alias"]}"#,
+            )],
+        )?
+        .into_inner();
+        write_jar(File::create(mods.join("app.jar"))?, &[
+            ("fabric.mod.json", br#"{"id":"app","name":"Example","version":"1.0","environment":"client",
+                "jars":[{"file":"lib.jar"}],"depends":{"minecraft":"*","fabricloader":"*","java":"*",
+                "lib":"*","alias":"*","api":["1","2"]}}"#),
+            ("lib.jar", &nested),
+            ("META-INF/neoforge.mods.toml", b"[[mods]]\nmodId='neo'"),
+        ])?;
+        let disabled = mods.join("api.jar.disabled");
+        write_jar(
+            File::create(&disabled)?,
+            &[("fabric.mod.json", br#"{"id":"api","version":"2"}"#)],
+        )?;
+        let project = open(root.into())?;
+        assert_eq!(project.files[0].version(), Some("2"));
+        let app = &project.files[1];
+        assert_eq!(app.name(), "Example");
+        assert_eq!(app.version(), Some("1.0"));
+        assert!(app.side() == Some(Side::Client));
+        let report = project.diagnostics.unwrap();
+        assert_eq!(report.recognized_jars, 1);
+        assert_eq!(report.missing.len(), 1);
+        assert_eq!(report.missing[0].dependency_id, "api");
+        assert_eq!(report.missing[0].version_range.as_deref(), Some("1 || 2"));
+        fs::rename(disabled, mods.join("api.jar"))?;
+        let report = open(root.into())?.diagnostics.unwrap();
+        assert_eq!(report.recognized_jars, 2);
+        assert!(report.missing.is_empty());
+        fs::write(
+            pack,
+            br#"{"components":[{"uid":"net.neoforged","version":"21"}]}"#,
+        )?;
+        let project = open(root.into())?;
+        assert_eq!(project.files[1].name(), "neo");
+        assert_eq!(project.diagnostics.unwrap().unrecognized_jars, 1);
+        Ok(())
     }
 
     #[test]

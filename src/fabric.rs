@@ -1,16 +1,25 @@
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::Path;
-
+use crate::jar::{self, MAX_METADATA, Side, read_entry};
 use serde::Deserialize;
-use zip::{ZipArchive, result::ZipError};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Seek};
+use zip::ZipArchive;
 
-const METADATA: &str = "fabric.mod.json";
-const MAX_METADATA: u64 = 1024 * 1024;
+pub const METADATA: &str = "fabric.mod.json";
 
 #[derive(Debug, Deserialize)]
-pub struct Metadata {
+struct EmbeddedJar {
+    file: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Metadata {
+    name: Option<String>,
+    description: Option<String>,
+    environment: Option<String>,
+    #[serde(default)]
+    provides: Vec<String>,
+    #[serde(default)]
+    jars: Vec<EmbeddedJar>,
     pub id: String,
     pub version: String,
     #[serde(default)]
@@ -24,28 +33,61 @@ pub enum Requirement {
     AnyOf(Vec<String>),
 }
 
-/// Returns None only when the archive has no root fabric.mod.json.
-pub fn read(path: &Path) -> io::Result<Option<Metadata>> {
-    let mut jar = ZipArchive::new(File::open(path)?)?;
-    let entry = match jar.by_name(METADATA) {
-        Ok(entry) => entry,
-        Err(ZipError::FileNotFound) => return Ok(None),
-        Err(error) => return Err(error.into()),
+fn metadata<R: Read + Seek>(jar: &mut ZipArchive<R>) -> io::Result<Option<Metadata>> {
+    let Some(data) = read_entry(jar, METADATA, MAX_METADATA)? else {
+        return Ok(None);
     };
-    let mut data = Vec::new();
-    entry.take(MAX_METADATA + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_METADATA {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "fabric.mod.json exceeds the reading limit",
-        ));
-    }
     Ok(Some(serde_json::from_slice(&data)?))
+}
+
+pub fn read_archive<R: Read + Seek>(
+    jar: &mut ZipArchive<R>,
+) -> io::Result<(Vec<jar::Mod>, Vec<String>)> {
+    let Some(m) = metadata(jar)? else {
+        return Ok((vec![], vec![]));
+    };
+    let side = match m.environment.as_deref() {
+        Some("client") => Some(Side::Client),
+        Some("server") => Some(Side::Server),
+        Some("*") | None => Some(Side::Both),
+        _ => None,
+    };
+    let dependencies = m
+        .depends
+        .into_iter()
+        .map(|(id, requirement)| jar::Dependency {
+            id,
+            version_range: Some(match requirement {
+                Requirement::Range(value) => value,
+                Requirement::AnyOf(values) => values.join(" || "),
+            }),
+            side: side.unwrap_or_default(),
+        })
+        .collect();
+    let entry = jar::Mod {
+        loader: jar::Loader::Fabric,
+        id: m.id,
+        display_name: m.name,
+        version: Some(m.version),
+        aliases: m.provides,
+        description: m.description,
+        authors: None,
+        license: None,
+        side,
+        dependencies,
+    };
+    Ok((
+        vec![entry],
+        m.jars.into_iter().map(|jar| jar.file).collect(),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn read(path: &std::path::Path) -> io::Result<Option<Metadata>> {
+        metadata(&mut ZipArchive::new(std::fs::File::open(path)?)?)
+    }
     use std::io::Write;
     use tempfile::NamedTempFile;
     use zip::{ZipWriter, write::SimpleFileOptions};

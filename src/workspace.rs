@@ -3,8 +3,8 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, *};
 
+use crate::jar::Side;
 use crate::locale::Text;
-use crate::neoforge::Side;
 use crate::project::{Project, ProjectFile};
 
 #[derive(Default)]
@@ -572,11 +572,7 @@ fn show_details(ui: &mut egui::Ui, text: &Text, file: &ProjectFile, selected: &m
                         if let Some(description) = &entry.description {
                             ui.label(description);
                         }
-                        for dependency in entry
-                            .dependencies
-                            .iter()
-                            .filter(|dependency| dependency.required())
-                        {
+                        for dependency in &entry.dependencies {
                             ui.weak(format!(
                                 "{} {} {} · {}",
                                 text.requires,
@@ -662,6 +658,57 @@ mod tests {
             prism_game: None,
             snapshot: None,
         }
+    }
+
+    #[test]
+    fn fabric_details_and_diagnostics_in_both_languages() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let mods = dir.path().join("mods");
+        std::fs::create_dir(&mods)?;
+        let mut jar = zip::ZipWriter::new(std::fs::File::create(mods.join("sample.jar"))?);
+        jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        jar.write_all(br#"{"id":"demo_id","name":"Example","version":"2.3","environment":"client","depends":{"library":">=1"}}"#)?;
+        jar.finish()?;
+        let project = crate::project::open(dir.path().into())?;
+        for language in [Language::Russian, Language::English] {
+            let text = language.text();
+            for light in [false, true] {
+                let ctx = Context::default();
+                crate::design::apply_theme(&ctx, light);
+                let mut workspace = Workspace {
+                    search: "demo_id".into(),
+                    selected: Some(project.files[0].path.clone()),
+                    ..Default::default()
+                };
+                for diagnostics in [false, true] {
+                    let output = ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(940., 670.))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().show(ctx, |ui| {
+                                workspace.show(ui, text, &project, diagnostics, false);
+                            });
+                        },
+                    );
+                    let has = |value: &str| {
+                        output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(value)))
+                    };
+                    assert!(has(&format!("{} library >=1", text.requires)));
+                    assert!(has(text.client));
+                    if diagnostics {
+                        assert!(has(text.possible_missing));
+                    } else {
+                        assert!(has("Example · demo_id"));
+                        assert!(has("2.3"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

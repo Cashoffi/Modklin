@@ -13,6 +13,7 @@ pub struct Instance {
     pub name: Option<String>,
     pub minecraft: Option<String>,
     pub loader: Option<String>,
+    pub mod_loader: Option<crate::jar::Loader>,
 }
 
 #[derive(Deserialize)]
@@ -66,24 +67,30 @@ pub fn find(path: &Path) -> io::Result<Option<Instance>> {
         .find(|component| component.uid == "net.minecraft")
         .and_then(|component| component.version.clone());
     let loader = pack.components.iter().find_map(|component| {
-        let name = match component.uid.as_str() {
-            "net.neoforged" => "NeoForge",
-            "net.minecraftforge" => "Forge",
-            "net.fabricmc.fabric-loader" => "Fabric",
-            "org.quiltmc.quilt-loader" => "Quilt",
+        use crate::jar::Loader;
+        let (name, kind) = match component.uid.as_str() {
+            "net.neoforged" => ("NeoForge", Some(Loader::NeoForge)),
+            "net.minecraftforge" => ("Forge", None),
+            "net.fabricmc.fabric-loader" => ("Fabric", Some(Loader::Fabric)),
+            "org.quiltmc.quilt-loader" => ("Quilt", None),
             _ => return None,
         };
-        Some(match &component.version {
-            Some(version) => format!("{name} {version}"),
-            None => name.to_owned(),
-        })
+        Some((
+            match &component.version {
+                Some(version) => format!("{name} {version}"),
+                None => name.to_owned(),
+            },
+            kind,
+        ))
     });
+    let (loader, mod_loader) = loader.unzip();
     Ok(Some(Instance {
         root: root.to_owned(),
         game,
         name,
         minecraft,
         loader,
+        mod_loader: mod_loader.flatten(),
     }))
 }
 
