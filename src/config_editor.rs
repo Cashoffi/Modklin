@@ -26,6 +26,65 @@ enum ModAction {
     Open(String, String),
 }
 
+fn format_badge(name: &str, dark: bool) -> Option<(String, Color32, Color32)> {
+    let (_, extension) = name.rsplit_once('.')?;
+    if extension.is_empty()
+        || extension.len() > 10
+        || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let extension = extension.to_ascii_lowercase();
+    let (label, light, dark_colors) = match extension.as_str() {
+        "toml" => (
+            "TOML",
+            [0x79, 0x45, 0x16, 0xfa, 0xe9, 0xd7],
+            [0xf8, 0xba, 0x84, 0x41, 0x2d, 0x24],
+        ),
+        "json" | "json5" | "mcmeta" => (
+            "",
+            [0x2c, 0x63, 0x3c, 0xdf, 0xf0, 0xe2],
+            [0xaa, 0xd6, 0xa0, 0x2b, 0x3c, 0x2c],
+        ),
+        "yaml" | "yml" => (
+            "YAML",
+            [0x59, 0x41, 0x86, 0xee, 0xe6, 0xf9],
+            [0xcb, 0xb5, 0xf3, 0x3a, 0x31, 0x4c],
+        ),
+        "cfg" | "ini" => (
+            "",
+            [0x1e, 0x60, 0x64, 0xdc, 0xef, 0xee],
+            [0x97, 0xd7, 0xd2, 0x26, 0x3b, 0x3b],
+        ),
+        "properties" => (
+            "PROP",
+            [0x2b, 0x57, 0x85, 0xe2, 0xed, 0xfa],
+            [0xa1, 0xc8, 0xf4, 0x2a, 0x39, 0x4c],
+        ),
+        "js" | "ts" | "zs" => (
+            "",
+            [0x6a, 0x53, 0x0c, 0xf5, 0xed, 0xce],
+            [0xe8, 0xd0, 0x87, 0x40, 0x37, 0x20],
+        ),
+        _ => (
+            "",
+            [0x51, 0x52, 0x60, 0xe9, 0xe8, 0xef],
+            [0xbe, 0xbf, 0xca, 0x33, 0x33, 0x3b],
+        ),
+    };
+    let label = if label.is_empty() {
+        extension.to_ascii_uppercase()
+    } else {
+        label.to_owned()
+    };
+    let [r, g, b, bg_r, bg_g, bg_b] = if dark { dark_colors } else { light };
+    Some((
+        label,
+        Color32::from_rgb(r, g, b),
+        Color32::from_rgb(bg_r, bg_g, bg_b),
+    ))
+}
+
 fn entry_button(
     ui: &mut Ui,
     name: &str,
@@ -34,43 +93,82 @@ fn entry_button(
     selected: bool,
     enabled: bool,
 ) -> Response {
-    let label = if directory {
-        format!("      {name}")
-    } else if let Some((_, extension)) = name.rsplit_once('.')
-        && extension.len() <= 10
-    {
-        let badge = if extension.eq_ignore_ascii_case("properties") {
-            "PROP".into()
-        } else {
-            extension.to_ascii_uppercase()
-        };
-        format!("{badge}  ·  {name}")
-    } else {
-        name.into()
-    };
-    let response = ui.add_enabled(enabled, Button::selectable(selected, label).truncate());
-    if directory {
-        let origin = pos2(response.rect.left() + 6., response.rect.center().y);
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::SelectableLabel, enabled, selected, name)
+        });
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        let painter = ui.painter_at(rect);
+        let visuals = ui.visuals();
         let style = ui.style().interact(&response);
-        let stroke = Stroke::new(1.1_f32, style.text_color());
-        let points = if expanded {
-            [vec2(0., -2.), vec2(2.5, 0.5), vec2(5., -2.)]
-        } else {
-            [vec2(1., -3.), vec2(3.5, -0.5), vec2(1., 2.)]
-        };
-        ui.painter().add(Shape::line(
-            points.map(|point| origin + point).to_vec(),
-            stroke,
-        ));
-        let folder = Rect::from_min_size(origin + vec2(8., -3.), vec2(9., 6.));
-        ui.painter()
-            .rect_stroke(folder, 1, stroke, StrokeKind::Inside);
-        ui.painter().line_segment(
-            [folder.left_top(), folder.left_top() + vec2(4., -1.)],
-            stroke,
-        );
-    }
-    response
+        if selected || response.hovered() || response.has_focus() {
+            let fill = if selected {
+                visuals.widgets.active.weak_bg_fill
+            } else {
+                visuals.widgets.hovered.weak_bg_fill
+            };
+            painter.rect_filled(rect, 5, fill);
+        }
+        if selected {
+            painter.rect_filled(
+                Rect::from_min_size(rect.left_top() + vec2(0., 4.), vec2(2., rect.height() - 8.)),
+                1,
+                visuals.selection.stroke.color,
+            );
+        }
+        if response.has_focus() {
+            painter.rect_stroke(rect, 5, visuals.selection.stroke, StrokeKind::Inside);
+        }
+
+        let mut x = rect.left() + 6.;
+        let y = rect.center().y;
+        if directory {
+            let origin = pos2(x, y);
+            let stroke = Stroke::new(1.1_f32, style.text_color());
+            let points = if expanded {
+                [vec2(0., -2.), vec2(2.5, 0.5), vec2(5., -2.)]
+            } else {
+                [vec2(1., -3.), vec2(3.5, -0.5), vec2(1., 2.)]
+            };
+            painter.add(Shape::line(
+                points.map(|point| origin + point).to_vec(),
+                stroke,
+            ));
+            let folder = Rect::from_min_size(origin + vec2(8., -3.), vec2(10., 7.));
+            painter.rect_stroke(folder, 1, stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [folder.left_top(), folder.left_top() + vec2(4., -1.)],
+                stroke,
+            );
+            x += 24.;
+        } else if let Some((label, foreground, background)) = format_badge(name, visuals.dark_mode)
+        {
+            let type_galley = painter.layout_no_wrap(label, FontId::monospace(10.), foreground);
+            let badge = Rect::from_min_size(pos2(x, y - 7.5), vec2(type_galley.size().x + 8., 15.));
+            painter.rect_filled(badge, 3, background);
+            painter.galley(
+                badge.center() - type_galley.size() * 0.5,
+                type_galley,
+                foreground,
+            );
+            x = badge.right() + 6.;
+        }
+
+        let color = style.text_color();
+        let mut label =
+            text::LayoutJob::simple_singleline(name.to_owned(), FontId::proportional(13.), color);
+        label.wrap.max_width = (rect.right() - x - 5.).max(0.);
+        label.wrap.max_rows = 1;
+        label.wrap.break_anywhere = true;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(label));
+        painter.galley(pos2(x, y - galley.size().y * 0.5), galley, color);
+        response
+    })
+    .inner
 }
 
 #[derive(Default)]
@@ -733,6 +831,21 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::{fs, time::Duration};
+
+    #[test]
+    fn config_formats_have_distinct_badges_in_both_themes() {
+        for dark in [false, true] {
+            let (toml_label, toml_fg, toml_bg) = format_badge("General.TOML", dark).unwrap();
+            let (json_label, json_fg, json_bg) = format_badge("endrem.json", dark).unwrap();
+            assert_eq!(toml_label, "TOML");
+            assert_eq!(json_label, "JSON");
+            assert_ne!(toml_fg, json_fg);
+            assert_ne!(toml_bg, json_bg);
+            assert_eq!(format_badge("client.properties", dark).unwrap().0, "PROP");
+            assert_eq!(format_badge("client.toml.bak", dark).unwrap().0, "BAK");
+            assert!(format_badge("README", dark).is_none());
+        }
+    }
 
     fn finish_job(editor: &mut ConfigEditor) {
         let job = editor.pending.take().unwrap();
