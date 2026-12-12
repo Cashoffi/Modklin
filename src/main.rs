@@ -2,6 +2,7 @@
 
 mod bulk;
 mod design;
+mod diagnostics;
 mod fabric;
 mod folder_snapshot;
 mod home;
@@ -10,6 +11,8 @@ mod locale;
 mod neoforge;
 mod prism;
 mod project;
+mod report;
+mod versions;
 mod workspace;
 
 use std::io;
@@ -337,7 +340,7 @@ impl Modklin {
                     let issues = project
                         .diagnostics
                         .as_ref()
-                        .map_or(0, |report| report.unreadable.len() + report.missing.len());
+                        .map_or(0, |report| report.count());
                     let diagnostics = if issues > 0 {
                         format!("{} · {issues}", text.diagnostics)
                     } else {
@@ -444,6 +447,12 @@ impl eframe::App for Modklin {
                             )
                         {
                             self.edit_files(context, edit);
+                        } else if std::mem::take(&mut self.workspace.recheck) {
+                            if let Some(project) = &self.project {
+                                self.open(context, project.source.clone());
+                            }
+                        } else if std::mem::take(&mut self.workspace.show_file) {
+                            self.page = Page::Files;
                         }
                     }
                 }

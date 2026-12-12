@@ -24,6 +24,10 @@ struct Metadata {
     pub version: String,
     #[serde(default)]
     pub depends: BTreeMap<String, Requirement>,
+    #[serde(default)]
+    breaks: BTreeMap<String, Requirement>,
+    #[serde(default)]
+    conflicts: BTreeMap<String, Requirement>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -52,18 +56,25 @@ pub fn read_archive<R: Read + Seek>(
         Some("*") | None => Some(Side::Both),
         _ => None,
     };
-    let dependencies = m
-        .depends
-        .into_iter()
-        .map(|(id, requirement)| jar::Dependency {
-            id,
-            version_range: Some(match requirement {
-                Requirement::Range(value) => value,
-                Requirement::AnyOf(values) => values.join(" || "),
-            }),
-            side: side.unwrap_or_default(),
-        })
-        .collect();
+    let dependencies = [
+        (jar::Kind::Required, m.depends),
+        (jar::Kind::Breaks, m.breaks),
+        (jar::Kind::Conflict, m.conflicts),
+    ]
+    .into_iter()
+    .flat_map(|(kind, map)| {
+        map.into_iter()
+            .map(move |(id, requirement)| jar::Dependency {
+                kind,
+                id,
+                version_range: Some(match requirement {
+                    Requirement::Range(value) => value,
+                    Requirement::AnyOf(values) => values.join(" || "),
+                }),
+                side: side.unwrap_or_default(),
+            })
+    })
+    .collect();
     let entry = jar::Mod {
         loader: jar::Loader::Fabric,
         id: m.id,

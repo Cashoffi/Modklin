@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -67,6 +67,8 @@ impl ProjectFile {
 
 #[derive(Default)]
 pub struct Diagnostics {
+    pub findings: Vec<crate::diagnostics::Finding>,
+    pub unchecked: usize,
     pub recognized_jars: usize,
     pub unrecognized_jars: usize,
     pub unreadable: Vec<(String, String)>,
@@ -169,10 +171,16 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
                 let mods = if folder == "mods" {
                     match jar::read(&disk_path, loader_hint) {
                         Ok(Metadata {
+                            other_loader,
                             mods,
                             bundled: nested,
                         }) => {
                             if active {
+                                if let Some(found) = other_loader {
+                                    diagnostics
+                                        .findings
+                                        .push(crate::diagnostics::Finding::loader(&path, found));
+                                }
                                 if mods.is_empty() && nested.is_empty() {
                                     diagnostics.unrecognized_jars += 1;
                                 } else {
@@ -210,7 +218,7 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
 
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     diagnostics.unreadable.sort_unstable();
-    diagnostics.missing = missing_dependencies(&files, &bundled);
+    diagnostics.check(&files, &bundled, instance.as_ref());
     let (name, minecraft, loader, prism_game) = match instance {
         Some(instance) => (
             instance.name.unwrap_or_else(folder_name),
@@ -230,46 +238,6 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
         prism_game,
         snapshot: Some(snapshot),
     })
-}
-
-fn missing_dependencies(
-    files: &[ProjectFile],
-    bundled: &[(String, jar::Mod)],
-) -> Vec<MissingDependency> {
-    let mods = files
-        .iter()
-        .filter(|file| file.enabled == Some(true))
-        .flat_map(|file| file.mods.iter().map(|entry| (file.path.as_str(), entry)))
-        .chain(bundled.iter().map(|(path, entry)| (path.as_str(), entry)));
-    let installed: HashSet<_> = mods
-        .clone()
-        .flat_map(|(_, entry)| entry.provided_ids())
-        .collect();
-    let mut missing = Vec::new();
-    for (source, entry) in mods {
-        for dependency in &entry.dependencies {
-            if entry.requires_mod(&dependency.id)
-                && !installed.contains(&(entry.loader, dependency.id.as_str()))
-            {
-                missing.push(MissingDependency {
-                    source: source.to_owned(),
-                    mod_name: entry.name().to_owned(),
-                    mod_id: entry.id.clone(),
-                    dependency_id: dependency.id.clone(),
-                    version_range: dependency.version_range.clone(),
-                    side: dependency.side,
-                });
-            }
-        }
-    }
-    missing.sort_unstable_by(|left, right| {
-        (&left.source, &left.mod_id, &left.dependency_id).cmp(&(
-            &right.source,
-            &right.mod_id,
-            &right.dependency_id,
-        ))
-    });
-    missing
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -422,6 +390,81 @@ mod tests {
             archive.write_all(data)?;
         }
         archive.finish()
+    }
+
+    #[test]
+    fn reports_loader_versions_duplicates_and_conflicts() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::diagnostics::Issue;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mods = root.join("minecraft/mods");
+        fs::create_dir_all(&mods)?;
+        let pack = root.join("mmc-pack.json");
+        fs::write(&pack,br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.fabricmc.fabric-loader","version":"0.16"}]}"#)?;
+        for (name, json) in [
+            (
+                "app.jar",
+                r#"{"id":"app","version":"1","depends":{"minecraft":"1.21","api":">=2","fabricloader":">=0.17","preview":"^1"},"breaks":{"api":"<2"},"conflicts":{"api":"*","other":"*"}}"#,
+            ),
+            ("lib.jar", r#"{"id":"api","version":"1"}"#),
+            ("duplicate.jar", r#"{"id":"api","version":"1"}"#),
+            ("test.jar", r#"{"id":"preview","version":"1-beta"}"#),
+            ("off.jar.disabled", r#"{"id":"other","version":"1"}"#),
+        ] {
+            write_jar(
+                File::create(mods.join(name))?,
+                &[("fabric.mod.json", json.as_bytes())],
+            )?;
+        }
+        write_jar(
+            File::create(mods.join("neo.jar"))?,
+            &[(
+                "META-INF/neoforge.mods.toml",
+                br#"
+            [[mods]]
+            modId="neo"
+            [[dependencies.neo]]
+            modId="minecraft"
+            type="required"
+            versionRange="[1.20,1.21)"
+            [[dependencies.neo]]
+            modId="neoforge"
+            type="incompatible"
+            versionRange="[21,22)"
+        "#,
+            )],
+        )?;
+        let report = open(root.into())?.diagnostics.unwrap();
+        assert_eq!(report.count(), 7);
+        assert_eq!(report.unchecked, 1);
+        let issues = || report.findings.iter().map(|f| &f.issue);
+        assert_eq!(
+            issues()
+                .filter(|i| matches!(i, Issue::Version { .. }))
+                .count(),
+            3
+        );
+        assert!(issues().any(|i| matches!(i, Issue::Loader(jar::Loader::NeoForge))));
+        assert!(issues().any(|i| matches!(i,Issue::Duplicate(id,_) if id=="api")));
+        for soft in [true, false] {
+            assert!(issues().any(|i| matches!(i,Issue::Conflict{warning,..} if *warning==soft)));
+        }
+        fs::write(pack,br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1"}]}"#)?;
+        let report = open(root.into())?.diagnostics.unwrap();
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| matches!(&f.issue,Issue::Version{id,..} if id=="minecraft"))
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| matches!(&f.issue, Issue::Conflict { warning: false, .. }))
+        );
+        Ok(())
     }
 
     #[test]

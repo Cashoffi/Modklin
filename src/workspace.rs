@@ -9,6 +9,8 @@ use crate::project::{Project, ProjectFile};
 
 #[derive(Default)]
 pub struct Workspace {
+    pub recheck: bool,
+    pub show_file: bool,
     search: String,
     filter: FileFilter,
     sort: Sort,
@@ -81,7 +83,21 @@ impl Workspace {
 
         if diagnostics {
             ui.heading(text.diagnostics);
-            show_diagnostics(ui, text, project);
+            match crate::report::show(ui, text, project, can_edit)? {
+                crate::report::Command::Check => self.recheck = true,
+                crate::report::Command::Open(path) => {
+                    self.selected = Some(path.clone());
+                    self.search = path;
+                    self.filter = FileFilter::All;
+                    self.show_file = true;
+                }
+                crate::report::Command::Disable(path) => {
+                    return Some(Edit {
+                        action: Action::SetEnabled(false),
+                        paths: vec![path],
+                    });
+                }
+            }
             return None;
         }
 
@@ -530,7 +546,7 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn side_name(text: &Text, side: Side) -> &'static str {
+pub fn side_name(text: &Text, side: Side) -> &'static str {
     match side {
         Side::Both => text.both,
         Side::Client => text.client,
@@ -572,7 +588,11 @@ fn show_details(ui: &mut egui::Ui, text: &Text, file: &ProjectFile, selected: &m
                         if let Some(description) = &entry.description {
                             ui.label(description);
                         }
-                        for dependency in &entry.dependencies {
+                        for dependency in entry
+                            .dependencies
+                            .iter()
+                            .filter(|d| d.kind == crate::jar::Kind::Required)
+                        {
                             ui.weak(format!(
                                 "{} {} {} · {}",
                                 text.requires,
@@ -585,51 +605,6 @@ fn show_details(ui: &mut egui::Ui, text: &Text, file: &ProjectFile, selected: &m
                 });
         });
     ui.add_space(8.0);
-}
-
-fn show_diagnostics(ui: &mut egui::Ui, text: &Text, project: &Project) {
-    let Some(report) = &project.diagnostics else {
-        ui.label(text.diagnostics_local_only);
-        return;
-    };
-
-    ui.weak(text.dependency_scope);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{} · {}", text.recognized, report.recognized_jars));
-        ui.label(format!(
-            "{} · {}",
-            text.unrecognized, report.unrecognized_jars
-        ));
-        ui.label(format!("{} · {}", text.unreadable, report.unreadable.len()));
-    });
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if report.recognized_jars == 0 {
-            ui.label(text.no_metadata);
-        } else if report.missing.is_empty() {
-            ui.label(text.none_missing);
-        } else {
-            ui.heading(text.possible_missing);
-            for issue in &report.missing {
-                let side = side_name(text, issue.side);
-                let dependency = match &issue.version_range {
-                    Some(range) => format!("{} {range}", issue.dependency_id),
-                    None => issue.dependency_id.clone(),
-                };
-                ui.label(format!(
-                    "{} ({}) {} {dependency} · {side}",
-                    issue.mod_name, issue.mod_id, text.requires
-                ))
-                .on_hover_text(&issue.source);
-            }
-        }
-        if !report.unreadable.is_empty() {
-            ui.separator();
-            ui.heading(text.unreadable);
-            for (file, error) in &report.unreadable {
-                ui.label(file).on_hover_text(error);
-            }
-        }
-    });
 }
 
 #[cfg(test)]
@@ -709,6 +684,70 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn diagnostic_actions_target_the_reported_file() {
+        let mut project = sample_project();
+        project.prism_game = Some("test".into());
+        project.files[1].editable = true;
+        let path = project.files[1].path.clone();
+        project.diagnostics = Some(crate::project::Diagnostics {
+            unreadable: vec![(path.clone(), "Invalid ZIP".into())],
+            ..Default::default()
+        });
+        for language in [Language::Russian, Language::English] {
+            let text = language.text();
+            let ctx = Context::default();
+            let mut workspace = Workspace::default();
+            workspace.checked.insert(project.files[0].path.clone());
+            let mut edit = None;
+            let mut frame = |events: Vec<Event>| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(490., 410.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            if let Some(action) = workspace.show(ui, text, &project, true, true) {
+                                edit = Some(action)
+                            }
+                        });
+                    },
+                )
+            };
+            let output = frame(vec![]);
+            for label in [text.recheck, text.open_file, text.disable] {
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => {
+                            Some(t.pos + t.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                for pressed in [true, false] {
+                    frame(vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
+                }
+            }
+            assert!(workspace.recheck && workspace.show_file);
+            assert_eq!(workspace.selected.as_ref(), Some(&path));
+            let edit = edit.unwrap();
+            assert_eq!(edit.paths, vec![path.clone()]);
+            assert!(edit.action == Action::SetEnabled(false));
+        }
     }
 
     #[test]

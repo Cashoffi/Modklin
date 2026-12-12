@@ -20,6 +20,7 @@ pub enum Side {
 
 #[derive(Default)]
 pub struct Metadata {
+    pub other_loader: Option<Loader>,
     pub mods: Vec<Mod>,
     pub bundled: Vec<Mod>,
 }
@@ -68,9 +69,18 @@ impl Mod {
 }
 
 pub struct Dependency {
+    pub kind: Kind,
     pub id: String,
     pub version_range: Option<String>,
     pub side: Side,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Required,
+    Optional,
+    Breaks,
+    Conflict,
 }
 
 struct Budget {
@@ -94,15 +104,18 @@ fn read_archive(
 ) -> io::Result<Metadata> {
     let mut jar = ZipArchive::new(reader)?;
 
-    let loader = loader.unwrap_or_else(|| {
-        if jar.file_names().any(|name| name == fabric::METADATA)
-            && !jar.file_names().any(|name| name == neoforge::METADATA)
-        {
-            Loader::Fabric
-        } else {
-            Loader::NeoForge
-        }
-    });
+    let has = |name: &str| jar.index_for_name(name).is_some();
+    let detected = match (
+        has(fabric::METADATA),
+        has(neoforge::METADATA) || has("META-INF/jarjar/metadata.json"),
+    ) {
+        (true, false) => Some(Loader::Fabric),
+        (false, true) if has(neoforge::METADATA) => Some(Loader::NeoForge),
+        _ => None,
+    };
+    let other_loader =
+        detected.filter(|found| depth == 0 && loader.is_some_and(|expected| expected != *found));
+    let loader = loader.or(detected).unwrap_or(Loader::NeoForge);
     let (mods, paths) = match loader {
         Loader::Fabric => fabric::read_archive(&mut jar)?,
         Loader::NeoForge => neoforge::read_archive(&mut jar)?,
@@ -120,7 +133,11 @@ fn read_archive(
         bundled.extend(nested.mods);
         bundled.extend(nested.bundled);
     }
-    Ok(Metadata { mods, bundled })
+    Ok(Metadata {
+        mods,
+        bundled,
+        other_loader,
+    })
 }
 
 pub fn read_entry<R: Read + Seek>(

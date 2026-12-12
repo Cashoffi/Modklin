@@ -111,8 +111,13 @@ pub fn read_archive<R: Read + Seek>(
             dependencies: m
                 .dependencies
                 .into_iter()
-                .filter(Dependency::required)
                 .map(|d| jar::Dependency {
+                    kind: match d.kind {
+                        Some(DependencyKind::Incompatible) => jar::Kind::Breaks,
+                        Some(DependencyKind::Discouraged) => jar::Kind::Conflict,
+                        _ if d.required() => jar::Kind::Required,
+                        _ => jar::Kind::Optional,
+                    },
                     id: d.id,
                     version_range: d.version_range,
                     side: d.side,
