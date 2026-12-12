@@ -5,10 +5,18 @@ pub enum Language {
 }
 
 pub struct Text {
+    pub recipe_machine: &'static str,
+    pub recipe_machine_filter: &'static str,
+    pub recipe_machine_hint: &'static str,
+    pub recipe_machine_count: &'static str,
+    pub recipe_machine_choose: &'static str,
+    pub recipe_machine_fields: &'static str,
+    pub recipe_template_from: &'static str,
+    pub recipe_machine_loading: &'static str,
+    pub recipe_use_selected: &'static str,
     pub russian: bool,
     pub recipe_tools: &'static str,
     pub recipe_builder: &'static str,
-    pub recipe_back: &'static str,
     pub recipe_shaped: &'static str,
     pub recipe_shapeless: &'static str,
     pub recipe_smelting: &'static str,
@@ -196,10 +204,18 @@ impl Language {
 }
 
 const ENGLISH: Text = Text {
+    recipe_machine: "Mod machine",
+    recipe_machine_filter: "Machine type or mod ID",
+    recipe_machine_hint: "Choose a machine to open a recipe as a template. Use Existing recipes to replace a recipe by ID.",
+    recipe_machine_count: "Recipes",
+    recipe_machine_choose: "Choose another machine",
+    recipe_machine_fields: "Recipe fields",
+    recipe_template_from: "Template",
+    recipe_machine_loading: "Reading recipe types…",
+    recipe_use_selected: "Use selected item",
     russian: false,
     recipe_tools: "Tools",
     recipe_builder: "Recipe builder",
-    recipe_back: "Back to configs",
     recipe_shaped: "Shaped crafting",
     recipe_shapeless: "Shapeless crafting",
     recipe_smelting: "Furnace",
@@ -378,10 +394,18 @@ const ENGLISH: Text = Text {
 };
 
 const RUSSIAN: Text = Text {
+    recipe_machine: "Машина из мода",
+    recipe_machine_filter: "Тип машины или ID мода",
+    recipe_machine_hint: "Выберите машину, чтобы открыть рецепт как шаблон. Для замены по ID используйте вкладку «Готовые рецепты».",
+    recipe_machine_count: "Рецептов",
+    recipe_machine_choose: "Выбрать другую машину",
+    recipe_machine_fields: "Поля рецепта",
+    recipe_template_from: "Шаблон",
+    recipe_machine_loading: "Читаем типы рецептов…",
+    recipe_use_selected: "Подставить выбранный предмет",
     russian: true,
     recipe_tools: "Инструменты",
     recipe_builder: "Конструктор рецептов",
-    recipe_back: "К конфигам",
     recipe_shaped: "Верстак, по форме",
     recipe_shapeless: "Верстак, без формы",
     recipe_smelting: "Печь",

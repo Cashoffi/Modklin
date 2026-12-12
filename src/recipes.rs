@@ -106,6 +106,89 @@ pub fn valid_id(value: &str) -> bool {
     value.len() <= 300 && component(namespace) && path.split('/').all(component)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Id,
+    Tag,
+    Number,
+}
+
+pub fn template_fields(recipe: &Value) -> Vec<(String, FieldKind)> {
+    fn scan(node: &Value, pointer: &str, key: &str, out: &mut Vec<(String, FieldKind)>) {
+        if out.len() >= 64 {
+            return;
+        }
+        match node {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    // Mod conditions and recipe serializers remain intact.
+                    if !matches!(
+                        key.as_str(),
+                        "type"
+                            | "conditions"
+                            | "neoforge:conditions"
+                            | "fabric:load_conditions"
+                            | "components"
+                    ) {
+                        let escaped = key.replace('~', "~0").replace('/', "~1");
+                        scan(value, &format!("{pointer}/{escaped}"), key, out);
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    scan(value, &format!("{pointer}/{index}"), key, out);
+                    if out.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            Value::String(_) if key == "tag" => out.push((pointer.into(), FieldKind::Tag)),
+            Value::String(_)
+                if matches!(
+                    key,
+                    "item"
+                        | "id"
+                        | "ingredient"
+                        | "ingredients"
+                        | "input"
+                        | "inputs"
+                        | "result"
+                        | "results"
+                        | "output"
+                        | "outputs"
+                        | "template"
+                        | "base"
+                        | "addition"
+                ) =>
+            {
+                out.push((pointer.into(), FieldKind::Id))
+            }
+            Value::Number(_)
+                if matches!(
+                    key,
+                    "count"
+                        | "amount"
+                        | "chance"
+                        | "duration"
+                        | "processing_time"
+                        | "processingTime"
+                        | "experience"
+                        | "cookingtime"
+                        | "ticks"
+                        | "time"
+                ) =>
+            {
+                out.push((pointer.into(), FieldKind::Number))
+            }
+            _ => {}
+        }
+    }
+    let mut fields = Vec::new();
+    scan(recipe, "", "", &mut fields);
+    fields
+}
+
 impl Draft {
     fn inputs(&self) -> &[Option<String>] {
         let n = match self.kind {
@@ -253,6 +336,22 @@ pub fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn machine_template_fields_preserve_type_and_conditions() {
+        let recipe = json!({"type":"create:mixing","ingredients":[{"item":"minecraft:wheat"}],
+           "results":[{"id":"create:dough","count":2,"chance":0.5}],"processing_time":100,
+           "neoforge:conditions":[{"item":"example:condition"}]});
+        let fields = template_fields(&recipe);
+        assert!(fields.contains(&("/ingredients/0/item".into(), FieldKind::Id)));
+        assert!(fields.contains(&("/results/0/id".into(), FieldKind::Id)));
+        assert!(fields.contains(&("/results/0/count".into(), FieldKind::Number)));
+        assert!(fields.contains(&("/processing_time".into(), FieldKind::Number)));
+        assert!(
+            !fields
+                .iter()
+                .any(|(path, _)| path.contains("conditions") || path == "/type")
+        );
+    }
     #[test]
     fn shaped_retains_internal_gaps_and_replaces_exact_id() {
         let mut recipe = Draft {

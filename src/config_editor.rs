@@ -248,7 +248,10 @@ impl ConfigEditor {
         self.pending = None;
         match result {
             Err(error) => self.error = Some(error),
-            Ok(Update::Registry(index)) => self.registry.index = Some(index),
+            Ok(Update::Registry(index)) => {
+                self.registry.index = Some(index);
+                self.recipe_view.reset_catalog();
+            }
             Ok(Update::RecipeSaved(path, doc)) => {
                 self.select_parent(&path);
                 if self.tabs.len() < MAX_TABS && self.tabs.iter().all(|editor| editor.path != path)
@@ -623,19 +626,13 @@ impl ConfigEditor {
                 self.reload = true;
                 ui.ctx().request_repaint();
             }
-            if self.recipe_visible {
-                if ui.button(t.recipe_back).clicked() {
-                    self.recipe_visible = false;
+            ui.menu_button(t.recipe_tools, |ui| {
+                if ui.button(t.recipe_builder).clicked() {
+                    self.recipe_visible = true;
+                    ui.close();
                 }
-            } else {
-                ui.menu_button(t.recipe_tools, |ui| {
-                    if ui.button(t.recipe_builder).clicked() {
-                        self.recipe_visible = true;
-                        ui.close();
-                    }
-                });
-                ui.toggle_value(&mut self.mods_visible, t.config_jars);
-            }
+            });
+            ui.toggle_value(&mut self.mods_visible, t.config_jars);
             if busy {
                 ui.spinner();
                 ui.weak(t.config_working);
@@ -664,48 +661,6 @@ impl ConfigEditor {
             if error.kind() == io::ErrorKind::Other {
                 ui.label(error.to_string());
             }
-        }
-        if self.recipe_visible {
-            ui.separator();
-            let assets = recipe_assets::Source {
-                game: root.clone(),
-                asset_sources: self
-                    .registry
-                    .index
-                    .as_ref()
-                    .map(|index| index.asset_sources.clone())
-                    .unwrap_or_default(),
-                client: registry::client_jar(
-                    project
-                        .prism_game
-                        .as_ref()
-                        .map(|_| project.source.as_path()),
-                    project.minecraft.as_deref(),
-                ),
-            };
-            let kubejs = project.files.iter().any(|file| {
-                file.enabled == Some(true) && file.mods.iter().any(|entry| entry.id == "kubejs")
-            });
-            let mode = recipe_view::Availability {
-                kubejs,
-                writable,
-                busy,
-            };
-            match self
-                .recipe_view
-                .show(ui, t, self.registry.index.as_ref(), &assets, mode)
-            {
-                Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
-                Some(recipe_view::Action::Save(filename, script)) => {
-                    let root = root.clone();
-                    self.spawn(ui.ctx(), move || {
-                        let (path, document) = recipes::save(&root, &filename, script)?;
-                        Ok(Update::RecipeSaved(path, document))
-                    });
-                }
-                None => {}
-            }
-            return;
         }
         let mut create_action = None;
         if let Some(directory) = self.create {
@@ -934,6 +889,90 @@ impl ConfigEditor {
             ui.separator();
             ui.vertical(|ui| self.show_tabs(ui, t, writable, busy, root));
         });
+        if self.recipe_visible {
+            let assets = recipe_assets::Source {
+                game: root.clone(),
+                asset_sources: self
+                    .registry
+                    .index
+                    .as_ref()
+                    .map(|index| index.asset_sources.clone())
+                    .unwrap_or_default(),
+                client: registry::client_jar(
+                    project
+                        .prism_game
+                        .as_ref()
+                        .map(|_| project.source.as_path()),
+                    project.minecraft.as_deref(),
+                ),
+            };
+            let kubejs = project.files.iter().any(|file| {
+                file.enabled == Some(true) && file.mods.iter().any(|entry| entry.id == "kubejs")
+            });
+            let mode = recipe_view::Availability {
+                kubejs,
+                writable,
+                busy,
+            };
+            let ctx = ui.ctx().clone();
+            let area = ctx.content_rect();
+            let width = (area.width() - 32.).min(820.);
+            let height = (area.height() - 36.).min(740.);
+            let frame = Frame::popup(&ctx.style())
+                .inner_margin(16)
+                .corner_radius(10);
+            let mut close = false;
+            let response = Modal::new(Id::new("recipe_builder_dialog"))
+                .frame(frame)
+                .show(&ctx, |ui| {
+                    ui.set_width(width - 32.);
+                    ui.horizontal(|ui| {
+                        ui.strong(t.recipe_builder);
+                        let label_width = ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    t.config_close.into(),
+                                    FontId::proportional(14.),
+                                    Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                        });
+                        ui.add_space((ui.available_width() - label_width - 28.).max(0.));
+                        close = ui.button(t.config_close).clicked();
+                    });
+                    ui.separator();
+                    if let Some(error) = &self.error {
+                        ui.colored_label(ui.visuals().error_fg_color, t.config_error)
+                            .on_hover_text(error.to_string());
+                    } else if self.saved {
+                        ui.weak(t.config_saved);
+                    } else if busy {
+                        ui.spinner();
+                    }
+                    let body_height = (height - 32. - ui.min_rect().height()).max(120.);
+                    ui.scope(|ui| {
+                        ui.set_max_height(body_height);
+                        self.recipe_view
+                            .show(ui, t, self.registry.index.as_ref(), &assets, mode)
+                    })
+                    .inner
+                });
+            if close || response.should_close() {
+                self.recipe_visible = false;
+            }
+            match response.inner {
+                Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
+                Some(recipe_view::Action::Save(filename, script)) => {
+                    let root = root.clone();
+                    self.spawn(ui.ctx(), move || {
+                        let (path, document) = recipes::save(&root, &filename, script)?;
+                        Ok(Update::RecipeSaved(path, document))
+                    });
+                }
+                None => {}
+            }
+        }
         if rebuild_registry {
             self.build_registry(ui.ctx(), project, root);
         } else if let Some(action) = mod_action {
@@ -1170,6 +1209,130 @@ mod tests {
                 assert_eq!(editor.tabs[editor.active].text, "port = 1234\n");
                 assert_eq!(editor.tabs[0].text, "enabled = false\n");
                 assert!(editor.dirty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recipe_dialog_picks_mod_machine_and_loads_template_in_both_languages() -> io::Result<()> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        fs::write(root.join("mmc-pack.json"), br#"{"components":[]}"#)?;
+        fs::create_dir_all(root.join("minecraft/mods"))?;
+        let jar = fs::File::create(root.join("minecraft/mods/create-test.jar"))?;
+        let mut zip = zip::ZipWriter::new(jar);
+        let options = SimpleFileOptions::default();
+        zip.start_file("data/create/recipe/crush_one.json", options)?;
+        zip.write_all(
+            br#"{"type":"create:crushing","ingredients":[{"item":"minecraft:cobblestone"}],"results":[{"id":"minecraft:gravel","count":1}],"processing_time":120}"#,
+        )?;
+        zip.start_file("data/create/recipe/crush_two.json", options)?;
+        zip.write_all(
+            br#"{"type":"create:crushing","ingredients":[{"item":"minecraft:stone"}],"results":[{"id":"minecraft:cobblestone","count":1}]}"#,
+        )?;
+        zip.finish()?;
+
+        let project = crate::project::open(root.into())?;
+        for language in [Language::Russian, Language::English] {
+            let text = language.text();
+            for (size, dark) in [(vec2(760., 460.), true), (vec2(1200., 740.), false)] {
+                let context = Context::default();
+                crate::design::apply_theme(&context, dark);
+                let mut editor = ConfigEditor::default();
+                let frame = |editor: &mut ConfigEditor, events| {
+                    context.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().show(ctx, |ui| editor.show(ui, text, &project));
+                        },
+                    )
+                };
+                let position = |output: &FullOutput, label: &str| {
+                    fn find(shape: &Shape, label: &str) -> Option<Pos2> {
+                        match shape {
+                            Shape::Text(text) if text.galley.text() == label => {
+                                Some(text.pos + text.galley.size() * 0.5)
+                            }
+                            Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                            _ => None,
+                        }
+                    }
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|clipped| find(&clipped.shape, label))
+                };
+                let click = |editor: &mut ConfigEditor, point: Pos2| {
+                    for pressed in [true, false] {
+                        frame(
+                            editor,
+                            vec![
+                                Event::PointerMoved(point),
+                                Event::PointerButton {
+                                    pos: point,
+                                    button: PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                };
+
+                frame(&mut editor, vec![]);
+                finish_job(&mut editor);
+                editor.build_registry(&context, &project, &root.join("minecraft"));
+                finish_job(&mut editor);
+
+                editor.recipe_visible = true;
+                frame(&mut editor, vec![]);
+                let output = frame(&mut editor, vec![]);
+                let kind_button = position(&output, text.recipe_shaped).unwrap();
+                click(&mut editor, kind_button);
+
+                let output = frame(&mut editor, vec![]);
+                let machine_button = position(&output, text.recipe_machine).unwrap();
+                assert!(machine_button.x > 0. && machine_button.x < size.x);
+                assert!(machine_button.y > 0. && machine_button.y < size.y);
+                click(&mut editor, machine_button);
+
+                let start = std::time::Instant::now();
+                let mut crushing = None;
+                while start.elapsed() < Duration::from_secs(3) {
+                    let output = frame(&mut editor, vec![]);
+                    if let Some(point) = position(&output, "create:crushing") {
+                        crushing = Some(point);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let crushing = crushing.expect("machine list should include create:crushing");
+                click(&mut editor, crushing);
+
+                let start = std::time::Instant::now();
+                let mut loaded = false;
+                while start.elapsed() < Duration::from_secs(3) {
+                    let output = frame(&mut editor, vec![]);
+                    if position(&output, text.recipe_machine_fields).is_some() {
+                        loaded = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert!(loaded, "machine template fields should be visible");
+
+                let output = frame(&mut editor, vec![]);
+                let close = position(&output, text.config_close).unwrap();
+                click(&mut editor, close);
+                assert!(!editor.recipe_visible);
             }
         }
         Ok(())
