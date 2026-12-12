@@ -23,7 +23,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
-            .with_min_inner_size([590.0, 420.0]),
+            .with_min_inner_size([760.0, 460.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -61,8 +61,15 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(650);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Projects,
-    Workspace,
+    Files,
+    Diagnostics,
     Settings,
+}
+
+impl Page {
+    fn is_workspace(self) -> bool {
+        matches!(self, Self::Files | Self::Diagnostics)
+    }
 }
 
 enum OpenError {
@@ -179,17 +186,20 @@ impl Modklin {
         let watch = pending.watch;
         match pending.result.try_recv() {
             Ok(Ok(Some(project))) => {
-                if self
+                let changed_project = self
                     .project
                     .as_ref()
-                    .is_none_or(|current| current.source != project.source)
-                {
+                    .is_none_or(|current| current.source != project.source);
+                if changed_project {
                     self.workspace = workspace::Workspace::default();
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);
-                if !watch && self.page != Page::Settings {
-                    self.page = Page::Workspace;
+                if !watch
+                    && self.page != Page::Settings
+                    && (changed_project || !self.page.is_workspace())
+                {
+                    self.page = Page::Files;
                 }
                 if matches!(self.error, Some(OpenError::Watch(_))) {
                     self.error = None;
@@ -203,7 +213,7 @@ impl Modklin {
             Ok(Err(error)) => {
                 if matches!(error, OpenError::Refresh(_)) {
                     self.project = None;
-                    if self.page == Page::Workspace {
+                    if self.page.is_workspace() {
                         self.page = Page::Projects;
                     }
                 }
@@ -277,6 +287,74 @@ impl Modklin {
                 }
             });
     }
+
+    fn show_sidebar(&mut self, context: &egui::Context, text: &Text) {
+        let visuals = &context.style().visuals;
+        egui::SidePanel::left("navigation")
+            .resizable(false)
+            .exact_width(206.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(visuals.extreme_bg_color)
+                    .inner_margin(egui::Margin::symmetric(14, 18)),
+            )
+            .show(context, |ui| {
+                ui.set_min_width(178.0);
+                ui.label(egui::RichText::new("Modklin").size(23.0).strong());
+                ui.add_space(16.0);
+                navigation(ui, &mut self.page, Page::Projects, text.projects);
+                ui.add_space(5.0);
+                navigation(ui, &mut self.page, Page::Settings, text.settings);
+
+                if let Some(project) = &self.project {
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(9.0);
+                    ui.weak(text.current_project);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&project.name).strong()).truncate(),
+                    )
+                    .on_hover_text(project.source.display().to_string());
+                    ui.add_space(8.0);
+                    navigation(ui, &mut self.page, Page::Files, text.files);
+                    ui.add_space(4.0);
+                    let issues = project
+                        .diagnostics
+                        .as_ref()
+                        .map_or(0, |report| report.unreadable.len() + report.missing.len());
+                    let diagnostics = if issues > 0 {
+                        format!("{} · {issues}", text.diagnostics)
+                    } else {
+                        text.diagnostics.to_owned()
+                    };
+                    navigation(ui, &mut self.page, Page::Diagnostics, diagnostics);
+                }
+            });
+    }
+}
+
+fn navigation(
+    ui: &mut egui::Ui,
+    page: &mut Page,
+    target: Page,
+    label: impl Into<egui::WidgetText>,
+) {
+    let active = *page == target;
+    let size = egui::vec2(ui.available_width(), 31.0);
+    let button = egui::Button::selectable(active, label)
+        .min_size(size)
+        .truncate();
+    if ui
+        .allocate_ui_with_layout(
+            size,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| ui.add(button),
+        )
+        .inner
+        .clicked()
+    {
+        *page = target;
+    }
 }
 
 fn apply_theme(context: &egui::Context, light: bool) {
@@ -285,11 +363,24 @@ fn apply_theme(context: &egui::Context, light: bool) {
     } else {
         egui::Visuals::dark()
     };
-    if !light {
-        visuals.panel_fill = egui::Color32::from_rgb(23, 30, 34);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(41, 106, 92);
+    let rgb = egui::Color32::from_rgb;
+    if light {
+        visuals.panel_fill = rgb(249, 246, 239);
+        visuals.extreme_bg_color = rgb(239, 233, 223);
+        visuals.selection.bg_fill = rgb(233, 203, 169);
+    } else {
+        visuals.panel_fill = rgb(27, 35, 40);
+        visuals.extreme_bg_color = rgb(19, 26, 31);
+        visuals.faint_bg_color = rgb(33, 43, 49);
+        visuals.selection.bg_fill = rgb(102, 69, 45);
+        visuals.selection.stroke.color = rgb(255, 226, 192);
+        visuals.widgets.noninteractive.fg_stroke.color = rgb(207, 220, 224);
     }
     context.set_visuals(visuals);
+    context.style_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    });
 }
 
 impl eframe::App for Modklin {
@@ -309,33 +400,7 @@ impl eframe::App for Modklin {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_open();
         let text = self.language.text();
-        egui::TopBottomPanel::top("toolbar")
-            .frame(
-                egui::Frame::new()
-                    .fill(context.style().visuals.extreme_bg_color)
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
-            )
-            .show(context, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Modklin").size(20.0).strong());
-                    ui.separator();
-                    ui.selectable_value(&mut self.page, Page::Projects, text.projects);
-                    if let Some(project) = &self.project {
-                        let active =
-                            egui::Button::selectable(self.page == Page::Workspace, &project.name)
-                                .truncate();
-                        if ui
-                            .add_sized([ui.available_width().clamp(0.0, 190.0), 22.0], active)
-                            .clicked()
-                        {
-                            self.page = Page::Workspace;
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.selectable_value(&mut self.page, Page::Settings, text.settings);
-                    });
-                });
-            });
+        self.show_sidebar(context, text);
 
         egui::CentralPanel::default()
             .frame(
@@ -389,11 +454,15 @@ impl eframe::App for Modklin {
                         ui.set_max_width(640.0);
                         self.show_settings(ui, text);
                     }
-                    Page::Workspace => {
+                    Page::Files | Page::Diagnostics => {
                         if let Some(project) = &self.project
-                            && let Some(name) =
-                                self.workspace
-                                    .show(ui, text, project, self.pending.is_none())
+                            && let Some(name) = self.workspace.show(
+                                ui,
+                                text,
+                                project,
+                                self.page == Page::Diagnostics,
+                                self.pending.is_none(),
+                            )
                         {
                             self.toggle_mod(context, name);
                         }

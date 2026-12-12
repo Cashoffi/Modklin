@@ -9,8 +9,36 @@ use crate::project::{Project, ProjectFile};
 #[derive(Default)]
 pub struct Workspace {
     search: String,
-    diagnostics: bool,
+    filter: FileFilter,
+    sort: Sort,
     selected: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FileFilter {
+    #[default]
+    All,
+    Mods,
+    ResourcePacks,
+    Shaders,
+}
+
+impl FileFilter {
+    fn matches(self, path: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Mods => path.starts_with("mods/"),
+            Self::ResourcePacks => path.starts_with("resourcepacks/"),
+            Self::Shaders => path.starts_with("shaderpacks/"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Sort {
+    #[default]
+    Name,
+    Size,
 }
 
 impl Workspace {
@@ -19,6 +47,7 @@ impl Workspace {
         ui: &mut egui::Ui,
         text: &Text,
         project: &Project,
+        diagnostics: bool,
         can_edit: bool,
     ) -> Option<OsString> {
         ui.heading(egui::RichText::new(&project.name).size(27.0));
@@ -33,23 +62,42 @@ impl Workspace {
         })
         .response
         .on_hover_text(project.source.display().to_string());
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.diagnostics, false, text.files);
-            ui.selectable_value(&mut self.diagnostics, true, text.diagnostics);
-        });
+        ui.add_space(10.0);
         ui.separator();
+        ui.add_space(5.0);
 
-        if self.diagnostics {
+        if diagnostics {
+            ui.heading(text.diagnostics);
             show_diagnostics(ui, text, project);
             return None;
         }
 
-        ui.add(
-            egui::TextEdit::singleline(&mut self.search)
-                .hint_text(text.search)
-                .desired_width(280.0),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text(text.search)
+                    .desired_width(235.0),
+            );
+            egui::ComboBox::from_id_salt("file_sort")
+                .selected_text(match self.sort {
+                    Sort::Name => text.sort_name,
+                    Sort::Size => text.sort_size,
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.sort, Sort::Name, text.sort_name);
+                    ui.selectable_value(&mut self.sort, Sort::Size, text.sort_size);
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (filter, label) in [
+                (FileFilter::All, text.all_files),
+                (FileFilter::Mods, text.mods),
+                (FileFilter::ResourcePacks, text.resourcepacks),
+                (FileFilter::Shaders, text.shaders),
+            ] {
+                ui.selectable_value(&mut self.filter, filter, label);
+            }
+        });
         if project.prism_game.is_some() && cfg!(windows) {
             ui.weak(text.prism_edit_hint);
         }
@@ -60,16 +108,21 @@ impl Workspace {
             return None;
         }
         let query = self.search.trim().to_lowercase();
-        let files: Vec<_> = project
+        let mut files: Vec<_> = project
             .files
             .iter()
             .filter(|file| {
-                query.is_empty()
-                    || file.path.to_lowercase().contains(&query)
-                    || file.name().to_lowercase().contains(&query)
-                    || file.mods.iter().any(|entry| entry.id.contains(&query))
+                self.filter.matches(&file.path)
+                    && (query.is_empty()
+                        || file.path.to_lowercase().contains(&query)
+                        || file.name().to_lowercase().contains(&query)
+                        || file.mods.iter().any(|entry| entry.id.contains(&query)))
             })
             .collect();
+        match self.sort {
+            Sort::Name => files.sort_by_cached_key(|file| file.name().to_lowercase()),
+            Sort::Size => files.sort_by_key(|file| std::cmp::Reverse(file.bytes)),
+        }
         if files.is_empty() {
             ui.weak(text.no_matches);
             return None;
@@ -90,7 +143,7 @@ impl Workspace {
             show_details(ui, text, file, &mut self.selected);
         }
 
-        let width = (ui.available_width() - 34.0).max(0.0);
+        let width = (ui.available_width() - 5.0 * ui.spacing().item_spacing.x - 12.0).max(0.0);
         let columns = [
             width * 0.35,
             width * 0.16,
@@ -117,18 +170,29 @@ impl Workspace {
             for index in range {
                 let file = files[index];
                 if index % 2 == 0 {
-                    let rect =
-                        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width + 30.0, 30.0));
+                    let rect = egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::vec2(ui.available_width(), 30.0),
+                    );
                     ui.painter()
                         .rect_filled(rect, 3.0, ui.visuals().faint_bg_color);
                 }
                 ui.horizontal(|ui| {
                     let selected = self.selected.as_deref() == Some(&file.path);
+                    let size = egui::vec2(columns[0], 30.0);
                     if ui
-                        .add_sized(
-                            [columns[0], 30.0],
-                            egui::Button::selectable(selected, file.name()).truncate(),
+                        .allocate_ui_with_layout(
+                            size,
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Button::selectable(selected, file.name())
+                                        .min_size(size)
+                                        .truncate(),
+                                )
+                            },
                         )
+                        .inner
                         .on_hover_text(&file.path)
                         .clicked()
                     {
@@ -176,12 +240,12 @@ impl Workspace {
 
 fn cell(ui: &mut egui::Ui, width: f32, label: impl Into<egui::WidgetText>) {
     let label = label.into();
-    ui.add_sized(
-        [width, 30.0],
-        egui::Label::new(label.clone())
-            .halign(egui::Align::Min)
-            .truncate(),
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 30.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| ui.add(egui::Label::new(label.clone()).truncate()),
     )
+    .inner
     .on_hover_text(label);
 }
 
