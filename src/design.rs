@@ -152,6 +152,12 @@ fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
             line(pt(8., 4.), pt(8., 9.));
             p.circle_filled(pt(8., 11.5), 0.9, s.color);
         }
+        Page::Configs => {
+            line(pt(5., 4.), pt(1., 8.));
+            line(pt(1., 8.), pt(5., 12.));
+            line(pt(11., 4.), pt(15., 8.));
+            line(pt(15., 8.), pt(11., 12.));
+        }
         Page::Settings => {
             for (x, y) in [(5., 4.), (11., 12.)] {
                 line(pt(1., y), pt(x - 2., y));

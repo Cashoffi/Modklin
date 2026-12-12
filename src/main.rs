@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod bulk;
+mod config_editor;
+mod config_files;
 mod design;
 mod diagnostics;
 mod fabric;
@@ -53,6 +55,7 @@ struct Modklin {
     recent: Vec<home::RecentProject>,
     project: Option<Project>,
     workspace: workspace::Workspace,
+    configs: config_editor::ConfigEditor,
     pending: Option<Pending>,
     next_watch: Instant,
     error: Option<OpenError>,
@@ -69,13 +72,14 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(650);
 enum Page {
     Projects,
     Files,
+    Configs,
     Diagnostics,
     Settings,
 }
 
 impl Page {
     fn is_workspace(self) -> bool {
-        matches!(self, Self::Files | Self::Diagnostics)
+        matches!(self, Self::Files | Self::Configs | Self::Diagnostics)
     }
 }
 
@@ -114,6 +118,7 @@ impl Modklin {
             recent,
             project: None,
             workspace: workspace::Workspace::default(),
+            configs: config_editor::ConfigEditor::default(),
             pending: None,
             next_watch: Instant::now(),
             error: None,
@@ -207,6 +212,7 @@ impl Modklin {
                     .is_none_or(|current| current.source != project.source);
                 if changed_project {
                     self.workspace = workspace::Workspace::default();
+                    self.configs = config_editor::ConfigEditor::default();
                 } else {
                     self.workspace.refresh(&project, !watch);
                 }
@@ -243,7 +249,16 @@ impl Modklin {
     }
 
     fn show_projects(&mut self, ui: &mut egui::Ui, context: &egui::Context, text: &Text) {
+        let can_open = self.pending.is_none() && !self.configs.dirty() && !self.configs.busy();
         ui.heading(egui::RichText::new(text.projects).size(28.0));
+        if self.configs.dirty() {
+            ui.label(text.config_finish);
+            if ui.button(text.configs).clicked() {
+                self.page = Page::Configs;
+            }
+        } else if self.configs.busy() {
+            ui.label(text.config_working);
+        }
         ui.add_space(12.0);
         egui::Frame::group(ui.style())
             .fill(ui.visuals().faint_bg_color)
@@ -253,7 +268,7 @@ impl Modklin {
                 ui.heading(text.heading);
                 ui.label(text.intro);
                 ui.add_space(8.0);
-                ui.add_enabled_ui(self.pending.is_none(), |ui| {
+                ui.add_enabled_ui(can_open, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(text.open_folder).clicked()
                             && let Some(path) = rfd::FileDialog::new().pick_folder()
@@ -271,7 +286,7 @@ impl Modklin {
                 });
             });
         ui.add_space(18.0);
-        match home::show_recent(ui, text, &self.recent, self.pending.is_none()) {
+        match home::show_recent(ui, text, &self.recent, can_open) {
             Some(home::Action::Open(path)) => self.open(context, path),
             Some(home::Action::Forget(index)) => {
                 self.recent.remove(index);
@@ -338,6 +353,7 @@ impl Modklin {
                     });
                     ui.add_space(5.0);
                     design::navigation(ui, &mut self.page, Page::Files, text.files);
+                    design::navigation(ui, &mut self.page, Page::Configs, text.configs);
                     let issues = project
                         .diagnostics
                         .as_ref()
@@ -371,7 +387,14 @@ impl eframe::App for Modklin {
 
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_open();
+        self.configs.poll();
         let text = self.language.text();
+        if context.input(|input| input.viewport().close_requested())
+            && (self.configs.dirty() || self.configs.busy())
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.page = Page::Configs;
+        }
         if let Some(project) = &self.project {
             design::status_bar(context, project, text);
         }
@@ -437,6 +460,11 @@ impl eframe::App for Modklin {
                         ui.set_max_width(640.0);
                         self.show_settings(ui, text);
                     }
+                    Page::Configs => {
+                        if let Some(project) = &self.project {
+                            self.configs.show(ui, text, project);
+                        }
+                    }
                     Page::Files | Page::Diagnostics => {
                         if let Some(project) = &self.project
                             && let Some(edit) = self.workspace.show(
@@ -444,7 +472,9 @@ impl eframe::App for Modklin {
                                 text,
                                 project,
                                 self.page == Page::Diagnostics,
-                                self.pending.is_none(),
+                                self.pending.is_none()
+                                    && !self.configs.dirty()
+                                    && !self.configs.busy(),
                             )
                         {
                             self.edit_files(context, edit);
