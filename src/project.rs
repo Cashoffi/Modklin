@@ -3,9 +3,11 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::folder_snapshot::Snapshot;
 use crate::neoforge::{self, Metadata, Side};
 use crate::prism;
 
@@ -17,6 +19,7 @@ pub struct Project {
     pub files: Vec<ProjectFile>,
     pub diagnostics: Option<Diagnostics>,
     pub prism_game: Option<PathBuf>,
+    pub snapshot: Option<Arc<Snapshot>>,
 }
 
 pub struct ProjectFile {
@@ -24,6 +27,43 @@ pub struct ProjectFile {
     pub bytes: u64,
     pub mods: Vec<neoforge::Mod>,
     pub editable_mod: Option<OsString>,
+    pub enabled: Option<bool>,
+    pub index: Option<prism::IndexedMod>,
+    pub catalog: Option<&'static str>,
+}
+
+impl ProjectFile {
+    pub fn key(&self) -> &str {
+        if self.enabled == Some(false) {
+            self.path.strip_suffix(".disabled").unwrap_or(&self.path)
+        } else {
+            &self.path
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.mods
+            .first()
+            .map(neoforge::Mod::name)
+            .or_else(|| self.index.as_ref()?.name.as_deref())
+            .unwrap_or_else(|| self.key().rsplit('/').next().unwrap_or(&self.path))
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.mods
+            .first()
+            .and_then(|entry| entry.version.as_deref())
+            .or_else(|| self.index.as_ref()?.version.as_deref())
+    }
+
+    pub fn side(&self) -> Option<Side> {
+        match self.index.as_ref()?.side.as_deref()? {
+            "both" => Some(Side::Both),
+            "client" => Some(Side::Client),
+            "server" => Some(Side::Server),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -58,6 +98,8 @@ struct PackIndex {
 struct PackFile {
     path: String,
     file_size: u64,
+    #[serde(default)]
+    downloads: Vec<String>,
 }
 
 pub fn open(source: PathBuf) -> io::Result<Project> {
@@ -77,6 +119,10 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
     let game = instance
         .as_ref()
         .map_or(source.as_path(), |instance| instance.game.as_path());
+    let snapshot = Arc::new(Snapshot::capture(&source, game)?);
+    let mod_index = instance
+        .as_ref()
+        .map(|instance| prism::mod_index(&instance.game));
     let folder_name = || {
         source
             .file_name()
@@ -103,25 +149,45 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
             let metadata = entry.metadata()?;
             let disk_path = entry.path();
             if metadata.is_file() && has_extension(&disk_path, extensions) {
-                let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
-                let mods = if folder == "mods" && has_extension(&disk_path, &["jar"]) {
+                let filename = entry.file_name();
+                let label = filename.to_string_lossy();
+                let path = format!("{folder}/{label}");
+                let enabled = (folder == "mods")
+                    .then(|| prism::mod_enabled(&filename))
+                    .flatten();
+                let index = if enabled.is_some() {
+                    mod_index
+                        .as_ref()
+                        .and_then(|index| {
+                            index.get(label.strip_suffix(".disabled").unwrap_or(&label))
+                        })
+                        .cloned()
+                } else {
+                    None
+                };
+                let mods = if let Some(active) = enabled {
                     match neoforge::read(&disk_path) {
                         Ok(Metadata {
                             mods,
                             bundled: nested,
                         }) => {
-                            if mods.is_empty() && nested.is_empty() {
-                                diagnostics.unrecognized_jars += 1;
-                            } else {
-                                diagnostics.recognized_jars += 1;
+                            if active {
+                                if mods.is_empty() && nested.is_empty() {
+                                    diagnostics.unrecognized_jars += 1;
+                                } else {
+                                    diagnostics.recognized_jars += 1;
+                                }
+                                bundled
+                                    .extend(nested.into_iter().map(|entry| (path.clone(), entry)));
                             }
-                            bundled.extend(nested.into_iter().map(|entry| (path.clone(), entry)));
                             mods
                         }
                         Err(error) => {
-                            diagnostics
-                                .unreadable
-                                .push((path.clone(), error.to_string()));
+                            if active {
+                                diagnostics
+                                    .unreadable
+                                    .push((path.clone(), error.to_string()));
+                            }
                             Vec::new()
                         }
                     }
@@ -132,11 +198,11 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
                     path,
                     bytes: metadata.len(),
                     mods,
-                    editable_mod: (cfg!(windows)
-                        && folder == "mods"
-                        && instance.is_some()
-                        && prism::mod_enabled(&entry.file_name()).is_some())
-                    .then(|| entry.file_name()),
+                    editable_mod: (cfg!(windows) && instance.is_some() && enabled.is_some())
+                        .then_some(filename),
+                    enabled,
+                    catalog: index.as_ref().and_then(prism::IndexedMod::source),
+                    index,
                 });
             }
         }
@@ -162,6 +228,7 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
         files,
         diagnostics: Some(diagnostics),
         prism_game,
+        snapshot: Some(snapshot),
     })
 }
 
@@ -171,6 +238,7 @@ fn missing_dependencies(
 ) -> Vec<MissingDependency> {
     let mods = files
         .iter()
+        .filter(|file| file.enabled == Some(true))
         .flat_map(|file| file.mods.iter().map(|entry| (file.path.as_str(), entry)))
         .chain(bundled.iter().map(|(path, entry)| (path.as_str(), entry)));
     let installed: HashSet<_> = mods.clone().map(|(_, entry)| entry.id.as_str()).collect();
@@ -240,6 +308,15 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
             bytes: file.file_size,
             mods: Vec::new(),
             editable_mod: None,
+            enabled: None,
+            index: None,
+            catalog: file.downloads.iter().find_map(|url| {
+                if url.starts_with("https://cdn.modrinth.com/") {
+                    Some("Modrinth")
+                } else {
+                    None
+                }
+            }),
         })
         .collect();
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
@@ -252,6 +329,7 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
         files,
         diagnostics: None,
         prism_game: None,
+        snapshot: None,
     })
 }
 
@@ -334,6 +412,75 @@ mod tests {
             archive.write_all(data)?;
         }
         archive.finish()
+    }
+
+    #[test]
+    fn prism_rename_changes_snapshot_but_preserves_disabled_mod_details()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let mods = root.join("minecraft/mods");
+        fs::create_dir_all(mods.join(".index"))?;
+        fs::write(root.join("mmc-pack.json"), br#"{"components":[]}"#)?;
+        let enabled = mods.join("example.jar");
+        let disabled = mods.join("example.jar.disabled");
+        write_jar(
+            File::create(&enabled)?,
+            &[(
+                "META-INF/neoforge.mods.toml",
+                br#"
+            license = "MIT"
+            [[mods]]
+            modId = "example"
+            displayName = "Example"
+            version = "1.2"
+            authors = "Sample Author"
+            description = "Sample description"
+            [[dependencies.example]]
+            modId = "library"
+        "#,
+            )],
+        )?;
+        fs::write(
+            mods.join(".index/example.pw.toml"),
+            r#"
+            filename = "example.jar"
+            side = "client"
+            x-prismlauncher-release-type = "Beta"
+            [update.modrinth]
+            mod-id = "example"
+        "#,
+        )?;
+
+        let before = open(root.to_owned())?;
+        assert_eq!(before.files[0].enabled, Some(true));
+        assert_eq!(before.diagnostics.unwrap().missing.len(), 1);
+        fs::rename(enabled, disabled)?;
+        let after = open(root.to_owned())?;
+        assert!(before.snapshot != after.snapshot);
+        let file = &after.files[0];
+        assert_eq!(file.enabled, Some(false));
+        assert_eq!(file.key(), "mods/example.jar");
+        assert_eq!(file.name(), "Example");
+        assert_eq!(file.version(), Some("1.2"));
+        assert_eq!(file.catalog, Some("Modrinth"));
+        assert!(file.side() == Some(Side::Client));
+        assert_eq!(
+            file.index
+                .as_ref()
+                .and_then(|entry| entry.channel.as_deref()),
+            Some("Beta")
+        );
+        assert_eq!(file.mods[0].authors.as_deref(), Some("Sample Author"));
+        assert_eq!(
+            file.mods[0].description.as_deref(),
+            Some("Sample description")
+        );
+        assert_eq!(file.mods[0].license.as_deref(), Some("MIT"));
+        let diagnostics = after.diagnostics.unwrap();
+        assert!(diagnostics.missing.is_empty());
+        assert_eq!(diagnostics.recognized_jars, 0);
+        Ok(())
     }
 
     #[test]

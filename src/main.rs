@@ -1,19 +1,21 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod folder_snapshot;
 mod home;
 mod locale;
 mod neoforge;
 mod prism;
 mod project;
+mod workspace;
 
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use locale::{Language, Text};
-use neoforge::Side;
 use project::Project;
 
 fn main() -> eframe::Result {
@@ -43,11 +45,18 @@ struct Modklin {
     page: Page,
     recent: Vec<home::RecentProject>,
     project: Option<Project>,
-    search: String,
-    diagnostics_open: bool,
-    pending: Option<Receiver<Result<Project, OpenError>>>,
+    workspace: workspace::Workspace,
+    pending: Option<Pending>,
+    next_watch: Instant,
     error: Option<OpenError>,
 }
+
+struct Pending {
+    result: Receiver<Result<Option<Project>, OpenError>>,
+    watch: bool,
+}
+
+const WATCH_INTERVAL: Duration = Duration::from_millis(650);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -60,6 +69,7 @@ enum OpenError {
     Read(io::Error),
     Edit(io::Error),
     Refresh(io::Error),
+    Watch(io::Error),
     Worker,
 }
 
@@ -89,16 +99,16 @@ impl Modklin {
             page: Page::Projects,
             recent,
             project: None,
-            search: String::new(),
-            diagnostics_open: false,
+            workspace: workspace::Workspace::default(),
             pending: None,
+            next_watch: Instant::now(),
             error: None,
         }
     }
 
     fn open(&mut self, context: &egui::Context, path: PathBuf) {
-        self.start_task(context, move || {
-            project::open(path).map_err(OpenError::Read)
+        self.start_task(context, false, move || {
+            project::open(path).map(Some).map_err(OpenError::Read)
         });
     }
 
@@ -108,21 +118,54 @@ impl Modklin {
             return;
         };
         let source = project.source.clone();
-        self.start_task(context, move || {
+        self.start_task(context, false, move || {
             prism::toggle_mod(&game, &name).map_err(OpenError::Edit)?;
-            project::open(source).map_err(OpenError::Refresh)
+            project::open(source).map(Some).map_err(OpenError::Refresh)
+        });
+    }
+
+    fn watch_folder(&mut self, context: &egui::Context) {
+        let Some(project) = &self.project else { return };
+        let Some(snapshot) = project.snapshot.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        if self.pending.is_some() {
+            return;
+        }
+        if now < self.next_watch {
+            context.request_repaint_after(self.next_watch - now);
+            return;
+        }
+        let source = project.source.clone();
+        let game = project.prism_game.clone().unwrap_or_else(|| source.clone());
+        self.next_watch = now + WATCH_INTERVAL;
+        self.start_task(context, true, move || {
+            let current =
+                folder_snapshot::Snapshot::capture(&source, &game).map_err(OpenError::Watch)?;
+            if current == *snapshot {
+                Ok(None)
+            } else {
+                project::open(source).map(Some).map_err(OpenError::Watch)
+            }
         });
     }
 
     fn start_task(
         &mut self,
         context: &egui::Context,
-        task: impl FnOnce() -> Result<Project, OpenError> + Send + 'static,
+        watch: bool,
+        task: impl FnOnce() -> Result<Option<Project>, OpenError> + Send + 'static,
     ) {
         let (sender, receiver) = mpsc::channel();
         let context = context.clone();
-        self.pending = Some(receiver);
-        self.error = None;
+        self.pending = Some(Pending {
+            result: receiver,
+            watch,
+        });
+        if !watch {
+            self.error = None;
+        }
         std::thread::spawn(move || {
             let _ = sender.send(task());
             context.request_repaint();
@@ -133,20 +176,28 @@ impl Modklin {
         let Some(pending) = &self.pending else {
             return;
         };
-        match pending.try_recv() {
-            Ok(Ok(project)) => {
+        let watch = pending.watch;
+        match pending.result.try_recv() {
+            Ok(Ok(Some(project))) => {
                 if self
                     .project
                     .as_ref()
                     .is_none_or(|current| current.source != project.source)
                 {
-                    self.search.clear();
-                    self.diagnostics_open = false;
+                    self.workspace = workspace::Workspace::default();
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);
-                if self.page != Page::Settings {
+                if !watch && self.page != Page::Settings {
                     self.page = Page::Workspace;
+                }
+                if matches!(self.error, Some(OpenError::Watch(_))) {
+                    self.error = None;
+                }
+            }
+            Ok(Ok(None)) => {
+                if matches!(self.error, Some(OpenError::Watch(_))) {
+                    self.error = None;
                 }
             }
             Ok(Err(error)) => {
@@ -291,7 +342,7 @@ impl eframe::App for Modklin {
                 egui::Frame::central_panel(&context.style()).inner_margin(egui::Margin::same(22)),
             )
             .show(context, |ui| {
-                if self.pending.is_some() {
+                if self.pending.as_ref().is_some_and(|job| !job.watch) {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(text.opening);
@@ -317,6 +368,11 @@ impl eframe::App for Modklin {
                                 .on_hover_text(error.to_string());
                             ""
                         }
+                        OpenError::Watch(error) => {
+                            ui.colored_label(egui::Color32::LIGHT_RED, text.watch_failed)
+                                .on_hover_text(error.to_string());
+                            ""
+                        }
                         OpenError::Worker => text.worker_failed,
                     };
                     if !message.is_empty() {
@@ -335,192 +391,15 @@ impl eframe::App for Modklin {
                     }
                     Page::Workspace => {
                         if let Some(project) = &self.project
-                            && let Some(name) = show_project(
-                                ui,
-                                text,
-                                project,
-                                &mut self.search,
-                                &mut self.diagnostics_open,
-                                self.pending.is_none(),
-                            )
+                            && let Some(name) =
+                                self.workspace
+                                    .show(ui, text, project, self.pending.is_none())
                         {
                             self.toggle_mod(context, name);
                         }
                     }
                 }
             });
+        self.watch_folder(context);
     }
-}
-
-fn show_project(
-    ui: &mut egui::Ui,
-    text: &Text,
-    project: &Project,
-    search: &mut String,
-    diagnostics_open: &mut bool,
-    can_edit: bool,
-) -> Option<OsString> {
-    ui.heading(&project.name);
-    ui.weak(project.source.display().to_string());
-    ui.horizontal_wrapped(|ui| {
-        if let Some(version) = &project.minecraft {
-            ui.label(format!("Minecraft {version}"));
-        }
-        if let Some(loader) = &project.loader {
-            ui.label(loader);
-        }
-        ui.label(format!("{} · {}", text.files, project.files.len()));
-    });
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.selectable_value(diagnostics_open, false, text.files);
-        ui.selectable_value(diagnostics_open, true, text.diagnostics);
-    });
-    ui.separator();
-
-    if *diagnostics_open {
-        show_diagnostics(ui, text, project);
-        return None;
-    }
-
-    ui.add(egui::TextEdit::singleline(search).hint_text(text.search));
-    if project.prism_game.is_some() && cfg!(windows) {
-        ui.weak(text.prism_edit_hint);
-    }
-    ui.separator();
-
-    if project.files.is_empty() {
-        ui.weak(text.empty);
-        return None;
-    }
-    let query = search.trim().to_lowercase();
-    let files: Vec<_> = project
-        .files
-        .iter()
-        .filter(|file| {
-            query.is_empty()
-                || file.path.to_lowercase().contains(&query)
-                || file.mods.iter().any(|entry| {
-                    entry.id.contains(&query) || entry.name().to_lowercase().contains(&query)
-                })
-        })
-        .collect();
-    if files.is_empty() {
-        ui.weak(text.no_matches);
-        return None;
-    }
-
-    file_row(ui, text.file, text.file, text.version, text.size, None);
-    let mut toggle = None;
-    egui::ScrollArea::vertical().show_rows(ui, 24.0, files.len(), |ui, range| {
-        for file in &files[range] {
-            let names = file
-                .mods
-                .iter()
-                .map(|entry| entry.name())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let versions = file
-                .mods
-                .iter()
-                .map(|entry| entry.version.as_deref().unwrap_or("—"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let action = file
-                .editable_mod
-                .as_ref()
-                .and_then(|name| prism::mod_enabled(name))
-                .map(|enabled| (if enabled { text.disable } else { text.enable }, can_edit));
-            if file_row(
-                ui,
-                if names.is_empty() { &file.path } else { &names },
-                &file.path,
-                &versions,
-                &format!("{:.1} KiB", file.bytes as f64 / 1024.0),
-                action,
-            ) {
-                toggle = file.editable_mod.clone();
-            }
-        }
-    });
-    toggle
-}
-
-fn file_row(
-    ui: &mut egui::Ui,
-    name: &str,
-    path: &str,
-    version: &str,
-    size: &str,
-    action: Option<(&str, bool)>,
-) -> bool {
-    let width = ui.available_width();
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [(width - 343.0).max(0.0), 24.0],
-            egui::Label::new(name).halign(egui::Align::Min).truncate(),
-        )
-        .on_hover_text(path);
-        ui.add_sized(
-            [140.0, 24.0],
-            egui::Label::new(version)
-                .halign(egui::Align::Min)
-                .truncate(),
-        )
-        .on_hover_text(version);
-        ui.add_sized([85.0, 24.0], egui::Label::new(size));
-        action.is_some_and(|(label, enabled)| {
-            ui.add_enabled(enabled, egui::Button::new(label)).clicked()
-        })
-    })
-    .inner
-}
-
-fn show_diagnostics(ui: &mut egui::Ui, text: &Text, project: &Project) {
-    let Some(report) = &project.diagnostics else {
-        ui.label(text.diagnostics_local_only);
-        return;
-    };
-
-    ui.weak(text.dependency_scope);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{} · {}", text.recognized, report.recognized_jars));
-        ui.label(format!(
-            "{} · {}",
-            text.unrecognized, report.unrecognized_jars
-        ));
-        ui.label(format!("{} · {}", text.unreadable, report.unreadable.len()));
-    });
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if report.recognized_jars == 0 {
-            ui.label(text.no_metadata);
-        } else if report.missing.is_empty() {
-            ui.label(text.none_missing);
-        } else {
-            ui.heading(text.possible_missing);
-            for issue in &report.missing {
-                let side = match issue.side {
-                    Side::Both => text.both,
-                    Side::Client => text.client,
-                    Side::Server => text.server,
-                };
-                let dependency = match &issue.version_range {
-                    Some(range) => format!("{} {range}", issue.dependency_id),
-                    None => issue.dependency_id.clone(),
-                };
-                ui.label(format!(
-                    "{} ({}) {} {dependency} · {side}",
-                    issue.mod_name, issue.mod_id, text.requires
-                ))
-                .on_hover_text(&issue.source);
-            }
-        }
-        if !report.unreadable.is_empty() {
-            ui.separator();
-            ui.heading(text.unreadable);
-            for (file, error) in &report.unreadable {
-                ui.label(file).on_hover_text(error);
-            }
-        }
-    });
 }

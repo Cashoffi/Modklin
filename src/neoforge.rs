@@ -22,6 +22,10 @@ pub struct Mod {
     pub display_name: Option<String>,
     #[serde(default = "default_version")]
     pub version: Option<String>,
+    pub description: Option<String>,
+    pub authors: Option<String>,
+    #[serde(skip)]
+    pub license: Option<String>,
     #[serde(skip)]
     pub dependencies: Vec<Dependency>,
 }
@@ -102,6 +106,7 @@ pub struct Metadata {
 #[derive(Deserialize)]
 struct ModFile {
     mods: Vec<Mod>,
+    license: Option<String>,
     #[serde(default)]
     dependencies: BTreeMap<String, toml::Value>,
 }
@@ -173,6 +178,7 @@ fn read_mods<R: Read + Seek>(jar: &mut ZipArchive<R>) -> io::Result<Vec<Mod>> {
     };
 
     for entry in &mut metadata.mods {
+        entry.license = metadata.license.clone();
         if entry.version.as_deref() == Some("${file.jarVersion}") {
             entry.version = version.clone();
         }

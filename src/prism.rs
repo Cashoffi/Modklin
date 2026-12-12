@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fs;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -98,6 +100,52 @@ fn read_small(path: &Path) -> io::Result<Option<Vec<u8>>> {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
     Ok(Some(bytes))
+}
+
+#[derive(Clone, Deserialize)]
+pub struct IndexedMod {
+    filename: String,
+    pub name: Option<String>,
+    pub side: Option<String>,
+    #[serde(rename = "x-prismlauncher-version-number")]
+    pub version: Option<String>,
+    #[serde(rename = "x-prismlauncher-release-type")]
+    pub channel: Option<String>,
+    #[serde(default)]
+    update: BTreeMap<String, toml::Value>,
+}
+
+impl IndexedMod {
+    pub fn source(&self) -> Option<&'static str> {
+        match (
+            self.update.contains_key("modrinth"),
+            self.update.contains_key("curseforge"),
+        ) {
+            (true, false) => Some("Modrinth"),
+            (false, true) => Some("CurseForge"),
+            _ => None,
+        }
+    }
+}
+
+pub fn mod_index(game: &Path) -> BTreeMap<String, IndexedMod> {
+    let Ok(entries) = fs::read_dir(game.join("mods/.index")) else {
+        return BTreeMap::new();
+    };
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+        .collect();
+    paths.sort_unstable();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = read_small(&path).ok()??;
+            let record: IndexedMod = toml::from_str(std::str::from_utf8(&bytes).ok()?).ok()?;
+            Some((record.filename.to_owned(), record))
+        })
+        .collect()
 }
 
 pub fn mod_enabled(name: &OsStr) -> Option<bool> {
