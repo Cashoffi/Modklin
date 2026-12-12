@@ -161,3 +161,44 @@ fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
         }
     }
 }
+
+fn status_text(project: &crate::Project, text: &crate::Text) -> String {
+    let count = project
+        .files
+        .iter()
+        .filter(|file| file.enabled == Some(true))
+        .count();
+    let mut parts = Vec::new();
+    if let Some(version) = &project.minecraft {
+        parts.push(format!("Minecraft {version}"));
+    }
+    if let Some(loader) = &project.loader {
+        parts.push(loader.clone());
+    }
+    parts.push(format!("{}: {count}", text.enabled_files));
+    parts.join(" · ")
+}
+
+pub fn status_bar(context: &Context, project: &crate::Project, text: &crate::Text) {
+    TopBottomPanel::bottom("project_status")
+        .exact_height(26.)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(context.style().visuals.extreme_bg_color))
+        .show(context, |ui| {
+            let r = ui.max_rect();
+            let edge = if ui.visuals().dark_mode {
+                Color32::from_white_alpha(15)
+            } else {
+                Color32::from_black_alpha(15)
+            };
+            ui.painter()
+                .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, edge));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(16.);
+                ui.add(
+                    Label::new(RichText::new(status_text(project, text)).size(11.).weak())
+                        .truncate(),
+                );
+            });
+        });
+}

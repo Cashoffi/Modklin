@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 
 use eframe::egui::{self, *};
@@ -12,6 +13,7 @@ pub struct Workspace {
     filter: FileFilter,
     sort: Sort,
     selected: Option<String>,
+    checked: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -127,6 +129,29 @@ impl Workspace {
                 let width = ui.available_width().max(770.);
                 let (header, _) = ui.allocate_exact_size(vec2(width, 32.), Sense::hover());
                 let columns = Columns::new(header);
+                let marked = files
+                    .iter()
+                    .filter(|f| self.checked.contains(&f.path))
+                    .count();
+                let all = marked == files.len();
+                if checkbox(
+                    ui,
+                    columns.at(0, header),
+                    text.select_all,
+                    all,
+                    marked > 0 && !all,
+                )
+                .on_hover_text(text.select_all)
+                .clicked()
+                {
+                    for file in &files {
+                        if all {
+                            self.checked.remove(&file.path);
+                        } else {
+                            self.checked.insert(file.path.clone());
+                        }
+                    }
+                }
                 for (i, label) in [
                     text.name,
                     text.version,
@@ -184,45 +209,71 @@ impl Workspace {
                     .ceil()
                     + 18.
             });
+            let segment_width = widths.iter().sum::<f32>() + 8.;
             let search_width =
-                (ui.available_width() - widths.iter().sum::<f32>() - 140. - 5. * 6.).max(150.);
+                (ui.available_width() - segment_width - 140. - 16.).clamp(150., 360.);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
+                ui.spacing_mut().item_spacing.x = 8.;
                 ui.spacing_mut().interact_size.y = 32.;
                 ui.spacing_mut().button_padding = vec2(8., 4.);
-                ui.add_sized(
+                let search = ui.add_sized(
                     [search_width, 32.],
                     TextEdit::singleline(&mut self.search)
                         .hint_text(text.search)
-                        .margin(Margin::symmetric(10, 0))
+                        .margin(Margin {
+                            left: 32,
+                            right: 10,
+                            top: 0,
+                            bottom: 0,
+                        })
                         .vertical_align(Align::Center),
                 );
-                for ((filter, label), width) in tabs.into_iter().zip(widths) {
-                    let active = self.filter == filter;
-                    let v = ui.visuals();
-                    let color = if active {
-                        v.strong_text_color()
-                    } else {
-                        v.weak_text_color()
-                    };
-                    let fill = if active {
-                        v.faint_bg_color
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    if ui
-                        .add_sized(
-                            [width, 32.],
-                            Button::new(RichText::new(label).color(color))
-                                .fill(fill)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(6),
-                        )
-                        .clicked()
-                    {
-                        self.filter = filter;
-                    }
-                }
+                let center = search.rect.left_center() + vec2(14., -1.);
+                let stroke = Stroke::new(1.4_f32, ui.visuals().weak_text_color());
+                ui.painter().circle_stroke(center, 5., stroke);
+                ui.painter()
+                    .line_segment([center + vec2(3.5, 3.5), center + vec2(7.5, 7.5)], stroke);
+                let fill = if ui.visuals().dark_mode {
+                    Color32::from_gray(22)
+                } else {
+                    ui.visuals().extreme_bg_color
+                };
+                Frame::new()
+                    .fill(fill)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .corner_radius(7)
+                    .inner_margin(3)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.;
+                        ui.spacing_mut().interact_size.y = 24.;
+                        ui.spacing_mut().button_padding.y = 1.;
+                        for ((filter, label), width) in tabs.into_iter().zip(widths) {
+                            let active = self.filter == filter;
+                            let v = ui.visuals();
+                            let color = if active {
+                                v.strong_text_color()
+                            } else {
+                                v.weak_text_color()
+                            };
+                            let fill = if active {
+                                v.faint_bg_color
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if ui
+                                .add_sized(
+                                    [width, 24.],
+                                    Button::new(RichText::new(label).color(color))
+                                        .fill(fill)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(6),
+                                )
+                                .clicked()
+                            {
+                                self.filter = filter;
+                            }
+                        }
+                    });
                 ComboBox::from_id_salt("file_sort")
                     .width(140.)
                     .selected_text(match self.sort {
@@ -247,13 +298,29 @@ impl Workspace {
         can_edit: bool,
     ) -> bool {
         let col = |i| columns.at(i, row);
-        let selected = self.selected.as_deref().is_some_and(|path| {
-            path == file.path || path.strip_suffix(".disabled").unwrap_or(path) == file.key()
-        });
-        let check = ui.interact(col(0), ui.id().with("check"), Sense::click());
-        check.widget_info(|| {
-            WidgetInfo::selected(WidgetType::Checkbox, true, selected, file.name())
-        });
+        let v = ui.visuals();
+        let fg = v.text_color();
+        let muted = v.weak_text_color();
+        let p = ui.painter();
+        if ui.rect_contains_pointer(row) {
+            p.rect_filled(
+                row,
+                0,
+                if v.dark_mode {
+                    Color32::from_gray(34)
+                } else {
+                    Color32::from_gray(240)
+                },
+            );
+        }
+        let selected = self.checked.contains(&file.path);
+        if checkbox(ui, col(0), file.name(), selected, false).clicked() {
+            if selected {
+                self.checked.remove(&file.path);
+            } else {
+                self.checked.insert(file.path.clone());
+            }
+        }
         let details = ui
             .interact(
                 col(1).union(col(2)),
@@ -262,42 +329,8 @@ impl Workspace {
             )
             .on_hover_text(&file.path);
         details.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, file.name()));
-        if details.clicked() || check.clicked() {
-            self.selected = if check.clicked() && selected {
-                None
-            } else {
-                Some(file.path.clone())
-            };
-        }
-        let v = ui.visuals();
-        let fg = v.text_color();
-        let muted = v.weak_text_color();
-        let p = ui.painter();
-        if details.hovered() || details.has_focus() {
-            p.rect_filled(row, 0, v.faint_bg_color);
-        }
-        let box_rect = Rect::from_center_size(col(0).center(), Vec2::splat(15.));
-        if selected {
-            p.rect_filled(box_rect, 3, crate::design::ACCENT);
-            let c = box_rect.center();
-            p.add(Shape::line(
-                vec![c + vec2(-4., 0.), c + vec2(-1., 3.), c + vec2(4., -3.)],
-                Stroke::new(1.6_f32, Color32::from_gray(20)),
-            ));
-        } else {
-            p.rect_stroke(
-                box_rect,
-                3,
-                Stroke::new(
-                    1.0_f32,
-                    if check.hovered() || check.has_focus() {
-                        fg
-                    } else {
-                        muted
-                    },
-                ),
-                StrokeKind::Inside,
-            );
+        if details.clicked() {
+            self.selected = Some(file.path.clone());
         }
         let tile = Rect::from_center_size(col(1).left_center() + vec2(14., 0.), Vec2::splat(28.));
         p.rect_filled(tile, 6, v.faint_bg_color);
@@ -305,7 +338,7 @@ impl Workspace {
             tile.center(),
             Align2::CENTER_CENTER,
             file.name().chars().next().unwrap_or('?'),
-            FontId::proportional(14.),
+            FontId::proportional(18.),
             fg,
         );
         cell(ui, col(2), file.name(), 14., fg);
@@ -337,6 +370,42 @@ impl Workspace {
         cell(ui, col(7), "—", 13., muted);
         false
     }
+}
+
+fn checkbox(ui: &Ui, cell: Rect, label: &str, checked: bool, partial: bool) -> Response {
+    let response = ui.interact(cell, ui.id().with("check"), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, checked, label));
+    let rect = Rect::from_center_size(cell.center(), Vec2::splat(15.));
+    let p = ui.painter();
+    let c = rect.center();
+    if checked || partial {
+        p.rect_filled(rect, 3, crate::design::ACCENT);
+        let pen = Stroke::new(1.6_f32, Color32::from_gray(20));
+        if partial {
+            p.hline(rect.x_range().shrink(3.), c.y, pen);
+        } else {
+            p.add(Shape::line(
+                vec![c + vec2(-4., 0.), c + vec2(-1., 3.), c + vec2(4., -3.)],
+                pen,
+            ));
+        }
+    } else {
+        p.rect_stroke(
+            rect,
+            3,
+            Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
+            StrokeKind::Inside,
+        );
+    }
+    if response.hovered() || response.has_focus() {
+        p.rect_stroke(
+            rect.expand(2.),
+            5,
+            Stroke::new(1.0_f32, ui.visuals().text_color()),
+            StrokeKind::Outside,
+        );
+    }
+    response
 }
 
 struct Columns([f32; 9]);
@@ -546,9 +615,8 @@ mod tests {
     use super::*;
     use crate::locale::Language;
 
-    #[test]
-    fn file_grid_aligns_in_both_languages() {
-        let project = Project {
+    fn sample_project() -> Project {
+        Project {
             name: "Test".into(),
             source: Default::default(),
             minecraft: None,
@@ -567,7 +635,76 @@ mod tests {
             diagnostics: None,
             prism_game: None,
             snapshot: None,
+        }
+    }
+
+    #[test]
+    fn header_selects_only_matches_including_rows_outside_viewport() {
+        let ctx = Context::default();
+        let project = sample_project();
+        let text = Language::Russian.text();
+        let mut workspace = Workspace::default();
+        let frame = |workspace: &mut Workspace, events: Vec<Event>| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(930., 500.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        assert!(workspace.show(ui, text, &project, false, true).is_none());
+                    });
+                },
+            )
         };
+        let output = frame(&mut workspace, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.size() == Vec2::splat(15.) => Some(r.rect.center()),
+                _ => None,
+            })
+            .unwrap();
+        let click = |workspace: &mut Workspace| {
+            for pressed in [true, false] {
+                frame(
+                    workspace,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut workspace);
+        assert_eq!(workspace.checked.len(), 200);
+        workspace.search = "Test1".into();
+        click(&mut workspace);
+        assert_eq!(workspace.checked.len(), 100);
+        assert!(
+            workspace
+                .checked
+                .iter()
+                .all(|p| p.starts_with("mods/Test0"))
+        );
+        workspace.search.clear();
+        click(&mut workspace);
+        assert_eq!(workspace.checked.len(), 200);
+        click(&mut workspace);
+        assert!(workspace.checked.is_empty());
+        assert!(workspace.selected.is_none());
+    }
+
+    #[test]
+    fn file_grid_aligns_in_both_languages() {
+        let project = sample_project();
         for language in [Language::Russian, Language::English] {
             let text = language.text();
             for width in [490., 930., 1600.] {

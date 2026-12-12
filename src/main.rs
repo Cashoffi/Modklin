@@ -356,7 +356,15 @@ impl eframe::App for Modklin {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_open();
         let text = self.language.text();
+        if let Some(project) = &self.project {
+            design::status_bar(context, project, text);
+        }
         self.show_sidebar(context, text);
+        egui::TopBottomPanel::top("shell_gap")
+            .exact_height(9.)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(context.style().visuals.extreme_bg_color))
+            .show(context, |_| {});
 
         egui::CentralPanel::default()
             .frame(
