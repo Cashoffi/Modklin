@@ -213,7 +213,7 @@ fn texture_slot(
     });
 }
 
-fn source_label<'a>(files: &'a [ProjectFile], source: &'a str) -> &'a str {
+pub(crate) fn source_label<'a>(files: &'a [ProjectFile], source: &'a str) -> &'a str {
     if source.starts_with("kubejs/") {
         return "KubeJS";
     }
@@ -226,7 +226,7 @@ fn source_label<'a>(files: &'a [ProjectFile], source: &'a str) -> &'a str {
     source.rsplit('/').next().unwrap_or(source)
 }
 
-fn recipe_result_row(
+pub(crate) fn recipe_result_row(
     ui: &mut Ui,
     t: &Text,
     entry: &Entry,

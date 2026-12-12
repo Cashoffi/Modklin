@@ -2,7 +2,9 @@ use crate::{
     design,
     gameplay::{self, Feature, Requirement, ScanResult, Section},
     locale::Text,
+    loot_table_view::{self, LootTableView},
     project::Project,
+    registry::Registry,
 };
 use eframe::egui::*;
 use std::io;
@@ -11,6 +13,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub enum Action {
     OpenConfig(String),
+    EnsureRegistry,
 }
 
 #[derive(Default)]
@@ -20,6 +23,8 @@ pub struct GameplayView {
     scan: Option<ScanResult>,
     scan_error: Option<String>,
     selected: Option<Feature>,
+    loot_open: bool,
+    loot_tables: LootTableView,
 }
 
 impl GameplayView {
@@ -28,6 +33,7 @@ impl GameplayView {
         self.pending = None;
         self.scan = None;
         self.scan_error = None;
+        self.loot_tables.invalidate();
     }
 
     fn poll(&mut self) {
@@ -68,7 +74,14 @@ impl GameplayView {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui, t: &Text, project: &Project) -> Option<Action> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        project: &Project,
+        registry: Option<&Registry>,
+        busy_registry: bool,
+    ) -> Option<Action> {
         self.poll();
         let mut action = None;
         ui.heading(RichText::new(t.gameplay).size(27.));
@@ -147,6 +160,19 @@ impl GameplayView {
                     }
                 }
             });
+        if self.loot_open {
+            match self
+                .loot_tables
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(loot_table_view::Action::Close) => self.loot_open = false,
+                Some(loot_table_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(loot_table_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -268,7 +294,12 @@ impl GameplayView {
             );
         }
         if click.clicked() {
-            self.selected = if selected { None } else { Some(feature) };
+            if feature == Feature::LootTables {
+                self.loot_open = true;
+                self.selected = None;
+            } else {
+                self.selected = if selected { None } else { Some(feature) };
+            }
         }
     }
 
@@ -596,7 +627,8 @@ mod tests {
                             ..Default::default()
                         },
                         |ctx| {
-                            CentralPanel::default().show(ctx, |ui| view.show(ui, text, &project));
+                            CentralPanel::default()
+                                .show(ctx, |ui| view.show(ui, text, &project, None, false));
                         },
                     )
                 };
@@ -652,10 +684,14 @@ mod tests {
                     "third column should stay bounded on wide screens: {third_col:?}"
                 );
                 click(&mut view, target_pos);
-                assert_eq!(view.selected, Some(target_feature));
-
                 let output = frame(&mut view, vec![]);
-                assert!(position(&output, text.gp_open_in_configs).is_some());
+                if target_feature == Feature::LootTables {
+                    assert!(view.loot_open);
+                    assert!(position(&output, text.lt_mobs).is_some());
+                } else {
+                    assert_eq!(view.selected, Some(target_feature));
+                    assert!(position(&output, text.gp_open_in_configs).is_some());
+                }
             }
         }
         Ok(())

@@ -18,6 +18,7 @@ fn kind_label(t: &Text, kind: Kind) -> &str {
         Kind::Block => t.registry_block,
         Kind::Tag => t.registry_tag,
         Kind::Recipe => t.registry_recipe,
+        Kind::LootTable => t.gp_loot_tables,
     }
 }
 
@@ -72,7 +73,13 @@ impl RegistryView {
             .selected_text(self.kind.map_or(t.registry_all, |kind| kind_label(t, kind)))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.kind, None, t.registry_all);
-                for kind in [Kind::Item, Kind::Block, Kind::Tag, Kind::Recipe] {
+                for kind in [
+                    Kind::Item,
+                    Kind::Block,
+                    Kind::Tag,
+                    Kind::Recipe,
+                    Kind::LootTable,
+                ] {
                     ui.selectable_value(&mut self.kind, Some(kind), kind_label(t, kind));
                 }
             });

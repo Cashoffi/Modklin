@@ -1018,6 +1018,24 @@ impl ConfigEditor {
         }
     }
 
+    pub fn registry(&self) -> Option<&registry::Registry> {
+        self.registry.index.as_ref()
+    }
+
+    pub fn ensure_registry(&mut self, ctx: &Context, project: &Project) {
+        if self.registry.index.is_some() || self.busy() {
+            return;
+        }
+        let Some(root) = project
+            .prism_game
+            .as_ref()
+            .or_else(|| project.snapshot.as_ref().map(|_| &project.source))
+        else {
+            return;
+        };
+        self.build_registry(ctx, project, root);
+    }
+
     pub fn open_file(&mut self, ctx: &Context, project: &Project, path: String) {
         if self.busy() {
             return;

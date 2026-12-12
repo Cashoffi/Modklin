@@ -18,6 +18,7 @@ pub enum Kind {
     Block,
     Tag,
     Recipe,
+    LootTable,
 }
 
 pub struct Entry {
@@ -243,6 +244,7 @@ fn parse_resource<'a>(
             (Kind::Item, item, None)
         }
         ("data", "recipe" | "recipes") => (Kind::Recipe, path, None),
+        ("data", "loot_table" | "loot_tables") => (Kind::LootTable, path, None),
         ("data", "tags") => {
             // These registries renamed their tag folders in 1.21.
             let (category, id) = path.split_once('/')?;

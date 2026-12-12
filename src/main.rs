@@ -14,6 +14,8 @@ mod home;
 mod item_names;
 mod jar;
 mod locale;
+mod loot_table_view;
+mod loot_tables;
 mod maven;
 mod neoforge;
 mod prism;
@@ -485,11 +487,23 @@ impl eframe::App for Modklin {
                     }
                     Page::Gameplay => {
                         if let Some(project) = &self.project
-                            && let Some(gameplay_view::Action::OpenConfig(path)) =
-                                self.gameplay.show(ui, text, project)
+                            && let Some(action) = self.gameplay.show(
+                                ui,
+                                text,
+                                project,
+                                self.configs.registry(),
+                                self.configs.busy(),
+                            )
                         {
-                            self.configs.open_file(context, project, path);
-                            self.page = Page::Configs;
+                            match action {
+                                gameplay_view::Action::OpenConfig(path) => {
+                                    self.configs.open_file(context, project, path);
+                                    self.page = Page::Configs;
+                                }
+                                gameplay_view::Action::EnsureRegistry => {
+                                    self.configs.ensure_registry(context, project);
+                                }
+                            }
                         }
                     }
                     Page::Files | Page::Diagnostics => {

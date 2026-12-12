@@ -130,7 +130,7 @@ impl Editor {
                 for entry in registry
                     .entries
                     .iter()
-                    .filter(|entry| entry.kind != Kind::Recipe)
+                    .filter(|entry| !matches!(entry.kind, Kind::Recipe | Kind::LootTable))
                 {
                     if !entry.id.starts_with(prefix) || shown.contains(&entry.id.as_str()) {
                         continue;

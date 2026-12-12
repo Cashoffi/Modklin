@@ -53,7 +53,14 @@ enum Files<'a> {
 }
 
 impl Files<'_> {
-    fn recipe_bytes(&mut self, source: &str, id: &str, limit: u64) -> io::Result<Vec<u8>> {
+    fn data_json_bytes(
+        &mut self,
+        source: &str,
+        id: &str,
+        modern_dir: &str,
+        legacy_dir: &str,
+        limit: u64,
+    ) -> io::Result<Vec<u8>> {
         if !valid_id(id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -61,10 +68,14 @@ impl Files<'_> {
         if let Some(path) = source.strip_prefix("kubejs/") {
             return self.bytes(path, limit);
         }
-        let modern = format!("data/{namespace}/recipe/{name}.json");
-        let legacy = format!("data/{namespace}/recipes/{name}.json");
+        let modern = format!("data/{namespace}/{modern_dir}/{name}.json");
+        let legacy = format!("data/{namespace}/{legacy_dir}/{name}.json");
         self.bytes(&modern, limit)
             .or_else(|_| self.bytes(&legacy, limit))
+    }
+
+    fn recipe_bytes(&mut self, source: &str, id: &str, limit: u64) -> io::Result<Vec<u8>> {
+        self.data_json_bytes(source, id, "recipe", "recipes", limit)
     }
     fn bytes(&mut self, entry: &str, limit: u64) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -186,6 +197,14 @@ impl Source {
     pub fn recipe(&self, source: &str, id: &str) -> io::Result<String> {
         let mut files = self.open(source)?;
         let bytes = files.recipe_bytes(source, id, MAX_JSON)?;
+        let value: Value =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
+        serde_json::to_string_pretty(&value).map_err(io::Error::other)
+    }
+
+    pub fn loot_table(&self, source: &str, id: &str) -> io::Result<String> {
+        let mut files = self.open(source)?;
+        let bytes = files.data_json_bytes(source, id, "loot_table", "loot_tables", MAX_JSON)?;
         let value: Value =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
         serde_json::to_string_pretty(&value).map_err(io::Error::other)

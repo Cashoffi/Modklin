@@ -100,7 +100,7 @@ impl Languages {
             Kind::Item => vec![format!("item.{suffix}"), format!("block.{suffix}")],
             Kind::Block => vec![format!("block.{suffix}"), format!("item.{suffix}")],
             Kind::Tag => vec![format!("tag.{}.{suffix}", registry.unwrap_or("item"))],
-            Kind::Recipe => return Names::default(),
+            Kind::Recipe | Kind::LootTable => return Names::default(),
         };
         let find = |dictionary: &BTreeMap<String, String>| {
             keys.iter()
