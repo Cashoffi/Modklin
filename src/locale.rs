@@ -5,6 +5,7 @@ pub enum Language {
 }
 
 pub struct Text {
+    pub russian: bool,
     pub recipe_tools: &'static str,
     pub recipe_builder: &'static str,
     pub recipe_back: &'static str,
@@ -53,7 +54,7 @@ pub struct Text {
     pub registry_local: &'static str,
     pub registry_no_client: &'static str,
     pub registry_skipped: &'static str,
-    pub registry_search: &'static str,
+    pub recipe_search_name: &'static str,
     pub registry_all: &'static str,
     pub registry_item: &'static str,
     pub registry_block: &'static str,
@@ -195,6 +196,7 @@ impl Language {
 }
 
 const ENGLISH: Text = Text {
+    russian: false,
     recipe_tools: "Tools",
     recipe_builder: "Recipe builder",
     recipe_back: "Back to configs",
@@ -243,7 +245,7 @@ const ENGLISH: Text = Text {
     registry_local: "Index from local files",
     registry_no_client: "Minecraft client JAR unavailable in the standard Prism library path.",
     registry_skipped: "Unreadable sources",
-    registry_search: "Filter by ID",
+    recipe_search_name: "Item name, ID, or #tag",
     registry_all: "All types",
     registry_item: "Items",
     registry_block: "Blocks",
@@ -376,6 +378,7 @@ const ENGLISH: Text = Text {
 };
 
 const RUSSIAN: Text = Text {
+    russian: true,
     recipe_tools: "Инструменты",
     recipe_builder: "Конструктор рецептов",
     recipe_back: "К конфигам",
@@ -424,7 +427,7 @@ const RUSSIAN: Text = Text {
     registry_local: "Реестр по локальным файлам",
     registry_no_client: "JAR клиента Minecraft не найден в стандартной папке библиотек Prism.",
     registry_skipped: "Не удалось прочитать",
-    registry_search: "Фильтр по ID",
+    recipe_search_name: "Название предмета, ID или #тег",
     registry_all: "Все типы",
     registry_item: "Предметы",
     registry_block: "Блоки",

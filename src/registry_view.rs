@@ -62,7 +62,7 @@ impl RegistryView {
         }
         let query = ui.add(
             TextEdit::singleline(&mut self.query)
-                .hint_text(t.registry_search)
+                .hint_text(t.recipe_search_name)
                 .desired_width(ui.available_width()),
         );
         if query.changed() {
@@ -76,12 +76,13 @@ impl RegistryView {
                     ui.selectable_value(&mut self.kind, Some(kind), kind_label(t, kind));
                 }
             });
-        let needle = self.query.trim().to_ascii_lowercase();
+        let needle = crate::item_names::normalize(&self.query);
         let matches: Vec<_> = index
             .entries
             .iter()
             .filter(|entry| {
-                self.kind.is_none_or(|kind| entry.kind == kind) && entry.id.contains(&needle)
+                self.kind.is_none_or(|kind| entry.kind == kind)
+                    && entry.search_score(&needle).is_some()
             })
             .collect();
         ui.horizontal_wrapped(|ui| {
@@ -98,15 +99,19 @@ impl RegistryView {
             .show_rows(ui, 38., matches.len(), |ui, range| {
                 for index in range {
                     let entry = matches[index];
-                    let kind = entry.tag_registry.as_ref().map_or_else(
+                    let mut kind = entry.tag_registry.as_ref().map_or_else(
                         || kind_label(t, entry.kind).to_owned(),
                         |registry| format!("{} · {registry}", kind_label(t, entry.kind)),
                     );
+                    let name = entry.display_name(t.russian);
+                    if name != entry.id {
+                        kind = format!("{} · {kind}", entry.id);
+                    }
                     ui.allocate_ui_with_layout(
                         vec2(ui.available_width(), 38.),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            let caption = RichText::new(&entry.id).monospace().size(12.);
+                            let caption = RichText::new(name).size(12.);
                             if ui
                                 .add(
                                     Button::selectable(

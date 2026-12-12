@@ -9,6 +9,7 @@ mod diagnostics;
 mod fabric;
 mod folder_snapshot;
 mod home;
+mod item_names;
 mod jar;
 mod locale;
 mod maven;

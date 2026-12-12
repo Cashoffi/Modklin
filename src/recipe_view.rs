@@ -79,37 +79,77 @@ fn resource<'a>(registry: &'a Registry, id: &str) -> Option<&'a Entry> {
         })
 }
 
+fn bevel(painter: &Painter, rect: Rect, bg: Color32, top: Color32, bottom: Color32, depth: f32) {
+    let top_left = rect.left_top();
+    let bottom_right = rect.right_bottom();
+    painter.rect_filled(rect, 1, bg);
+    painter.rect_filled(
+        Rect::from_min_size(top_left, vec2(rect.width(), depth)),
+        0,
+        top,
+    );
+    painter.rect_filled(
+        Rect::from_min_size(top_left, vec2(depth, rect.height())),
+        0,
+        top,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(pos2(rect.left(), rect.bottom() - depth), bottom_right),
+        0,
+        bottom,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(pos2(rect.right() - depth, rect.top()), bottom_right),
+        0,
+        bottom,
+    );
+}
+
 fn texture_slot(
     ui: &mut Ui,
     t: &Text,
+    rect: Rect,
     slot: &mut Option<String>,
     held: &mut Option<String>,
     textures: &HashMap<String, Option<TextureHandle>>,
     role: &str,
-    result: bool,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(52.), Sense::click());
+) {
+    let response = ui.interact(
+        rect,
+        ui.id()
+            .with(("recipe_slot", rect.min.x.to_bits(), rect.min.y.to_bits())),
+        Sense::click(),
+    );
     response.widget_info(|| {
         WidgetInfo::labeled(WidgetType::Button, true, slot.as_deref().unwrap_or(role))
     });
-    let color = ui.visuals();
-    let fill = if response.hovered() {
-        color.widgets.hovered.weak_bg_fill
+    let fill = if response.hovered() || response.has_focus() {
+        Color32::from_rgb(143, 141, 156)
     } else {
-        color.extreme_bg_color
-    };
-    let stroke = if result {
-        color.selection.stroke
-    } else {
-        color.widgets.inactive.bg_stroke
+        Color32::from_rgb(105, 106, 119)
     };
     let painter = ui.painter();
-    painter.rect(rect, 7, fill, stroke, StrokeKind::Inside);
-    if let Some(id) = slot {
+    bevel(
+        painter,
+        rect,
+        fill,
+        Color32::from_rgb(66, 65, 77),
+        Color32::from_rgb(228, 225, 222),
+        2.,
+    );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            0,
+            Stroke::new(1.5_f32, crate::design::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
+    if let Some(id) = slot.as_deref() {
         if let Some(Some(texture)) = textures.get(id) {
             painter.image(
                 texture.id(),
-                Rect::from_center_size(rect.center(), Vec2::splat(36.)),
+                Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.72)),
                 Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                 Color32::WHITE,
             );
@@ -118,7 +158,7 @@ fn texture_slot(
                 "#".to_owned()
             } else {
                 id.split_once(':')
-                    .map_or(id.as_str(), |(_, name)| name)
+                    .map_or(id, |(_, name)| name)
                     .chars()
                     .take(3)
                     .collect::<String>()
@@ -129,24 +169,16 @@ fn texture_slot(
                 Align2::CENTER_CENTER,
                 glyph,
                 FontId::monospace(13.),
-                color.weak_text_color(),
+                Color32::WHITE,
             );
         }
-    } else {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "+",
-            FontId::proportional(17.),
-            color.weak_text_color(),
-        );
     }
     if response.secondary_clicked() {
         *slot = None;
     }
     if response.clicked() {
         if let Some(id) = held {
-            if !result || !id.starts_with('#') {
+            if role != t.recipe_output || !id.starts_with('#') {
                 *slot = Some(id.clone());
             }
         } else {
@@ -161,7 +193,74 @@ fn texture_slot(
                 ui.weak(t.recipe_no_icon);
             }
         }
-    })
+    });
+}
+
+fn recipe_result_row(
+    ui: &mut Ui,
+    t: &Text,
+    entry: &Entry,
+    icon: Option<&TextureHandle>,
+    selected: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+    let name = entry.display_name(t.russian);
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            true,
+            selected,
+            format!("{name} · {}", entry.id),
+        )
+    });
+    let painter = ui.painter_at(rect);
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 6, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    if selected || response.has_focus() {
+        painter.rect_filled(
+            Rect::from_min_size(rect.left_top() + vec2(0., 5.), vec2(2., 30.)),
+            1,
+            crate::design::ACCENT,
+        );
+    }
+    let marker = Rect::from_center_size(pos2(rect.left() + 20., rect.center().y), Vec2::splat(27.));
+    if let Some(icon) = icon {
+        painter.image(
+            icon.id(),
+            marker,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(marker, 4, ui.visuals().extreme_bg_color);
+        if entry.id.starts_with('#') {
+            painter.text(
+                marker.center(),
+                Align2::CENTER_CENTER,
+                "#",
+                FontId::monospace(14.),
+                ui.visuals().weak_text_color(),
+            );
+        }
+    }
+    for (value, size, color, y) in [
+        (name, 13., ui.visuals().text_color(), rect.top() + 4.),
+        (
+            entry.id.as_str(),
+            11.,
+            ui.visuals().weak_text_color(),
+            rect.top() + 22.,
+        ),
+    ] {
+        let mut job =
+            text::LayoutJob::simple_singleline(value.to_owned(), FontId::proportional(size), color);
+        job.wrap.max_width = (rect.width() - 44.).max(0.);
+        job.wrap.max_rows = 1;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        painter.galley(pos2(rect.left() + 38., y), galley, color);
+    }
+    response.on_hover_text(format!("{name}\n{}\n{}", entry.id, entry.source))
 }
 
 impl RecipeView {
@@ -251,83 +350,135 @@ impl RecipeView {
     }
 
     fn slots(&mut self, ui: &mut Ui, t: &Text) {
-        let held = &mut self.held;
-        let textures = &self.textures;
-        Frame::group(ui.style()).inner_margin(12).show(ui, |ui| {
-            if matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless) {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        for row in self.draft.ingredients.chunks_mut(3) {
-                            ui.horizontal(|ui| {
-                                for slot in row {
-                                    texture_slot(
-                                        ui,
-                                        t,
-                                        slot,
-                                        held,
-                                        textures,
-                                        t.recipe_ingredient,
-                                        false,
-                                    );
-                                }
-                            });
-                        }
-                    });
-                    let (arrow, _) = ui.allocate_exact_size(vec2(24., 164.), Sense::hover());
-                    let middle = arrow.center();
-                    let stroke = Stroke::new(1.5_f32, ui.visuals().weak_text_color());
-                    ui.painter()
-                        .line_segment([middle - vec2(8., 0.), middle + vec2(7., 0.)], stroke);
-                    ui.painter().add(Shape::line(
-                        vec![
-                            middle + vec2(2., -5.),
-                            middle + vec2(7., 0.),
-                            middle + vec2(2., 5.),
-                        ],
-                        stroke,
-                    ));
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(54.);
-                        texture_slot(
-                            ui,
-                            t,
-                            &mut self.draft.output,
-                            held,
-                            textures,
-                            t.recipe_output,
-                            true,
-                        );
-                        ui.label(t.recipe_output);
-                    });
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    let roles: &[&str] = if self.draft.kind == Kind::Smithing {
-                        &[t.recipe_template, t.recipe_base, t.recipe_addition]
-                    } else {
-                        &[t.recipe_ingredient]
-                    };
-                    for (slot, role) in self.draft.ingredients.iter_mut().zip(roles) {
-                        ui.vertical(|ui| {
-                            texture_slot(ui, t, slot, held, textures, role, false);
-                            ui.weak(*role);
-                        });
-                    }
-                    ui.vertical(|ui| {
-                        texture_slot(
-                            ui,
-                            t,
-                            &mut self.draft.output,
-                            held,
-                            textures,
-                            t.recipe_output,
-                            true,
-                        );
-                        ui.label(t.recipe_output);
-                    });
-                });
+        let kind = self.draft.kind;
+        let (board, _) =
+            ui.allocate_exact_size(vec2(ui.available_width().min(434.), 222.), Sense::hover());
+        let painter = ui.painter().clone();
+        let base = Color32::from_rgb(200, 197, 196);
+        let ink = Color32::from_rgb(52, 49, 61);
+        bevel(
+            &painter,
+            board,
+            base,
+            Color32::from_rgb(242, 238, 233),
+            Color32::from_rgb(116, 109, 119),
+            4.,
+        );
+        painter.rect_stroke(board, 1, Stroke::new(1_f32, ink), StrokeKind::Inside);
+        painter.text(
+            board.left_top() + vec2(18., 15.),
+            Align2::LEFT_TOP,
+            label(t, kind),
+            FontId::monospace(16.),
+            ink,
+        );
+
+        let tile = 46.;
+        let first = board.left_top() + vec2(22., 52.);
+        let y = board.top() + 125.;
+        let result = Rect::from_center_size(pos2(board.right() - 54., y), Vec2::splat(61.));
+        let end = if matches!(kind, Kind::Shaped | Kind::Shapeless | Kind::Smithing) {
+            first.x + 3. * tile + 8.
+        } else {
+            first.x + tile + 42.
+        };
+        let center = (result.left() + end) * 0.5;
+        let arrow = pos2(center - 16., y);
+        let arrow_color = Color32::from_rgb(116, 105, 130);
+        painter.rect_filled(
+            Rect::from_min_size(arrow + vec2(0., -4.), vec2(23., 8.)),
+            0,
+            arrow_color,
+        );
+        painter.add(Shape::convex_polygon(
+            vec![
+                arrow + vec2(20., -13.),
+                arrow + vec2(35., 0.),
+                arrow + vec2(20., 13.),
+            ],
+            arrow_color,
+            Stroke::NONE,
+        ));
+
+        if matches!(kind, Kind::Shaped | Kind::Shapeless) {
+            for (index, slot) in self.draft.ingredients.iter_mut().enumerate() {
+                let at = first
+                    + vec2(
+                        (index % 3) as f32 * (tile + 4.),
+                        (index / 3) as f32 * (tile + 4.),
+                    );
+                texture_slot(
+                    ui,
+                    t,
+                    Rect::from_min_size(at, Vec2::splat(tile)),
+                    slot,
+                    &mut self.held,
+                    &self.textures,
+                    t.recipe_ingredient,
+                );
             }
-        });
+        } else if kind == Kind::Smithing {
+            for (index, role) in [t.recipe_template, t.recipe_base, t.recipe_addition]
+                .into_iter()
+                .enumerate()
+            {
+                let at = pos2(first.x + index as f32 * (tile + 4.), y - tile * 0.5);
+                let rect = Rect::from_min_size(at, Vec2::splat(tile));
+                texture_slot(
+                    ui,
+                    t,
+                    rect,
+                    &mut self.draft.ingredients[index],
+                    &mut self.held,
+                    &self.textures,
+                    role,
+                );
+                painter.text(
+                    rect.center_bottom() + vec2(0., 8.),
+                    Align2::CENTER_TOP,
+                    role,
+                    FontId::proportional(11.),
+                    ink,
+                );
+            }
+        } else {
+            let rect = Rect::from_center_size(pos2(first.x + 44., y), Vec2::splat(tile));
+            texture_slot(
+                ui,
+                t,
+                rect,
+                &mut self.draft.ingredients[0],
+                &mut self.held,
+                &self.textures,
+                t.recipe_ingredient,
+            );
+            if kind.cooking() {
+                let origin = rect.center_bottom() + vec2(0., 16.);
+                for (offset, height) in [(-8., 8.), (0., 13.), (8., 9.)] {
+                    painter.rect_filled(
+                        Rect::from_center_size(origin + vec2(offset, 0.), vec2(4., height)),
+                        0,
+                        Color32::from_rgb(158, 82, 42),
+                    );
+                }
+            }
+        }
+        texture_slot(
+            ui,
+            t,
+            result,
+            &mut self.draft.output,
+            &mut self.held,
+            &self.textures,
+            t.recipe_output,
+        );
+        painter.text(
+            result.center_bottom() + vec2(0., 10.),
+            Align2::CENTER_TOP,
+            t.recipe_output,
+            FontId::proportional(12.),
+            ink,
+        );
     }
 
     fn picker(
@@ -380,7 +531,7 @@ impl RecipeView {
         if let Some(registry) = registry {
             ui.add(
                 TextEdit::singleline(&mut self.query)
-                    .hint_text(t.registry_search)
+                    .hint_text(t.recipe_search_name)
                     .desired_width(ui.available_width()),
             );
             if self.importing.is_some() {
@@ -389,54 +540,55 @@ impl RecipeView {
             if self.import_failed {
                 ui.colored_label(ui.visuals().error_fg_color, t.recipe_archive_error);
             }
-            let needle = self.query.trim().to_ascii_lowercase();
-            let matches: Vec<_> = registry
+            let needle = crate::item_names::normalize(&self.query);
+            let mut ids = HashSet::new();
+            let mut matches: Vec<_> = registry
                 .entries
                 .iter()
-                .filter(|entry| {
-                    (if self.existing {
+                .filter_map(|entry| {
+                    let allowed = if self.existing {
                         entry.kind == ResourceKind::Recipe
                     } else {
                         matches!(entry.kind, ResourceKind::Item | ResourceKind::Block)
                             || entry.kind == ResourceKind::Tag
                                 && entry.tag_registry.as_deref() == Some("item")
-                    }) && entry.id.contains(&needle)
+                    };
+                    if !allowed {
+                        return None;
+                    }
+                    let score = entry.search_score(&needle)?;
+                    ids.insert(entry.id.as_str()).then_some((score, entry))
                 })
                 .collect();
+            if !needle.is_empty() {
+                matches.sort_unstable_by(|(a, left), (b, right)| {
+                    (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
+                        b,
+                        !right.id.starts_with("minecraft:"),
+                        right.id.as_str(),
+                    ))
+                });
+            }
             if matches.is_empty() {
                 ui.weak(t.no_matches);
             }
             ScrollArea::vertical()
                 .id_salt(("recipe_results", self.existing, &needle))
-                .max_height(285.)
-                .show_rows(ui, 29., matches.len(), |ui, range| {
+                .max_height(344.)
+                .show_rows(ui, 40., matches.len(), |ui, range| {
                     for index in range {
-                        let entry = matches[index];
+                        let entry = matches[index].1;
                         if !self.existing {
                             visible.push(entry.id.clone());
                         }
-                        let button = if !self.existing
-                            && let Some(Some(texture)) = self.textures.get(&entry.id)
-                        {
-                            Button::image_and_text(
-                                (texture.id(), vec2(23., 23.)),
-                                entry.id.as_str(),
-                            )
-                        } else {
-                            Button::new(&entry.id)
-                        };
+                        let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
                         let selected = self.held.as_ref() == Some(&entry.id);
-                        if ui
-                            .add_enabled(
-                                self.importing.is_none(),
-                                button
-                                    .selected(selected)
-                                    .truncate()
-                                    .min_size(vec2(ui.available_width(), 29.)),
-                            )
-                            .on_hover_text(format!("{}\n{}", entry.id, entry.source))
-                            .clicked()
-                        {
+                        let clicked = ui
+                            .add_enabled_ui(self.importing.is_none(), |ui| {
+                                recipe_result_row(ui, t, entry, icon, selected).clicked()
+                            })
+                            .inner;
+                        if clicked {
                             if self.existing {
                                 self.import(ui.ctx(), assets, entry);
                             } else {
@@ -485,7 +637,7 @@ impl RecipeView {
         assets: &Source,
         availability: Availability,
     ) -> Option<Action> {
-        ui.set_max_width(1040.);
+        let panel_width = ui.available_width().min(900.);
         let Availability {
             kubejs: has_kubejs,
             writable,
@@ -496,7 +648,9 @@ impl RecipeView {
         let mut visible = Vec::new();
         ScrollArea::vertical()
             .id_salt("recipe_builder")
+            .max_width(panel_width)
             .show(ui, |ui| {
+                ui.set_width(panel_width);
                 ui.horizontal_wrapped(|ui| {
                     ui.heading(t.recipe_builder);
                     let before = self.draft.kind;
@@ -548,11 +702,21 @@ impl RecipeView {
                 let (build, items) = if ui.available_width() >= 675. {
                     ui.columns(2, |cols| {
                         configure(self, &mut cols[0]);
-                        self.picker(&mut cols[1], t, registry, assets, busy)
+                        Frame::group(cols[1].style())
+                            .inner_margin(10)
+                            .corner_radius(8)
+                            .show(&mut cols[1], |ui| {
+                                self.picker(ui, t, registry, assets, busy)
+                            })
+                            .inner
                     })
                 } else {
                     configure(self, ui);
-                    self.picker(ui, t, registry, assets, busy)
+                    Frame::group(ui.style())
+                        .inner_margin(10)
+                        .corner_radius(8)
+                        .show(ui, |ui| self.picker(ui, t, registry, assets, busy))
+                        .inner
                 };
                 if build {
                     action = Some(Action::Build);

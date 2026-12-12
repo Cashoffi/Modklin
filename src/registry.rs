@@ -1,4 +1,5 @@
 use crate::config_files::{open_mod, regular};
+use crate::item_names::{self, Languages, MAX_LANGUAGE_BYTES, Names};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io;
@@ -24,6 +25,28 @@ pub struct Entry {
     pub id: String,
     pub tag_registry: Option<String>,
     pub source: Arc<str>,
+    pub names: Names,
+}
+
+impl Entry {
+    pub fn display_name(&self, russian: bool) -> &str {
+        self.names.display(russian).unwrap_or(&self.id)
+    }
+
+    pub fn search_score(&self, needle: &str) -> Option<u8> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        item_names::score(&self.id, needle)
+            .into_iter()
+            .chain(self.names.score(needle))
+            .chain(
+                self.id
+                    .split_once(':')
+                    .and_then(|(_, part)| item_names::score(part, needle)),
+            )
+            .min()
+    }
 }
 
 #[derive(Default)]
@@ -39,6 +62,7 @@ pub struct Registry {
 struct Builder {
     ids: BTreeMap<(Kind, String, Option<String>), Arc<str>>,
     report: Registry,
+    languages: Languages,
 }
 
 impl Builder {
@@ -60,7 +84,7 @@ impl Builder {
             .or_insert_with(|| Arc::clone(source));
     }
 
-    fn archive(&mut self, archive: ZipArchive<File>, source: Arc<str>) {
+    fn archive(&mut self, mut archive: ZipArchive<File>, source: Arc<str>) {
         if archive.len() > MAX_ARCHIVE_ENTRIES {
             self.report.limited = true;
             return;
@@ -76,16 +100,23 @@ impl Builder {
                 .strip_prefix("assets/")
                 .and_then(|path| path.split_once('/'))
                 && valid_component(namespace)
+                && !namespaces.contains(namespace)
             {
-                namespaces.insert(namespace);
+                namespaces.insert(namespace.to_owned());
             }
         }
         let assets = Arc::make_mut(&mut self.report.asset_sources);
         for namespace in namespaces {
-            assets
-                .entry(namespace.into())
-                .or_default()
-                .push(source.clone());
+            for language in ["en_us", "ru_ru"] {
+                if let Ok(file) =
+                    archive.by_name(&format!("assets/{namespace}/lang/{language}.json"))
+                    && file.is_file()
+                    && file.size() <= MAX_LANGUAGE_BYTES
+                {
+                    self.languages.merge(language, file);
+                }
+            }
+            assets.entry(namespace).or_default().push(source.clone());
         }
     }
 
@@ -120,6 +151,14 @@ impl Builder {
             .collect();
         for resource in &files {
             self.add(resource, &Arc::from(format!("kubejs/{resource}")), &modern);
+            for language in ["en_us", "ru_ru"] {
+                if resource.starts_with("assets/")
+                    && resource.ends_with(&format!("/lang/{language}.json"))
+                    && let Ok(file) = File::open(kubejs.join(resource))
+                {
+                    self.languages.merge(language, file);
+                }
+            }
         }
         let namespaces: HashSet<_> = files
             .iter()
@@ -142,11 +181,23 @@ impl Builder {
         self.report.entries = self
             .ids
             .into_iter()
-            .map(|((kind, id, tag_registry), source)| Entry {
-                kind,
-                id,
-                tag_registry,
-                source,
+            .filter_map(|((kind, id, tag_registry), source)| {
+                let names = self.languages.names(kind, &id, tag_registry.as_deref());
+                if kind == Kind::Item
+                    && id.starts_with("minecraft:")
+                    && names.display(false).is_none()
+                    && self.languages.knows_vanilla()
+                    && source.starts_with("minecraft-")
+                {
+                    return None;
+                }
+                Some(Entry {
+                    kind,
+                    id,
+                    tag_registry,
+                    source,
+                    names,
+                })
             })
             .collect();
         self.report
@@ -268,6 +319,16 @@ pub(crate) fn client_jar(
     prism_instance: Option<&Path>,
     minecraft: Option<&str>,
 ) -> Option<std::path::PathBuf> {
+    prism_root(prism_instance)
+        .zip(minecraft.filter(|version| valid_component(version)))
+        .map(|(root, version)| {
+            root.join("libraries/com/mojang/minecraft")
+                .join(version)
+                .join(format!("minecraft-{version}-client.jar"))
+        })
+}
+
+fn prism_root(prism_instance: Option<&Path>) -> Option<&Path> {
     prism_instance
         .and_then(Path::parent)
         .filter(|instances| {
@@ -276,12 +337,6 @@ pub(crate) fn client_jar(
                 .is_some_and(|name| name.eq_ignore_ascii_case("instances"))
         })
         .and_then(Path::parent)
-        .zip(minecraft.filter(|version| valid_component(version)))
-        .map(|(root, version)| {
-            root.join("libraries/com/mojang/minecraft")
-                .join(version)
-                .join(format!("minecraft-{version}-client.jar"))
-        })
 }
 
 pub fn build(
@@ -317,6 +372,11 @@ pub fn build(
         }
     }
     builder.report.missing_client = !has_client;
+    if let Some((prism, version)) =
+        prism_root(prism_instance).zip(minecraft.filter(|version| valid_component(version)))
+    {
+        builder.languages.prism_russian(prism, version);
+    }
     for path in mods {
         if builder.ids.len() >= MAX_IDS {
             builder.report.limited = true;
@@ -336,6 +396,86 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn russian_search_uses_prism_assets_and_mod_translations() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let prism = temp.path();
+        let instance = prism.join("instances/test");
+        let game = instance.join("minecraft");
+        let mods = game.join("mods");
+        fs::create_dir_all(&mods)?;
+        let client =
+            prism.join("libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar");
+        fs::create_dir_all(client.parent().unwrap())?;
+        let options = SimpleFileOptions::default();
+        let mut archive = zip::ZipWriter::new(File::create(client)?);
+        for path in [
+            "assets/minecraft/models/item/bow.json",
+            "assets/minecraft/models/item/bow_pulling_0.json",
+        ] {
+            archive.start_file(path, options)?;
+            archive.write_all(b"{}")?;
+        }
+        archive.start_file("assets/minecraft/lang/en_us.json", options)?;
+        archive.write_all(br#"{"item.minecraft.bow":"Bow"}"#)?;
+        archive.finish()?;
+
+        let mut archive = zip::ZipWriter::new(File::create(mods.join("food.jar"))?);
+        archive.start_file("assets/food/models/item/onion.json", options)?;
+        archive.write_all(b"{}")?;
+        archive.start_file("assets/food/lang/ru_ru.json", options)?;
+        archive.write_all(
+            r#"{"item.food.onion":"Лук","item.food.onion_soup":"Луковый суп"}"#.as_bytes(),
+        )?;
+        archive.finish()?;
+        let metadata = prism.join("meta/net.minecraft");
+        fs::create_dir_all(&metadata)?;
+        fs::write(
+            metadata.join("1.21.1.json"),
+            br#"{"assetIndex":{"id":"17"}}"#,
+        )?;
+        let indexes = prism.join("assets/indexes");
+        fs::create_dir_all(&indexes)?;
+        let hash = "1234567890123456789012345678901234567890";
+        fs::write(
+            indexes.join("17.json"),
+            format!(r#"{{"objects":{{"minecraft/lang/ru_ru.json":{{"hash":"{hash}"}}}}}}"#),
+        )?;
+        let assets = prism.join("assets/objects/12");
+        fs::create_dir_all(&assets)?;
+        fs::write(assets.join(hash), r#"{"item.minecraft.bow":"Лук"}"#)?;
+
+        let report = build(
+            &game,
+            Some(&instance),
+            Some("1.21.1"),
+            &["mods/food.jar".into()],
+        );
+        let search = item_names::normalize("ЛУК");
+        let matches: Vec<_> = report
+            .entries
+            .iter()
+            .filter(|entry| entry.search_score(&search) == Some(0))
+            .collect();
+        assert_eq!(
+            matches
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["food:onion", "minecraft:bow"]
+        );
+        assert_eq!(matches[1].display_name(true), "Лук");
+        assert_eq!(matches[1].display_name(false), "Bow");
+        assert_eq!(matches[1].search_score("bow"), Some(0));
+        assert!(
+            !report
+                .entries
+                .iter()
+                .any(|entry| entry.id.ends_with("bow_pulling_0"))
+        );
+        Ok(())
+    }
 
     fn write_archive(path: &Path, names: &[&str]) -> io::Result<()> {
         fs::create_dir_all(path.parent().unwrap())?;
