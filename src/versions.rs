@@ -102,9 +102,57 @@ fn predicate(actual: &str, token: &str) -> Option<bool> {
     })
 }
 
+// FancyModLoader 4.x VersionSupportMatrix retries these platform IDs
+// on Minecraft 1.21.1 only. Ordinary mod ranges retain strict endpoints.
+pub fn dependency_matches(
+    loader: Loader,
+    minecraft: Option<&str>,
+    id: &str,
+    actual: &str,
+    range: &str,
+) -> Option<bool> {
+    let result = matches(loader, actual, range);
+    if result != Some(false) || loader != Loader::NeoForge || minecraft != Some("1.21.1") {
+        return result;
+    }
+    match id {
+        "minecraft" => matches(loader, "1.21", range),
+        "neoforge" => matches(loader, "21.0.166", range),
+        _ => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn neoforge_platform_fallback_is_scoped() {
+        let check = |id, v, r| dependency_matches(Loader::NeoForge, Some("1.21.1"), id, v, r);
+        assert_eq!(check("minecraft", "1.21.1", "[1.21,1.21.1)"), Some(true));
+        assert_eq!(check("minecraft", "1.21.1", "[1.21.1,1.22)"), Some(true));
+        assert_eq!(check("neoforge", "21.1.233", "[21.0,21.1)"), Some(true));
+        assert_eq!(check("other", "1.21.1", "[1.21,1.21.1)"), Some(false));
+        assert_eq!(
+            dependency_matches(
+                Loader::NeoForge,
+                Some("1.21.2"),
+                "minecraft",
+                "1.21.2",
+                "[1.21,1.21.1)"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            dependency_matches(
+                Loader::Fabric,
+                Some("1.21.1"),
+                "minecraft",
+                "1.21.1",
+                "1.21"
+            ),
+            Some(false)
+        );
+    }
     #[test]
     fn numeric_ranges() {
         for (loader, v, r, expected) in [

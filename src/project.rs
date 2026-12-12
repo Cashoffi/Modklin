@@ -67,6 +67,8 @@ impl ProjectFile {
 
 #[derive(Default)]
 pub struct Diagnostics {
+    pub connector: bool,
+    pub forgified_api: bool,
     pub findings: Vec<crate::diagnostics::Finding>,
     pub unchecked: usize,
     pub recognized_jars: usize,
@@ -468,6 +470,50 @@ mod tests {
     }
 
     #[test]
+    fn connector_checks_foreign_mod_and_only_accepts_enabled_api()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mods = root.join("minecraft/mods");
+        fs::create_dir_all(&mods)?;
+        fs::write(root.join("mmc-pack.json"),br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.233"}]}"#)?;
+        write_jar(File::create(mods.join("sample.jar"))?,&[("fabric.mod.json",br#"{"id":"demo","name":"Example","version":"2","depends":{"fabric":"*","minecraft":"1.21.*"}}"#)])?;
+        write_jar(
+            File::create(mods.join("bridge.jar"))?,
+            &[(
+                "META-INF/neoforge.mods.toml",
+                br#"
+            [[mods]]
+            modId="connector"
+            [[dependencies.connector]]
+            modId="minecraft"
+            versionRange="[1.21,1.21.1)"
+        "#,
+            )],
+        )?;
+        let api = mods.join("api.jar.disabled");
+        write_jar(
+            File::create(&api)?,
+            &[(
+                "META-INF/neoforge.mods.toml",
+                b"[[mods]]\nmodId='forgified_fabric_api'",
+            )],
+        )?;
+        let project = open(root.into())?;
+        assert_eq!(project.files[2].name(), "Example");
+        let report = project.diagnostics.unwrap();
+        assert!(report.connector && !report.forgified_api);
+        assert_eq!(report.count(), 2);
+        assert_eq!(report.missing[0].dependency_id, "fabric");
+        fs::rename(api, mods.join("api.jar"))?;
+        let report = open(root.into())?.diagnostics.unwrap();
+        assert!(report.forgified_api);
+        assert!(report.missing.is_empty());
+        assert_eq!(report.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn scans_fabric_dependencies_and_respects_prism_loader()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -520,7 +566,9 @@ mod tests {
         )?;
         let project = open(root.into())?;
         assert_eq!(project.files[1].name(), "neo");
-        assert_eq!(project.diagnostics.unwrap().unrecognized_jars, 1);
+        let report = project.diagnostics.unwrap();
+        assert_eq!(report.unrecognized_jars, 0);
+        assert_eq!(report.recognized_jars, 2);
         Ok(())
     }
 

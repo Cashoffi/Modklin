@@ -115,7 +115,12 @@ fn read_archive(
     };
     let other_loader =
         detected.filter(|found| depth == 0 && loader.is_some_and(|expected| expected != *found));
-    let loader = loader.or(detected).unwrap_or(Loader::NeoForge);
+    // Keep the foreign descriptor for names and dependency checks, without
+    // letting an embedded archive switch the parent loader.
+    let loader = other_loader
+        .or(loader)
+        .or(detected)
+        .unwrap_or(Loader::NeoForge);
     let (mods, paths) = match loader {
         Loader::Fabric => fabric::read_archive(&mut jar)?,
         Loader::NeoForge => neoforge::read_archive(&mut jar)?,

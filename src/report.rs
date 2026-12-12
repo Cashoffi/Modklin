@@ -118,6 +118,11 @@ pub fn show(ui: &mut Ui, t: &Text, project: &Project, idle: bool) -> Option<Comm
                 let path = &f.path;
                 match &f.issue {
                     Issue::Loader(loader) => {
+                        let name = project
+                            .files
+                            .binary_search_by(|f| f.path.cmp(path))
+                            .ok()
+                            .map_or(path.as_str(), |i| project.files[i].name());
                         let found = match loader {
                             Loader::Fabric => "Fabric",
                             Loader::NeoForge => "NeoForge",
@@ -125,12 +130,18 @@ pub fn show(ui: &mut Ui, t: &Text, project: &Project, idle: bool) -> Option<Comm
                         card(
                             path,
                             true,
-                            format!("{} · {found}", t.wrong_loader),
-                            format!(
-                                "{} · {}",
-                                t.current_project,
-                                project.loader.as_deref().unwrap_or("—")
-                            ),
+                            format!("{name} · {} ({found})", t.wrong_loader),
+                            if report.forgified_api {
+                                t.connector_api_hint.into()
+                            } else if report.connector {
+                                t.connector_hint.into()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    t.current_project,
+                                    project.loader.as_deref().unwrap_or("—")
+                                )
+                            },
                         );
                     }
                     Issue::Duplicate(id, other) => card(

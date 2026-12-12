@@ -75,7 +75,24 @@ impl Diagnostics {
                     .or_insert(version);
             }
         }
+        let target = instance.and_then(|i| i.mod_loader);
+        let minecraft = instance.and_then(|i| i.minecraft.as_deref());
+        self.connector = target == Some(Loader::NeoForge)
+            && installed.contains_key(&(Loader::NeoForge, "connector"));
+        self.forgified_api =
+            self.connector && installed.contains_key(&(Loader::NeoForge, "forgified_fabric_api"));
+        if self.forgified_api {
+            // Presence only. The NeoForge port's version isn't a Fabric API version.
+            for id in ["fabric", "fabric-api"] {
+                installed.entry((Loader::Fabric, id)).or_insert(None);
+            }
+        }
         for (path, m) in mods {
+            if target.is_some_and(|loader| loader != m.loader)
+                && !(self.connector && m.loader == Loader::Fabric)
+            {
+                continue;
+            }
             for d in &m.dependencies {
                 let id = d.id.as_str();
                 let actual = if m.requires_mod(id) {
@@ -107,7 +124,9 @@ impl Diagnostics {
                 let matched = if range == "*" && m.requires_mod(id) {
                     Some(true)
                 } else {
-                    actual.and_then(|v| versions::matches(m.loader, v, range))
+                    actual.and_then(|v| {
+                        versions::dependency_matches(m.loader, minecraft, id, v, range)
+                    })
                 };
                 let Some(matched) = matched else {
                     if range != "*" {
