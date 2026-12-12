@@ -1,4 +1,8 @@
-use crate::{config_files::Document, locale::Text};
+use crate::{
+    config_files::Document,
+    locale::Text,
+    registry::{Kind, Registry},
+};
 use eframe::egui::*;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +20,7 @@ pub struct Editor {
     find_open: bool,
     focus_find: bool,
     query: String,
+    suggest: bool,
     highlight: Option<(String, bool, text::LayoutJob)>,
 }
 
@@ -42,6 +47,7 @@ impl Editor {
             find_open: false,
             focus_find: false,
             query: String::new(),
+            suggest: false,
             highlight: None,
         }
     }
@@ -54,13 +60,24 @@ impl Editor {
                 .is_none_or(|doc| self.text != doc.text)
     }
 
-    pub fn show(&mut self, ui: &mut Ui, t: &Text, writable: bool, busy: bool) -> Option<Command> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        writable: bool,
+        busy: bool,
+        registry: Option<&Registry>,
+    ) -> Option<Command> {
         let id = self.id;
         ui.add(Label::new(RichText::new(&self.path).monospace().weak()).truncate())
             .on_hover_text(&self.path);
         let mut command = None;
         let dirty = self.dirty();
         let find_pressed = ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F));
+        let can_suggest = writable && !busy && !self.archive && registry.is_some();
+        let suggest_pressed = can_suggest
+            && ui.memory(|m| m.has_focus(id))
+            && ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Space));
         ui.horizontal_wrapped(|ui| {
             if ui.button(t.config_find).clicked() || find_pressed {
                 self.find_open = true;
@@ -69,6 +86,15 @@ impl Editor {
             if self.archive {
                 ui.weak(t.config_archive_readonly);
             } else {
+                if can_suggest
+                    && (ui
+                        .button(t.registry_suggest)
+                        .on_hover_text("Ctrl+Space")
+                        .clicked()
+                        || suggest_pressed)
+                {
+                    self.suggest = !self.suggest;
+                }
                 let save = ui
                     .add_enabled(writable && !busy && dirty, Button::new(t.config_save))
                     .clicked()
@@ -91,6 +117,58 @@ impl Editor {
             return command;
         }
         let mut selection = None;
+        if self.suggest
+            && can_suggest
+            && let Some(registry) = registry
+        {
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.suggest = false;
+                ui.memory_mut(|m| m.request_focus(id));
+            } else {
+                let (span, prefix) = resource_span(&self.text, self.position);
+                let mut shown = Vec::new();
+                for entry in registry
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind != Kind::Recipe)
+                {
+                    if !entry.id.starts_with(prefix) || shown.contains(&entry.id.as_str()) {
+                        continue;
+                    }
+                    shown.push(entry.id.as_str());
+                    if shown.len() == 8 {
+                        break;
+                    }
+                }
+                let mut choice = None;
+                Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.weak(t.registry_suggest);
+                        if ui.small_button("×").on_hover_text(t.config_close).clicked() {
+                            self.suggest = false;
+                        }
+                    });
+                    if shown.is_empty() {
+                        ui.weak(t.registry_no_suggestions);
+                    }
+                    for suggestion in shown {
+                        if ui
+                            .add(Button::new(RichText::new(suggestion).monospace()).truncate())
+                            .on_hover_text(suggestion)
+                            .clicked()
+                        {
+                            choice = Some(suggestion);
+                        }
+                    }
+                });
+                if let Some(choice) = choice {
+                    let position = self.text[..span.start].chars().count() + choice.chars().count();
+                    self.text.replace_range(span, choice);
+                    selection = Some(position..position);
+                    self.suggest = false;
+                }
+            }
+        }
         if self.find_open {
             ui.horizontal_wrapped(|ui| {
                 let query = ui.add(
@@ -296,6 +374,28 @@ fn line_column(text: &str, position: usize) -> (usize, usize) {
     (line, column)
 }
 
+fn resource_span(text: &str, position: usize) -> (Range<usize>, &str) {
+    let cursor = text
+        .char_indices()
+        .nth(position)
+        .map_or(text.len(), |(byte, _)| byte);
+    let id_byte = |byte: u8| {
+        byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || matches!(byte, b'_' | b'.' | b':' | b'/' | b'-' | b'#')
+    };
+    let start = text.as_bytes()[..cursor]
+        .iter()
+        .rposition(|byte| !id_byte(*byte))
+        .map_or(0, |i| i + 1);
+    let end = cursor
+        + text.as_bytes()[cursor..]
+            .iter()
+            .position(|byte| !id_byte(*byte))
+            .unwrap_or(text.len() - cursor);
+    (start..end, &text[start..cursor])
+}
+
 fn find_match(
     text: &str,
     query: &str,
@@ -459,6 +559,20 @@ fn layout(source: &str, format: FileFormat, dark: bool, plain: Color32) -> text:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_replaces_only_the_resource_id_at_the_cursor() {
+        let text = "русский: \"#minecraft:log\"";
+        let cursor = text
+            .find("log")
+            .map(|byte| text[..byte].chars().count() + 1)
+            .unwrap();
+        let (span, prefix) = resource_span(text, cursor);
+        assert_eq!(prefix, "#minecraft:l");
+        assert_eq!(&text[span.clone()], "#minecraft:log");
+        let mut replaced = text.to_owned();
+        replaced.replace_range(span, "#minecraft:logs");
+        assert_eq!(replaced, "русский: \"#minecraft:logs\"");
+    }
     #[test]
     fn search_wraps_and_uses_character_offsets() {
         let source = "ёж, ёж, ёж";

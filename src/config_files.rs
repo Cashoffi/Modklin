@@ -61,7 +61,7 @@ pub struct Search {
     pub limited: bool,
 }
 
-fn regular(metadata: &Metadata) -> bool {
+pub(crate) fn regular(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return false;
     }
@@ -236,7 +236,7 @@ fn decode(reader: impl Read) -> io::Result<Document> {
     })
 }
 
-fn open_mod(root: &Path, path: &str) -> io::Result<zip::ZipArchive<File>> {
+pub(crate) fn open_mod(root: &Path, path: &str) -> io::Result<zip::ZipArchive<File>> {
     let name = path
         .strip_prefix("mods/")
         .ok_or(io::ErrorKind::InvalidInput)?;

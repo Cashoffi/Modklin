@@ -15,6 +15,8 @@ mod maven;
 mod neoforge;
 mod prism;
 mod project;
+mod registry;
+mod registry_view;
 mod report;
 mod versions;
 mod workspace;

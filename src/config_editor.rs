@@ -3,6 +3,8 @@ use crate::{
     config_text::{Command, Editor},
     locale::Text,
     project::Project,
+    registry,
+    registry_view::RegistryView,
 };
 use eframe::egui::*;
 use std::collections::BTreeSet;
@@ -17,9 +19,18 @@ enum Update {
     Search(files::Search),
     ModTree(String, files::Listing),
     Archive(String, files::Document),
+    Registry(registry::Registry),
 }
 
 const MAX_TABS: usize = 16;
+
+#[derive(Default, PartialEq)]
+enum BrowserTab {
+    #[default]
+    Files,
+    Registry,
+    Search,
+}
 
 enum ModAction {
     List(String),
@@ -190,7 +201,8 @@ pub struct ConfigEditor {
     expanded: BTreeSet<String>,
     folder: Option<String>,
     file_filter: String,
-    search_tab: bool,
+    browser_tab: BrowserTab,
+    registry: RegistryView,
     search_query: String,
     case_sensitive: bool,
     results: Option<files::Search>,
@@ -233,6 +245,7 @@ impl ConfigEditor {
         self.pending = None;
         match result {
             Err(error) => self.error = Some(error),
+            Ok(Update::Registry(index)) => self.registry.index = Some(index),
             Ok(Update::Tree(tree)) => {
                 if self.folder.is_none()
                     && tree
@@ -376,7 +389,7 @@ impl ConfigEditor {
             ui.weak(t.config_pick);
             return;
         };
-        match editor.show(ui, t, writable, busy) {
+        match editor.show(ui, t, writable, busy, self.registry.index.as_ref()) {
             Some(Command::Save) => {
                 let root = root.to_path_buf();
                 let path = editor.path.clone();
@@ -667,6 +680,7 @@ impl ConfigEditor {
         ui.separator();
         let mut open = None;
         let mut search = false;
+        let mut rebuild_registry = false;
         let wide = ui.available_width() >= 850.;
         let mut mod_action = None;
         if self.mods_visible && wide {
@@ -690,10 +704,23 @@ impl ConfigEditor {
                         return;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.search_tab, false, t.files);
-                        ui.selectable_value(&mut self.search_tab, true, t.config_content);
+                        ui.selectable_value(&mut self.browser_tab, BrowserTab::Files, t.files);
+                        ui.selectable_value(
+                            &mut self.browser_tab,
+                            BrowserTab::Registry,
+                            t.registry,
+                        );
+                        ui.selectable_value(
+                            &mut self.browser_tab,
+                            BrowserTab::Search,
+                            t.config_content,
+                        );
                     });
-                    if self.search_tab {
+                    if self.browser_tab == BrowserTab::Registry {
+                        rebuild_registry = self.registry.show(ui, t, busy);
+                        return;
+                    }
+                    if self.browser_tab == BrowserTab::Search {
                         let query = ui.add_enabled(
                             !busy,
                             TextEdit::singleline(&mut self.search_query)
@@ -734,7 +761,7 @@ impl ConfigEditor {
                         .id_salt("config_list")
                         .show(ui, |ui| {
                             ui.set_width(width);
-                            if self.search_tab {
+                            if self.browser_tab == BrowserTab::Search {
                                 if let Some(results) = &self.results {
                                     if results.limited {
                                         ui.weak(t.config_limited);
@@ -820,7 +847,25 @@ impl ConfigEditor {
             ui.separator();
             ui.vertical(|ui| self.show_tabs(ui, t, writable, busy, root));
         });
-        if let Some(action) = mod_action {
+        if rebuild_registry {
+            let root = root.clone();
+            let source = project.prism_game.as_ref().map(|_| project.source.clone());
+            let minecraft = project.minecraft.clone();
+            let mods: Vec<_> = project
+                .files
+                .iter()
+                .filter(|file| file.path.starts_with("mods/") && file.enabled == Some(true))
+                .map(|file| file.path.clone())
+                .collect();
+            self.spawn(ui.ctx(), move || {
+                Ok(Update::Registry(registry::build(
+                    &root,
+                    source.as_deref(),
+                    minecraft.as_deref(),
+                    &mods,
+                )))
+            });
+        } else if let Some(action) = mod_action {
             match action {
                 ModAction::List(path) => {
                     let root = root.clone();
