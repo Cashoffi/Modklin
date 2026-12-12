@@ -32,6 +32,24 @@ pub struct Document {
     original: Vec<u8>,
 }
 
+impl Document {
+    pub fn line_ending(&self) -> &'static str {
+        if self.original.windows(2).any(|pair| pair == b"\r\n") {
+            "CRLF"
+        } else {
+            "LF"
+        }
+    }
+
+    pub fn encoding(&self) -> &'static str {
+        if self.original.starts_with(b"\xef\xbb\xbf") {
+            "UTF-8 BOM"
+        } else {
+            "UTF-8"
+        }
+    }
+}
+
 pub struct Match {
     pub path: String,
     pub line: usize,
@@ -197,8 +215,12 @@ pub fn read(root: &Path, relative: &str) -> io::Result<Document> {
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    decode(file)
+}
+
+fn decode(reader: impl Read) -> io::Result<Document> {
     let mut original = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut original)?;
+    reader.take(MAX_BYTES + 1).read_to_end(&mut original)?;
     let body = original.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&original);
     let text = std::str::from_utf8(body).map_err(|_| io::ErrorKind::InvalidData)?;
     if original.len() as u64 > MAX_BYTES
@@ -212,6 +234,65 @@ pub fn read(root: &Path, relative: &str) -> io::Result<Document> {
         text: text.replace("\r\n", "\n"),
         original,
     })
+}
+
+fn open_mod(root: &Path, path: &str) -> io::Result<zip::ZipArchive<File>> {
+    let name = path
+        .strip_prefix("mods/")
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if !valid_name(name) || crate::prism::file_enabled("mods", name.as_ref()).is_none() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let folder = root.join("mods");
+    for folder in [root, folder.as_path()] {
+        let metadata = folder.symlink_metadata()?;
+        if !regular(&metadata) || !metadata.is_dir() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    let file = folder.join(name);
+    let metadata = file.symlink_metadata()?;
+    if !regular(&metadata) || !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(zip::ZipArchive::new(File::open(file)?)?)
+}
+
+pub fn mod_listing(root: &Path, path: &str) -> io::Result<Listing> {
+    let archive = open_mod(root, path)?;
+    let mut paths = std::collections::BTreeMap::new();
+    let mut limited = false;
+    for name in archive.file_names() {
+        let entry = name.trim_end_matches('/');
+        if entry.split('/').any(|part| !valid_name(part)) || entry.matches('/').count() > MAX_DEPTH
+        {
+            continue;
+        }
+        for (index, _) in entry.match_indices('/') {
+            paths.insert(entry[..index].to_owned(), true);
+        }
+        paths.entry(entry.to_owned()).or_insert(name.ends_with('/'));
+        if paths.len() >= MAX_ENTRIES {
+            limited = true;
+            break;
+        }
+    }
+    Ok(Listing {
+        entries: paths
+            .into_iter()
+            .map(|(path, directory)| Entry { path, directory })
+            .collect(),
+        limited,
+    })
+}
+
+pub fn read_mod_entry(root: &Path, path: &str, entry: &str) -> io::Result<Document> {
+    let mut archive = open_mod(root, path)?;
+    let file = archive.by_name(entry)?;
+    if !file.is_file() || file.size() > MAX_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    decode(file)
 }
 
 fn validate(relative: &str, text: &str) -> io::Result<()> {
@@ -337,6 +418,45 @@ pub fn search(root: &Path, query: &str, case_sensitive: bool) -> io::Result<Sear
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_mod_archive_entries_without_extracting() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        fs::create_dir(root.join("mods"))?;
+        let relative = "mods/example.jar.disabled";
+        let path = root.join(relative);
+        let mut archive = zip::ZipWriter::new(File::create(&path)?);
+        let options = zip::write::SimpleFileOptions::default();
+        archive.start_file("assets/example/lang/ru_ru.json", options)?;
+        archive.write_all("{\"name\":\"Пример\"}".as_bytes())?;
+        archive.start_file("data/oversized.json", options)?;
+        archive.write_all(&vec![b' '; MAX_BYTES as usize + 1])?;
+        archive.start_file("../outside.txt", options)?;
+        archive.write_all(b"outside")?;
+        archive.finish()?;
+        let listing = mod_listing(root, relative)?;
+        assert!(
+            listing
+                .entries
+                .iter()
+                .any(|entry| entry.directory && entry.path == "assets/example/lang")
+        );
+        assert!(
+            !listing
+                .entries
+                .iter()
+                .any(|entry| entry.path.contains("outside"))
+        );
+        assert_eq!(
+            read_mod_entry(root, relative, "assets/example/lang/ru_ru.json")?.text,
+            "{\"name\":\"Пример\"}"
+        );
+        assert!(read_mod_entry(root, relative, "data/oversized.json").is_err());
+        assert!(mod_listing(root, "mods/../example.jar").is_err());
+        assert!(!root.join("assets").exists());
+        Ok(())
+    }
 
     #[test]
     fn config_round_trip_preserves_format_and_refuses_external_edits() -> io::Result<()> {

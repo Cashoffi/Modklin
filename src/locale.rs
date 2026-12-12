@@ -5,6 +5,19 @@ pub enum Language {
 }
 
 pub struct Text {
+    pub config_jars: &'static str,
+    pub config_choose_jar: &'static str,
+    pub config_close_tab: &'static str,
+    pub config_tab_limit: &'static str,
+    pub config_archive_readonly: &'static str,
+    pub config_find: &'static str,
+    pub config_previous: &'static str,
+    pub config_next: &'static str,
+    pub config_line: &'static str,
+    pub config_column: &'static str,
+    pub config_plain: &'static str,
+    pub config_confirm_close: &'static str,
+    pub config_close: &'static str,
     pub configs: &'static str,
     pub config_unavailable: &'static str,
     pub config_readonly: &'static str,
@@ -123,6 +136,19 @@ impl Language {
 }
 
 const ENGLISH: Text = Text {
+    config_jars: "Mod files",
+    config_choose_jar: "Select a mod archive",
+    config_close_tab: "Close tab",
+    config_tab_limit: "Close a tab before opening another file.",
+    config_archive_readonly: "Archive · Read only",
+    config_find: "Find in file",
+    config_previous: "Previous match",
+    config_next: "Next match",
+    config_line: "Ln",
+    config_column: "Col",
+    config_plain: "Plain text",
+    config_confirm_close: "Discard unsaved changes in this tab?",
+    config_close: "Close",
     configs: "Configs & files",
     config_unavailable: "Open an installed instance or a game folder to browse configs.",
     config_readonly: "Open a Prism instance to save changes.",
@@ -232,6 +258,19 @@ const ENGLISH: Text = Text {
 };
 
 const RUSSIAN: Text = Text {
+    config_jars: "Файлы модов",
+    config_choose_jar: "Выберите архив мода",
+    config_close_tab: "Закрыть вкладку",
+    config_tab_limit: "Закройте вкладку, чтобы открыть ещё один файл.",
+    config_archive_readonly: "Архив · Только чтение",
+    config_find: "Найти в файле",
+    config_previous: "Предыдущее совпадение",
+    config_next: "Следующее совпадение",
+    config_line: "Стр.",
+    config_column: "Стлб.",
+    config_plain: "Текст",
+    config_confirm_close: "Отменить несохранённые правки в этой вкладке?",
+    config_close: "Закрыть",
     configs: "Конфиги и файлы",
     config_unavailable: "Откройте установленный экземпляр или папку игры, чтобы просмотреть конфиги.",
     config_readonly: "Для сохранения откройте экземпляр Prism.",

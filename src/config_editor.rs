@@ -1,4 +1,9 @@
-use crate::{config_files as files, locale::Text, project::Project};
+use crate::{
+    config_files as files,
+    config_text::{Command, Editor},
+    locale::Text,
+    project::Project,
+};
 use eframe::egui::*;
 use std::collections::BTreeSet;
 use std::io;
@@ -10,13 +15,62 @@ enum Update {
     Save(String, files::Document),
     Folder(String),
     Search(files::Search),
+    ModTree(String, files::Listing),
+    Archive(String, files::Document),
 }
 
-struct Editor {
-    path: String,
-    original: Option<files::Document>,
-    text: String,
-    line: Option<usize>,
+const MAX_TABS: usize = 16;
+
+enum ModAction {
+    List(String),
+    Open(String, String),
+}
+
+fn entry_button(
+    ui: &mut Ui,
+    name: &str,
+    directory: bool,
+    expanded: bool,
+    selected: bool,
+    enabled: bool,
+) -> Response {
+    let label = if directory {
+        format!("      {name}")
+    } else if let Some((_, extension)) = name.rsplit_once('.')
+        && extension.len() <= 10
+    {
+        let badge = if extension.eq_ignore_ascii_case("properties") {
+            "PROP".into()
+        } else {
+            extension.to_ascii_uppercase()
+        };
+        format!("{badge}  ·  {name}")
+    } else {
+        name.into()
+    };
+    let response = ui.add_enabled(enabled, Button::selectable(selected, label).truncate());
+    if directory {
+        let origin = pos2(response.rect.left() + 6., response.rect.center().y);
+        let style = ui.style().interact(&response);
+        let stroke = Stroke::new(1.1_f32, style.text_color());
+        let points = if expanded {
+            [vec2(0., -2.), vec2(2.5, 0.5), vec2(5., -2.)]
+        } else {
+            [vec2(1., -3.), vec2(3.5, -0.5), vec2(1., 2.)]
+        };
+        ui.painter().add(Shape::line(
+            points.map(|point| origin + point).to_vec(),
+            stroke,
+        ));
+        let folder = Rect::from_min_size(origin + vec2(8., -3.), vec2(9., 6.));
+        ui.painter()
+            .rect_stroke(folder, 1, stroke, StrokeKind::Inside);
+        ui.painter().line_segment(
+            [folder.left_top(), folder.left_top() + vec2(4., -1.)],
+            stroke,
+        );
+    }
+    response
 }
 
 #[derive(Default)]
@@ -25,7 +79,15 @@ pub struct ConfigEditor {
     pending: Option<Receiver<io::Result<Update>>>,
     error: Option<io::Error>,
     saved: bool,
-    editor: Option<Editor>,
+    tabs: Vec<Editor>,
+    active: usize,
+    close_confirmation: Option<usize>,
+    tab_limit: bool,
+    mods_visible: bool,
+    mod_path: Option<String>,
+    mod_tree: Option<files::Listing>,
+    mod_filter: String,
+    mod_expanded: BTreeSet<String>,
     expanded: BTreeSet<String>,
     folder: Option<String>,
     file_filter: String,
@@ -44,12 +106,7 @@ impl ConfigEditor {
     }
 
     pub fn dirty(&self) -> bool {
-        self.editor.as_ref().is_some_and(|editor| {
-            editor
-                .original
-                .as_ref()
-                .is_none_or(|doc| editor.text != doc.text)
-        })
+        self.tabs.iter().any(Editor::dirty)
     }
 
     fn spawn(&mut self, ctx: &Context, task: impl FnOnce() -> io::Result<Update> + Send + 'static) {
@@ -57,6 +114,7 @@ impl ConfigEditor {
         let ctx = ctx.clone();
         self.pending = Some(receiver);
         self.error = None;
+        self.tab_limit = false;
         self.saved = false;
         std::thread::spawn(move || {
             let _ = sender.send(task());
@@ -90,20 +148,12 @@ impl ConfigEditor {
             }
             Ok(Update::Open(path, doc, line)) => {
                 self.select_parent(&path);
-                self.editor = Some(Editor {
-                    path,
-                    text: doc.text.clone(),
-                    original: Some(doc),
-                    line,
-                });
+                self.open_tab(Editor::new(path, Some(doc), line, false));
             }
             Ok(Update::Save(path, doc)) => {
-                self.editor = Some(Editor {
-                    path,
-                    text: doc.text.clone(),
-                    original: Some(doc),
-                    line: None,
-                });
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
+                    tab.original = Some(doc);
+                }
                 self.saved = true;
                 self.reload = true;
                 self.results = None;
@@ -115,6 +165,14 @@ impl ConfigEditor {
                 self.reload = true;
             }
             Ok(Update::Search(results)) => self.results = Some(results),
+            Ok(Update::ModTree(path, tree)) => {
+                self.mod_path = Some(path);
+                self.mod_tree = Some(tree);
+                self.mod_expanded.clear();
+            }
+            Ok(Update::Archive(path, doc)) => {
+                self.open_tab(Editor::new(path, Some(doc), None, true))
+            }
         }
     }
 
@@ -123,6 +181,217 @@ impl ConfigEditor {
         for (index, _) in path.match_indices('/') {
             self.expanded.insert(path[..index].into());
         }
+    }
+
+    fn open_tab(&mut self, editor: Editor) {
+        self.active = self.tabs.len();
+        self.tabs.push(editor);
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        self.tabs.remove(index);
+        self.tab_limit = false;
+        if index < self.active {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+    }
+
+    fn show_tabs(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        writable: bool,
+        busy: bool,
+        root: &std::path::Path,
+    ) {
+        ui.set_width(ui.available_width());
+        let mut close = None;
+        ScrollArea::horizontal()
+            .id_salt("config_tabs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, editor) in self.tabs.iter().enumerate() {
+                        let name = editor.path.rsplit('/').next().unwrap_or(&editor.path);
+                        let label = if editor.dirty() {
+                            format!("• {name}")
+                        } else {
+                            name.into()
+                        };
+                        Frame::new()
+                            .fill(ui.visuals().faint_bg_color)
+                            .inner_margin(Margin::symmetric(3, 2))
+                            .corner_radius(5)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            Button::selectable(index == self.active, label),
+                                        )
+                                        .on_hover_text(&editor.path)
+                                        .clicked()
+                                    {
+                                        self.active = index;
+                                        self.saved = false;
+                                    }
+                                    if ui
+                                        .add_enabled(!busy, Button::new("×").small())
+                                        .on_hover_text(t.config_close_tab)
+                                        .clicked()
+                                    {
+                                        close = Some(index);
+                                    }
+                                });
+                            });
+                    }
+                });
+            });
+        if let Some(index) = close {
+            if self.tabs[index].dirty() {
+                self.close_confirmation = Some(index);
+            } else {
+                self.close_tab(index);
+            }
+        }
+        if let Some(index) = self.close_confirmation {
+            let modal = Modal::new(Id::new("config_close_tab")).show(ui.ctx(), |ui| {
+                ui.label(t.config_confirm_close);
+                ui.weak(&self.tabs[index].path);
+                ui.horizontal(|ui| {
+                    if ui.button(t.config_discard).clicked() {
+                        self.close_tab(index);
+                        self.close_confirmation = None;
+                    }
+                    if ui.button(t.cancel).clicked() {
+                        self.close_confirmation = None;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.close_confirmation = None;
+            }
+        }
+        ui.separator();
+        let Some(editor) = self.tabs.get_mut(self.active) else {
+            ui.weak(t.config_pick);
+            return;
+        };
+        match editor.show(ui, t, writable, busy) {
+            Some(Command::Save) => {
+                let root = root.to_path_buf();
+                let path = editor.path.clone();
+                let text = editor.text.clone();
+                let original = editor.original.clone();
+                self.spawn(ui.ctx(), move || {
+                    let doc = files::save(&root, &path, original, text)?;
+                    Ok(Update::Save(path, doc))
+                });
+            }
+            Some(Command::Discard) => {
+                if let Some(editor) = self.tabs.get_mut(self.active)
+                    && let Some(original) = &editor.original
+                {
+                    editor.text = original.text.clone();
+                } else {
+                    self.close_tab(self.active);
+                }
+                self.error = None;
+            }
+            None => {}
+        }
+    }
+
+    fn show_mods(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        project: &Project,
+        busy: bool,
+    ) -> Option<ModAction> {
+        let mut action = None;
+        let width = ui.available_width();
+        ComboBox::from_id_salt("config_mod_jar")
+            .selected_text(self.mod_path.as_deref().unwrap_or(t.config_choose_jar))
+            .truncate()
+            .width(width)
+            .show_ui(ui, |ui| {
+                for file in project
+                    .files
+                    .iter()
+                    .filter(|file| file.path.starts_with("mods/"))
+                {
+                    if ui
+                        .add_enabled(
+                            !busy,
+                            Button::selectable(
+                                self.mod_path.as_ref() == Some(&file.path),
+                                file.path.as_str(),
+                            )
+                            .truncate(),
+                        )
+                        .clicked()
+                    {
+                        action = Some(ModAction::List(file.path.clone()));
+                        ui.close();
+                    }
+                }
+            });
+        ui.add(
+            TextEdit::singleline(&mut self.mod_filter)
+                .hint_text(t.config_name_filter)
+                .desired_width(width),
+        );
+        let Some(tree) = &self.mod_tree else {
+            return action;
+        };
+        if tree.limited {
+            ui.weak(t.config_limited);
+        }
+        let filter = self.mod_filter.trim().to_lowercase();
+        ScrollArea::vertical()
+            .id_salt("config_mod_entries")
+            .show(ui, |ui| {
+                for entry in &tree.entries {
+                    let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+                    let parents = entry
+                        .path
+                        .match_indices('/')
+                        .map(|(index, _)| &entry.path[..index]);
+                    if if filter.is_empty() {
+                        !parents
+                            .clone()
+                            .all(|parent| self.mod_expanded.contains(parent))
+                    } else {
+                        !entry.path.to_lowercase().contains(&filter)
+                    } {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space((parents.count().min(7) * 12) as f32);
+                        if entry_button(
+                            ui,
+                            name,
+                            entry.directory,
+                            self.mod_expanded.contains(&entry.path),
+                            false,
+                            !busy,
+                        )
+                        .on_hover_text(&entry.path)
+                        .clicked()
+                        {
+                            if entry.directory {
+                                if !self.mod_expanded.remove(&entry.path) {
+                                    self.mod_expanded.insert(entry.path.clone());
+                                }
+                            } else if let Some(path) = &self.mod_path {
+                                action = Some(ModAction::Open(path.clone(), entry.path.clone()));
+                            }
+                        }
+                    });
+                }
+            });
+        action
     }
 
     pub fn show(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
@@ -149,8 +418,8 @@ impl ConfigEditor {
         let busy = self.busy();
         let dirty = self.dirty();
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(writable && !busy && !dirty, |ui| {
-                ui.menu_button(format!("＋ {}", t.config_create), |ui| {
+            ui.add_enabled_ui(writable && !busy && self.tabs.len() < MAX_TABS, |ui| {
+                ui.menu_button(format!("+ {}", t.config_create), |ui| {
                     for (directory, label) in [(false, t.config_file), (true, t.config_folder)] {
                         if ui.button(label).clicked() {
                             self.create = Some(directory);
@@ -167,6 +436,7 @@ impl ConfigEditor {
                 self.reload = true;
                 ui.ctx().request_repaint();
             }
+            ui.toggle_value(&mut self.mods_visible, t.config_jars);
             if busy {
                 ui.spinner();
                 ui.weak(t.config_working);
@@ -176,6 +446,9 @@ impl ConfigEditor {
                 ui.weak(t.config_saved);
             }
         });
+        if self.tab_limit {
+            ui.weak(t.config_tab_limit);
+        }
         if !writable {
             ui.weak(t.config_readonly);
         }
@@ -242,25 +515,39 @@ impl ConfigEditor {
             } else {
                 self.error = None;
                 self.saved = false;
-                self.editor = Some(Editor {
-                    path,
-                    original: None,
-                    text: String::new(),
-                    line: None,
-                });
+                if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+                    self.active = index;
+                } else {
+                    self.open_tab(Editor::new(path, None, None, false));
+                }
             }
         }
 
         ui.separator();
         let mut open = None;
         let mut search = false;
-        let width = (ui.available_width() * 0.37).clamp(150., 300.);
+        let wide = ui.available_width() >= 850.;
+        let mut mod_action = None;
+        if self.mods_visible && wide {
+            SidePanel::right("config_mod_files")
+                .default_width(240.)
+                .min_width(180.)
+                .show_inside(ui, |ui| {
+                    ui.strong(t.config_jars);
+                    mod_action = self.show_mods(ui, t, project, busy);
+                });
+        }
+        let width = (ui.available_width() * 0.32).clamp(150., 250.);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 vec2(width, ui.available_height()),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(width);
+                    if self.mods_visible && !wide {
+                        mod_action = self.show_mods(ui, t, project, busy);
+                        return;
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.search_tab, false, t.files);
                         ui.selectable_value(&mut self.search_tab, true, t.config_content);
@@ -319,7 +606,7 @@ impl ConfigEditor {
                                         let row =
                                             Button::selectable(false, caption.clone()).truncate();
                                         if ui
-                                            .add_enabled(!busy && !dirty, row)
+                                            .add_enabled(!busy, row)
                                             .on_hover_text(caption)
                                             .clicked()
                                         {
@@ -356,33 +643,23 @@ impl ConfigEditor {
                                     }
                                     ui.horizontal(|ui| {
                                         ui.add_space((parents.count().min(7) * 12) as f32);
-                                        let prefix = if entry.directory {
-                                            if self.expanded.contains(&entry.path) {
-                                                "▾ "
-                                            } else {
-                                                "▸ "
-                                            }
-                                        } else {
-                                            ""
-                                        };
                                         let selected = if entry.directory {
                                             self.folder.as_ref() == Some(&entry.path)
                                         } else {
-                                            self.editor
-                                                .as_ref()
+                                            self.tabs
+                                                .get(self.active)
                                                 .is_some_and(|doc| doc.path == entry.path)
                                         };
-                                        if ui
-                                            .add_enabled(
-                                                entry.directory || !busy && !dirty,
-                                                Button::selectable(
-                                                    selected,
-                                                    format!("{prefix}{name}"),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&entry.path)
-                                            .clicked()
+                                        if entry_button(
+                                            ui,
+                                            name,
+                                            entry.directory,
+                                            self.expanded.contains(&entry.path),
+                                            selected,
+                                            entry.directory || !busy,
+                                        )
+                                        .on_hover_text(&entry.path)
+                                        .clicked()
                                         {
                                             if entry.directory {
                                                 if !self.expanded.remove(&entry.path) {
@@ -400,95 +677,46 @@ impl ConfigEditor {
                 },
             );
             ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-                let Some(editor) = &mut self.editor else {
-                    ui.weak(t.config_pick);
-                    return;
-                };
-                ui.add(Label::new(RichText::new(&editor.path).strong()).truncate())
-                    .on_hover_text(&editor.path);
-                let mut save = false;
-                let mut discard = false;
-                ui.horizontal_wrapped(|ui| {
-                    save = ui
-                        .add_enabled(writable && dirty && !busy, Button::new(t.config_save))
-                        .clicked()
-                        || writable
-                            && dirty
-                            && !busy
-                            && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::S));
-                    discard = ui
-                        .add_enabled(dirty && !busy, Button::new(t.config_discard))
-                        .clicked();
-                    if let Some(line) = editor.line {
-                        ui.weak(format!("#{line}"));
-                    }
-                });
-                if save {
-                    let root = root.clone();
-                    let path = editor.path.clone();
-                    let text = editor.text.clone();
-                    let original = editor.original.clone();
-                    self.spawn(ui.ctx(), move || {
-                        let doc = files::save(&root, &path, original, text)?;
-                        Ok(Update::Save(path, doc))
-                    });
-                    return;
-                }
-                if discard {
-                    self.editor = None;
-                    self.error = None;
-                    return;
-                }
-                let id = ui.id().with(("config_text", &editor.path));
-                ScrollArea::both()
-                    .id_salt("config_editor_scroll")
-                    .show(ui, |ui| {
-                        let mut read_only = editor.text.as_str();
-                        let buffer: &mut dyn TextBuffer = if writable && !busy {
-                            &mut editor.text
-                        } else {
-                            &mut read_only
-                        };
-                        let output = TextEdit::multiline(buffer)
-                            .id(id)
-                            .code_editor()
-                            .desired_width(ui.available_width())
-                            .desired_rows(18)
-                            .show(ui);
-                        if let Some(line) = editor.line.take() {
-                            let start = editor
-                                .text
-                                .split_inclusive('\n')
-                                .take(line.saturating_sub(1))
-                                .map(|s| s.chars().count())
-                                .sum();
-                            let cursor = text::CCursor::new(start);
-                            ui.scroll_to_rect(
-                                output
-                                    .galley
-                                    .pos_from_cursor(cursor)
-                                    .translate(output.galley_pos.to_vec2()),
-                                Some(Align::Center),
-                            );
-                            let mut state = output.state;
-                            state
-                                .cursor
-                                .set_char_range(Some(text::CCursorRange::one(cursor)));
-                            state.store(ui.ctx(), id);
-                            output.response.request_focus();
-                            ui.ctx().request_repaint();
-                        }
-                    });
-            });
+            ui.vertical(|ui| self.show_tabs(ui, t, writable, busy, root));
         });
-        if let Some((path, line)) = open {
-            let root = root.clone();
-            self.spawn(ui.ctx(), move || {
-                let doc = files::read(&root, &path)?;
-                Ok(Update::Open(path, doc, line))
-            });
+        if let Some(action) = mod_action {
+            match action {
+                ModAction::List(path) => {
+                    let root = root.clone();
+                    self.spawn(ui.ctx(), move || {
+                        let listing = files::mod_listing(&root, &path)?;
+                        Ok(Update::ModTree(path, listing))
+                    });
+                }
+                ModAction::Open(path, entry) => {
+                    let caption = format!("{path}!/{entry}");
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.path == caption) {
+                        self.active = index;
+                    } else if self.tabs.len() >= MAX_TABS {
+                        self.tab_limit = true;
+                    } else {
+                        let root = root.clone();
+                        self.spawn(ui.ctx(), move || {
+                            let doc = files::read_mod_entry(&root, &path, &entry)?;
+                            Ok(Update::Archive(caption, doc))
+                        });
+                    }
+                }
+            }
+        } else if let Some((path, line)) = open {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+                self.active = index;
+                self.tabs[index].line = line;
+                self.select_parent(&path);
+            } else if self.tabs.len() >= MAX_TABS {
+                self.tab_limit = true;
+            } else {
+                let root = root.clone();
+                self.spawn(ui.ctx(), move || {
+                    let doc = files::read(&root, &path)?;
+                    Ok(Update::Open(path, doc, line))
+                });
+            }
         } else if search {
             let root = root.clone();
             let query = self.search_query.trim().to_owned();
@@ -526,6 +754,7 @@ mod tests {
             root.join("minecraft/config/example.toml"),
             "enabled = true\n",
         )?;
+        fs::write(root.join("minecraft/config/server.toml"), "port = 1234\n")?;
         let project = crate::project::open(root.into())?;
         for language in [Language::Russian, Language::English] {
             for (width, light) in [(490., false), (970., true)] {
@@ -552,7 +781,7 @@ mod tests {
                     .shapes
                     .iter()
                     .find_map(|clipped| match &clipped.shape {
-                        Shape::Text(text) if text.galley.text() == "example.toml" => {
+                        Shape::Text(text) if text.galley.text().ends_with("example.toml") => {
                             Some(text.pos + text.galley.size() / 2.)
                         }
                         _ => None,
@@ -573,9 +802,39 @@ mod tests {
                     );
                 }
                 finish_job(&mut editor);
-                assert_eq!(editor.editor.as_ref().unwrap().text, "enabled = true\n");
+                assert_eq!(editor.tabs[editor.active].text, "enabled = true\n");
                 assert!(!editor.dirty());
-                frame(&mut editor, vec![]);
+                editor.tabs[0].text = "enabled = false\n".into();
+                let output = frame(&mut editor, vec![]);
+                let point = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Text(text) if text.galley.text().ends_with("server.toml") => {
+                            Some(text.pos + text.galley.size() / 2.)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                for pressed in [true, false] {
+                    frame(
+                        &mut editor,
+                        vec![
+                            Event::PointerMoved(point),
+                            Event::PointerButton {
+                                pos: point,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                finish_job(&mut editor);
+                assert_eq!(editor.tabs.len(), 2);
+                assert_eq!(editor.tabs[editor.active].text, "port = 1234\n");
+                assert_eq!(editor.tabs[0].text, "enabled = false\n");
+                assert!(editor.dirty());
             }
         }
         Ok(())
