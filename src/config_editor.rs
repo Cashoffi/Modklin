@@ -1007,25 +1007,49 @@ impl ConfigEditor {
                 }
             }
         } else if let Some((path, line)) = open {
-            if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
-                self.active = index;
-                self.tabs[index].line = line;
-                self.select_parent(&path);
-            } else if self.tabs.len() >= MAX_TABS {
-                self.tab_limit = true;
-            } else {
-                let root = root.clone();
-                self.spawn(ui.ctx(), move || {
-                    let doc = files::read(&root, &path)?;
-                    Ok(Update::Open(path, doc, line))
-                });
-            }
+            self.open_document(ui.ctx(), root, path, line);
         } else if search {
             let root = root.clone();
             let query = self.search_query.trim().to_owned();
             let case = self.case_sensitive;
             self.spawn(ui.ctx(), move || {
                 Ok(Update::Search(files::search(&root, &query, case)?))
+            });
+        }
+    }
+
+    pub fn open_file(&mut self, ctx: &Context, project: &Project, path: String) {
+        if self.busy() {
+            return;
+        }
+        let Some(root) = project
+            .prism_game
+            .as_ref()
+            .or_else(|| project.snapshot.as_ref().map(|_| &project.source))
+        else {
+            return;
+        };
+        self.open_document(ctx, root, path, None);
+    }
+
+    fn open_document(
+        &mut self,
+        ctx: &Context,
+        root: &std::path::Path,
+        path: String,
+        line: Option<usize>,
+    ) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+            self.active = index;
+            self.tabs[index].line = line;
+            self.select_parent(&path);
+        } else if self.tabs.len() >= MAX_TABS {
+            self.tab_limit = true;
+        } else {
+            let root = root.to_path_buf();
+            self.spawn(ctx, move || {
+                let doc = files::read(&root, &path)?;
+                Ok(Update::Open(path, doc, line))
             });
         }
     }

@@ -158,6 +158,16 @@ fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
             line(pt(11., 4.), pt(15., 8.));
             line(pt(15., 8.), pt(11., 12.));
         }
+        Page::Gameplay => {
+            p.add(Shape::closed_line(
+                vec![pt(8., 1.5), pt(14.5, 5.), pt(8., 8.5), pt(1.5, 5.)],
+                s,
+            ));
+            line(pt(1.5, 8.5), pt(8., 12.));
+            line(pt(8., 12.), pt(14.5, 8.5));
+            line(pt(1.5, 11.5), pt(8., 15.));
+            line(pt(8., 15.), pt(14.5, 11.5));
+        }
         Page::Settings => {
             for (x, y) in [(5., 4.), (11., 12.)] {
                 line(pt(1., y), pt(x - 2., y));

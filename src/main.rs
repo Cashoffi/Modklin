@@ -8,6 +8,8 @@ mod design;
 mod diagnostics;
 mod fabric;
 mod folder_snapshot;
+mod gameplay;
+mod gameplay_view;
 mod home;
 mod item_names;
 mod jar;
@@ -63,6 +65,7 @@ struct Modklin {
     project: Option<Project>,
     workspace: workspace::Workspace,
     configs: config_editor::ConfigEditor,
+    gameplay: gameplay_view::GameplayView,
     pending: Option<Pending>,
     next_watch: Instant,
     error: Option<OpenError>,
@@ -80,13 +83,17 @@ enum Page {
     Projects,
     Files,
     Configs,
+    Gameplay,
     Diagnostics,
     Settings,
 }
 
 impl Page {
     fn is_workspace(self) -> bool {
-        matches!(self, Self::Files | Self::Configs | Self::Diagnostics)
+        matches!(
+            self,
+            Self::Files | Self::Configs | Self::Gameplay | Self::Diagnostics
+        )
     }
 }
 
@@ -126,6 +133,7 @@ impl Modklin {
             project: None,
             workspace: workspace::Workspace::default(),
             configs: config_editor::ConfigEditor::default(),
+            gameplay: gameplay_view::GameplayView::default(),
             pending: None,
             next_watch: Instant::now(),
             error: None,
@@ -220,8 +228,10 @@ impl Modklin {
                 if changed_project {
                     self.workspace = workspace::Workspace::default();
                     self.configs = config_editor::ConfigEditor::default();
+                    self.gameplay = gameplay_view::GameplayView::default();
                 } else {
                     self.workspace.refresh(&project, !watch);
+                    self.gameplay.invalidate();
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);
@@ -361,6 +371,7 @@ impl Modklin {
                     ui.add_space(5.0);
                     design::navigation(ui, &mut self.page, Page::Files, text.files);
                     design::navigation(ui, &mut self.page, Page::Configs, text.configs);
+                    design::navigation(ui, &mut self.page, Page::Gameplay, text.gameplay);
                     let issues = project
                         .diagnostics
                         .as_ref()
@@ -470,6 +481,15 @@ impl eframe::App for Modklin {
                     Page::Configs => {
                         if let Some(project) = &self.project {
                             self.configs.show(ui, text, project);
+                        }
+                    }
+                    Page::Gameplay => {
+                        if let Some(project) = &self.project
+                            && let Some(gameplay_view::Action::OpenConfig(path)) =
+                                self.gameplay.show(ui, text, project)
+                        {
+                            self.configs.open_file(context, project, path);
+                            self.page = Page::Configs;
                         }
                     }
                     Page::Files | Page::Diagnostics => {
