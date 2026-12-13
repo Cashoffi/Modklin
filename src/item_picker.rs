@@ -136,7 +136,9 @@ impl<'a> ItemPickerWidget<'a> {
             .iter()
             .filter_map(|&index| {
                 let entry = &self.registry.entries[index];
-                if !self.tags && entry.kind == Kind::Tag {
+                if entry.kind == Kind::Tag
+                    && (!self.tags || tag_query.is_none() && state.filter != 4)
+                {
                     return None;
                 }
                 let namespace = entry
