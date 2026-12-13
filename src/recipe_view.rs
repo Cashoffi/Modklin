@@ -489,7 +489,7 @@ impl RecipeView {
         });
     }
 
-    fn slots(&mut self, ui: &mut Ui, t: &Text, active_tab: Rect) {
+    fn slots(&mut self, ui: &mut Ui, t: &Text, active_tab: Rect, height: f32) {
         let kind = self.draft.kind;
         let width = ui.available_width();
         let tile = ((width - 170.) / 4.2).floor().clamp(28., 64.);
@@ -516,8 +516,10 @@ impl RecipeView {
             .get(category_item(station))
             .and_then(Option::as_ref);
         let bottom = if catalyst.is_some() { 48. } else { 14. };
-        let (board, _) =
-            ui.allocate_exact_size(vec2(width, 40. + card_height + bottom), Sense::hover());
+        let (board, _) = ui.allocate_exact_size(
+            vec2(width, height.max(40. + card_height + bottom)),
+            Sense::hover(),
+        );
         let painter = ui.painter().clone();
         draw_jei_panel(ui, board);
         join_station_tab(&painter, active_tab, board);
@@ -822,17 +824,35 @@ impl RecipeView {
                 }
             });
         }
-        ui.label(
-            RichText::new(t.recipe_id_optional)
-                .size(12.)
-                .color(ui.visuals().weak_text_color()),
-        );
-        ui.add(
-            TextEdit::singleline(&mut self.draft.id)
-                .desired_width(ui.available_width().min(320.))
-                .hint_text("kubejs:custom_recipe"),
-        );
-        ui.checkbox(&mut self.draft.replaces, t.recipe_replace);
+        let width = ui.available_width();
+        let caption_width = |text, font| {
+            ui.painter()
+                .layout_no_wrap(text, font, Color32::WHITE)
+                .size()
+                .x
+        };
+        let label_width = caption_width(t.recipe_id_optional.to_owned(), FontId::proportional(12.));
+        let checkbox_width = caption_width(
+            t.recipe_replace.to_owned(),
+            TextStyle::Button.resolve(ui.style()),
+        ) + ui.spacing().icon_width
+            + ui.spacing().icon_spacing;
+        let reserved = label_width + checkbox_width + 2. * ui.spacing().item_spacing.x + 8.;
+        let input_width = (width - reserved).clamp(112., 320.);
+        let row = |ui: &mut Ui| {
+            ui.label(RichText::new(t.recipe_id_optional).size(12.).weak());
+            ui.add(
+                TextEdit::singleline(&mut self.draft.id)
+                    .desired_width(input_width)
+                    .hint_text("kubejs:custom_recipe"),
+            );
+            ui.checkbox(&mut self.draft.replaces, t.recipe_replace);
+        };
+        if width >= reserved + input_width {
+            ui.horizontal(row);
+        } else {
+            ui.horizontal_wrapped(row);
+        }
     }
 
     fn machines(
@@ -915,7 +935,7 @@ impl RecipeView {
                 let mut selected = None;
                 ScrollArea::vertical()
                     .id_salt(("machine_kinds", &query))
-                    .max_height(300.)
+                    .max_height(ui.available_height().max(80.))
                     .show_rows(ui, 44., rows.len(), |ui, range| {
                         for index in range {
                             let machine = rows[index];
@@ -1125,7 +1145,7 @@ impl RecipeView {
         let mut changed = false;
         ScrollArea::vertical()
             .id_salt("machine_fields")
-            .max_height(290.)
+            .max_height(ui.available_height().max(80.))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if !template.ingredients.is_empty() || template.ingredients_array.is_some() {
@@ -1260,7 +1280,8 @@ impl RecipeView {
                 if self.show_json || template.is_none() {
                     ScrollArea::both()
                         .id_salt("recipe_json")
-                        .max_height(240.)
+                        .max_height(ui.available_height().max(80.))
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(
                                 TextEdit::multiline(&mut self.draft.custom)
@@ -1404,16 +1425,8 @@ impl RecipeView {
                 close = true;
             }
         });
-        ui.add_space(12.);
+        ui.add_space(6.);
         self.recipe_search(ui, t, registry, assets);
-        if self.draft.kind == Kind::Custom
-            && (!self.choose_machine || !self.draft.custom.is_empty())
-            && ui.button(t.recipe_machine_choose).clicked()
-        {
-            self.choose_machine = !self.choose_machine;
-            self.show_json = false;
-            self.reset_scroll = true;
-        }
         close.then_some(Action::Close)
     }
 
@@ -1424,10 +1437,28 @@ impl RecipeView {
         registry: Option<&Registry>,
         assets: &Source,
     ) {
-        ui.horizontal(|ui| {
+        let width = ui.available_width();
+        let can_choose_machine = self.draft.kind == Kind::Custom
+            && (!self.choose_machine || !self.draft.custom.is_empty());
+        let machine_width = if can_choose_machine {
+            ui.painter()
+                .layout_no_wrap(
+                    t.recipe_machine_choose.to_owned(),
+                    TextStyle::Button.resolve(ui.style()),
+                    Color32::WHITE,
+                )
+                .size()
+                .x
+                + 2. * ui.spacing().button_padding.x
+                + 8.
+        } else {
+            0.
+        };
+        let row = |ui: &mut Ui| {
+            let query_width = (width - machine_width - 245.).clamp(115., 240.);
             if ui
                 .add_sized(
-                    [240_f32.min((ui.available_width() - 112.).max(90.)), 30.],
+                    [query_width, 30.],
                     TextEdit::singleline(&mut self.recipe_query).hint_text(t.recipe_search_recipes),
                 )
                 .changed()
@@ -1464,22 +1495,36 @@ impl RecipeView {
                 id: entry.id.clone(),
                 source: entry.source.clone(),
             });
-        });
-        if let Some(recipe) = self.recipe_match.clone() {
-            if ui
-                .add_enabled(self.importing.is_none(), Button::new(&recipe.id).truncate())
-                .on_hover_text(format!("{} · {}", t.recipe_existing, recipe.id))
-                .clicked()
-            {
-                self.import_recipe(ui.ctx(), assets, recipe, true);
+            if let Some(recipe) = self.recipe_match.clone() {
+                let id_width = (width - query_width - machine_width - 145.).clamp(96., 320.);
+                if ui
+                    .add_enabled_ui(self.importing.is_none(), |ui| {
+                        ui.add_sized([id_width, 26.], Button::new(&recipe.id).truncate())
+                    })
+                    .inner
+                    .on_hover_text(format!("{} · {}", t.recipe_existing, recipe.id))
+                    .clicked()
+                {
+                    self.import_recipe(ui.ctx(), assets, recipe, true);
+                }
+            } else if !self.recipe_query.is_empty() {
+                ui.weak(t.no_matches);
             }
-        } else if !self.recipe_query.is_empty() {
-            ui.weak(t.no_matches);
-        }
-        if self.importing.is_some() {
-            ui.spinner();
-        } else if self.import_failed {
-            ui.colored_label(ui.visuals().error_fg_color, t.recipe_archive_error);
+            if can_choose_machine && ui.button(t.recipe_machine_choose).clicked() {
+                self.choose_machine = !self.choose_machine;
+                self.show_json = false;
+                self.reset_scroll = true;
+            }
+            if self.importing.is_some() {
+                ui.spinner();
+            } else if self.import_failed {
+                ui.colored_label(ui.visuals().error_fg_color, t.recipe_archive_error);
+            }
+        };
+        if width >= 600. {
+            ui.horizontal(row);
+        } else {
+            ui.horizontal_wrapped(row);
         }
     }
     pub fn show(
@@ -1498,11 +1543,17 @@ impl RecipeView {
         let mut visible = Vec::new();
         let mut action = None;
         let mut left = |this: &mut Self, ui: &mut Ui| {
-            let top = ui.cursor().top();
+            let controls_id = ui.make_persistent_id("recipe_bottom_controls_height");
+            let controls_height = ui
+                .data(|data| data.get_temp::<f32>(controls_id))
+                .unwrap_or(230.);
+            let station_height =
+                (height - controls_height - 12. - 2. * ui.spacing().item_spacing.y).max(235.);
             ui.vertical(|ui| {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.;
                     let active_tab = this.station_tabs(ui, t);
+                    let body_height = station_height - active_tab.height();
                     if this.draft.kind == Kind::Custom {
                         let response = Frame::new()
                             .fill(EMI_SURFACE)
@@ -1510,6 +1561,7 @@ impl RecipeView {
                             .inner_margin(12)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
+                                ui.set_height((body_height - 28.).max(140.));
                                 *ui.visuals_mut() = crate::design::visuals(true);
                                 ui.spacing_mut().item_spacing.y = 5.;
                                 if this.draft.custom.trim().is_empty() {
@@ -1537,16 +1589,22 @@ impl RecipeView {
                             action = Some(Action::Build);
                         }
                     } else {
-                        this.slots(ui, t, active_tab);
+                        this.slots(ui, t, active_tab, body_height);
                     }
                 });
-                ui.add_space(12.);
-                this.fields(ui, t);
             });
-            ui.add_space(16.);
-            let remaining = (width >= 850.).then(|| height - (ui.cursor().top() - top));
-            if let Some(next) = this.script_panel(ui, t, &availability, minecraft, remaining) {
-                action = Some(next);
+            ui.add_space(12.);
+            let controls = ui.vertical(|ui| {
+                this.fields(ui, t);
+                ui.add_space(6.);
+                if let Some(next) = this.script_panel(ui, t, &availability, minecraft) {
+                    action = Some(next);
+                }
+            });
+            let measured = controls.response.rect.height();
+            if (measured - controls_height).abs() > 0.5 {
+                ui.data_mut(|data| data.insert_temp(controls_id, measured));
+                ui.ctx().request_repaint();
             }
         };
         let right = |this: &mut Self, ui: &mut Ui| {
@@ -1639,32 +1697,16 @@ impl RecipeView {
         t: &Text,
         mode: &Availability,
         minecraft: Option<&str>,
-        remaining: Option<f32>,
     ) -> Option<Action> {
         let script = self.draft.script();
         let mut action = None;
-        // The footer can wrap or show status messages. Reserve its measured height
-        // so the preview fills the space above it on the next layout pass.
-        let footer_id = ui.make_persistent_id("recipe_footer_height");
-        let footer_height = ui
-            .data(|data| data.get_temp::<f32>(footer_id))
-            .unwrap_or(48.);
-        let panel_height = remaining
-            .map_or(180., |height| {
-                height - footer_height - ui.spacing().item_spacing.y
-            })
-            .max(180.);
         Frame::group(ui.style())
             .fill(Color32::from_gray(20))
-            .inner_margin(16)
+            .inner_margin(10)
             .corner_radius(8)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let top = ui.cursor().top();
-                let content_height = panel_height - 34.;
-                ui.set_min_height(content_height);
                 ui.strong(t.recipe_code);
-                ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         TextEdit::singleline(&mut self.filename)
@@ -1678,44 +1720,42 @@ impl RecipeView {
                     }
                 });
                 ui.separator();
-                match &script {
-                    Ok(code) => {
-                        ScrollArea::both()
-                            .id_salt("recipe_script")
-                            .max_height((content_height - (ui.cursor().top() - top)).max(35.))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let job = crate::config_text::script_layout(
-                                    code,
-                                    true,
-                                    Color32::from_gray(236),
-                                );
-                                ui.add(
-                                    Label::new(job)
-                                        .selectable(true)
-                                        .wrap_mode(TextWrapMode::Extend),
-                                );
+                ScrollArea::both()
+                    .id_salt("recipe_script")
+                    .max_height(100.)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match &script {
+                        Ok(code) => {
+                            let job = crate::config_text::script_layout(
+                                code,
+                                true,
+                                Color32::from_gray(236),
+                            );
+                            ui.add(
+                                Label::new(job)
+                                    .selectable(true)
+                                    .wrap_mode(TextWrapMode::Extend),
+                            );
+                        }
+                        Err(error) => {
+                            ui.weak(match error {
+                                Error::Ingredient => t.recipe_wrong_input,
+                                Error::Output => t.recipe_wrong_output,
+                                Error::Id => t.recipe_wrong_id,
+                                Error::Custom if self.draft.custom.trim().is_empty() => {
+                                    t.recipe_pick_machine_or_existing
+                                }
+                                Error::Custom => t.recipe_wrong_custom,
+                                Error::Cooking => t.recipe_wrong_cooking,
                             });
-                    }
-                    Err(error) => {
-                        ui.weak(match error {
-                            Error::Ingredient => t.recipe_wrong_input,
-                            Error::Output => t.recipe_wrong_output,
-                            Error::Id => t.recipe_wrong_id,
-                            Error::Custom if self.draft.custom.trim().is_empty() => {
-                                t.recipe_pick_machine_or_existing
-                            }
-                            Error::Custom => t.recipe_wrong_custom,
-                            Error::Cooking => t.recipe_wrong_cooking,
-                        });
-                    }
-                }
+                        }
+                    });
             });
-        let footer = ui.vertical(|ui| {
+        ui.vertical(|ui| {
             if !mode.kubejs {
                 ui.colored_label(ui.visuals().warn_fg_color, t.recipe_no_mod);
             }
-            ui.add_space(8.);
+            ui.add_space(2.);
             let enabled = mode.writable
                 && mode.kubejs
                 && !mode.busy
@@ -1825,11 +1865,6 @@ impl RecipeView {
                 ui.weak(t.recipe_copied);
             }
         });
-        let measured = footer.response.rect.height();
-        if (measured - footer_height).abs() > 0.5 {
-            ui.data_mut(|data| data.insert_temp(footer_id, measured));
-            ui.ctx().request_repaint();
-        }
         action
     }
 }
@@ -1862,6 +1897,77 @@ fn ticks_in_seconds(t: &Text, ticks: f64) -> String {
 mod tests {
     use super::*;
     use crate::locale::Language;
+
+    #[test]
+    fn taller_window_grows_the_machine_panel_and_keeps_code_preview_compact() {
+        let context = Context::default();
+        let assets = Source {
+            game: Default::default(),
+            client: None,
+            asset_sources: Default::default(),
+        };
+        let mut view = RecipeView::default();
+        view.set_kind(Kind::Custom);
+        view.choose_machine = false;
+        view.draft.custom = serde_json::json!({
+            "type": "create:sequenced_assembly",
+            "ingredient": {"item": "minecraft:iron_ingot"},
+            "results": (0..20).map(|index| serde_json::json!({"id": format!("example:result_{index}")})).collect::<Vec<_>>(),
+            "sequence": [{"type": "create:pressing", "ingredients": [{"item": "minecraft:iron_ingot"}]}],
+            "loops": 5
+        }).to_string();
+        let mut heights = Vec::new();
+        for height in [860., 1160.] {
+            let mut output = FullOutput::default();
+            for _ in 0..3 {
+                output = context.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1500., height))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            view.show(
+                                ui,
+                                Language::English.text(),
+                                None,
+                                &[],
+                                &assets,
+                                Availability {
+                                    kubejs: true,
+                                    writable: true,
+                                    busy: false,
+                                },
+                                None,
+                            );
+                        });
+                    },
+                );
+            }
+            let panel = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Rect(rect) if rect.fill == EMI_SURFACE && rect.rect.height() > 200. => {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.height().total_cmp(&b.height()))
+                .unwrap();
+            heights.push(panel.height());
+            let code = output.shapes.iter().find(|shape| {
+                matches!(&shape.shape, Shape::Text(text) if text.galley.text().starts_with("ServerEvents.recipes"))
+            }).expect("script visible");
+            assert!(
+                (90. ..=110.).contains(&code.clip_rect.height()),
+                "{:?}",
+                code.clip_rect
+            );
+            assert!(code.clip_rect.top() > panel.bottom());
+        }
+        assert!(heights[1] - heights[0] >= 290., "{heights:?}");
+    }
 
     #[test]
     fn cooking_parameters_stay_below_the_station_and_display_current_seconds() {

@@ -1430,6 +1430,9 @@ mod tests {
                 assert!(position(&output, text.recipe_json).is_some());
                 assert!(position(&output, text.recipe_machine_choose).is_some());
                 if size.y >= 500. {
+                    let recipe_id = position(&output, "create:crush_one").unwrap();
+                    let another_machine = position(&output, text.recipe_machine_choose).unwrap();
+                    assert!((recipe_id.y - another_machine.y).abs() < 5.);
                     assert!(position(&output, &format!("(6 {})", text.recipe_seconds)).is_some());
                     let add = position(&output, text.recipe_add).unwrap();
                     click(&mut editor, add);
