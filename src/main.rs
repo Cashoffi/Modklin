@@ -73,6 +73,18 @@ fn app_icon() -> &'static egui::IconData {
     })
 }
 
+fn load_logo_texture(context: &egui::Context) -> egui::TextureHandle {
+    let icon = app_icon();
+    context.load_texture(
+        "modklin_sidebar_logo",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        ),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
 fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
@@ -96,6 +108,7 @@ fn main() -> eframe::Result {
 }
 
 struct Modklin {
+    logo_texture: egui::TextureHandle,
     language: Language,
     light_theme: bool,
     page: Page,
@@ -162,11 +175,13 @@ impl Modklin {
             .as_deref()
             == Some("light");
         design::apply_theme(&context.egui_ctx, light_theme);
+        let logo_texture = load_logo_texture(&context.egui_ctx);
         let recent = context
             .storage
             .and_then(|storage| eframe::get_value(storage, home::RECENT_KEY))
             .unwrap_or_default();
         Self {
+            logo_texture,
             language,
             light_theme,
             page: Page::Projects,
@@ -708,9 +723,27 @@ impl Modklin {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     let (emblem_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    design::logo_emblem(ui.painter(), emblem_rect.center(), 22.0);
-                    ui.add_space(4.0);
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    let uv = egui::Rect::from_min_max(
+                        egui::pos2(0.165, 0.165),
+                        egui::pos2(0.835, 0.835),
+                    );
+                    ui.put(
+                        emblem_rect,
+                        egui::Image::new(&self.logo_texture)
+                            .uv(uv)
+                            .corner_radius(egui::CornerRadius::same(7)),
+                    );
+                    ui.painter().rect_stroke(
+                        emblem_rect,
+                        egui::CornerRadius::same(7),
+                        egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.add_space(6.0);
                     ui.label(egui::RichText::new("Modklin").size(20.0).strong());
                 });
                 ui.add_space(20.0);

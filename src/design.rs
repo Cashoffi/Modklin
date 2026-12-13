@@ -88,34 +88,6 @@ pub fn group(ui: &mut Ui, label: &str) {
     });
 }
 
-pub fn logo_emblem(painter: &Painter, center: Pos2, size: f32) {
-    let r = size * 0.5;
-    let hex: Vec<Pos2> = (0..6)
-        .map(|i| {
-            let angle = std::f32::consts::FRAC_PI_6 + (i as f32) * std::f32::consts::FRAC_PI_3;
-            pos2(center.x + r * angle.cos(), center.y + r * angle.sin())
-        })
-        .collect();
-    painter.add(Shape::convex_polygon(
-        hex,
-        Color32::from_rgb(76, 58, 165),
-        Stroke::new(1.4_f32, ACCENT),
-    ));
-    let inner = r * 0.45;
-    painter.line_segment(
-        [center, pos2(center.x, center.y + inner * 1.4)],
-        Stroke::new(1.4_f32, Color32::WHITE),
-    );
-    painter.line_segment(
-        [center, pos2(center.x - inner * 1.2, center.y - inner * 0.7)],
-        Stroke::new(1.4_f32, Color32::WHITE),
-    );
-    painter.line_segment(
-        [center, pos2(center.x + inner * 1.2, center.y - inner * 0.7)],
-        Stroke::new(1.4_f32, Color32::WHITE),
-    );
-}
-
 pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
     let active = *page == target;
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
