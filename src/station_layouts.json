@@ -1,0 +1,9 @@
+[
+{"types": ["minecraft:crafting_shaped"], "slots": [["Input", 0, 0], ["Input", 1, 0], ["Input", 2, 0], ["Input", 0, 1], ["Input", 1, 1], ["Input", 2, 1], ["Input", 0, 2], ["Input", 1, 2], ["Input", 2, 2], ["Output", 6, 1]], "decorations": [["Arrow", 4, 1]]},
+{"types": ["minecraft:crafting_shapeless"], "slots": [["Input", 0, 0], ["Input", 1, 0], ["Input", 2, 0], ["Input", 0, 1], ["Input", 1, 1], ["Input", 2, 1], ["Input", 0, 2], ["Input", 1, 2], ["Input", 2, 2], ["Output", 6, 1]], "decorations": [["Arrow", 4, 1], ["Shapeless", 4, 0]]},
+{"types": ["minecraft:smelting", "minecraft:blasting", "minecraft:smoking"], "slots": [["Input", 0, 0], ["Output", 4, 1], ["Fuel", 0, 2]], "decorations": [["Arrow", 2, 1], ["Fire", 0, 1]]},
+{"types": ["minecraft:campfire_cooking"], "slots": [["Input", 0, 0], ["Output", 4, 0]], "decorations": [["Arrow", 2, 0], ["Fire", 0, 1]]},
+{"types": ["minecraft:stonecutting", "create:crushing", "create:pressing", "create:milling", "mekanism:crushing", "immersiveengineering:crusher"], "slots": [["Input", 0, 0], ["Output", 4, 0]], "decorations": [["Arrow", 2, 0]]},
+{"types": ["minecraft:smithing_transform", "minecraft:smithing_trim"], "slots": [["Input", 0, 0], ["Input", 1, 0], ["Input", 2, 0], ["Output", 6, 0]], "decorations": [["Arrow", 4, 0]]},
+{"types": ["create:mixing", "immersiveengineering:mixer"], "slots": [["Input", 0, 0], ["Input", 1, 0], ["Input", 2, 0], ["Input", 0, 1], ["Input", 1, 1], ["Input", 2, 1], ["Output", 6, 1]], "decorations": [["Arrow", 4, 1]]}
+]

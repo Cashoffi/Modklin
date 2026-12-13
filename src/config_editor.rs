@@ -3,7 +3,7 @@ use crate::{
     config_text::{Command, Editor},
     locale::Text,
     project::Project,
-    recipe_assets, recipe_view, recipes, registry,
+    recipe_assets, recipe_view, registry,
     registry_view::RegistryView,
 };
 use eframe::egui::*;
@@ -208,6 +208,7 @@ pub struct ConfigEditor {
     recipe_view: recipe_view::RecipeView,
     recipe_visible: bool,
     recipe_registry_requested: bool,
+    syncing_recipes: bool,
     search_query: String,
     case_sensitive: bool,
     results: Option<files::Search>,
@@ -248,6 +249,9 @@ impl ConfigEditor {
             Err(TryRecvError::Empty) => return,
         };
         self.pending = None;
+        if std::mem::take(&mut self.syncing_recipes) && result.is_err() {
+            self.recipe_view.reload_saved_entries();
+        }
         match result {
             Err(error) => self.error = Some(error),
             Ok(Update::Registry(index)) => {
@@ -972,9 +976,16 @@ impl ConfigEditor {
                     project.minecraft.as_deref(),
                 ),
             };
-            let kubejs = project.files.iter().any(|file| {
-                file.enabled == Some(true) && file.mods.iter().any(|entry| entry.id == "kubejs")
-            });
+            let installed = |id: &str| crate::recipe_export::installed(&project.files, id);
+            let kubejs = installed("kubejs");
+            self.recipe_view.configure(
+                crate::mc_version_profile::VersionProfile::detect(
+                    project.minecraft.as_deref(),
+                    project.loader.as_deref(),
+                ),
+                kubejs,
+                installed("crafttweaker"),
+            );
             let mode = recipe_view::Availability {
                 kubejs,
                 writable,
@@ -1008,10 +1019,16 @@ impl ConfigEditor {
                 }
                 Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
                 Some(recipe_view::Action::Sync(entries, affected)) => {
+                    if busy || !writable {
+                        self.recipe_view.reload_saved_entries();
+                        return;
+                    }
+                    self.syncing_recipes = true;
+                    let (backend, profile) = self.recipe_view.export();
                     let root = root.clone();
                     self.spawn(ui.ctx(), move || {
                         if let Some((path, document)) =
-                            recipes::sync_scripts(&root, &entries, &affected)?
+                            backend.sync_scripts(&root, &entries, &affected, profile)?
                         {
                             Ok(Update::RecipeSaved(path, document))
                         } else {

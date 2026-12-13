@@ -1,3 +1,4 @@
+use crate::mc_version_profile::VersionProfile;
 use crate::{
     config_files::{open_mod, regular},
     mc_icon_cache::IconCache,
@@ -29,6 +30,7 @@ pub struct Machine {
 
 #[derive(Default)]
 pub struct Machines {
+    pub outputs: HashMap<String, Vec<String>>,
     pub entries: Vec<Machine>,
     pub limited: bool,
 }
@@ -78,8 +80,32 @@ impl Files<'_> {
             .or_else(|_| self.bytes(&legacy, limit))
     }
 
-    fn recipe_bytes(&mut self, source: &str, id: &str, limit: u64) -> io::Result<Vec<u8>> {
-        self.data_json_bytes(source, id, "recipe", "recipes", limit)
+    fn recipe_bytes(
+        &mut self,
+        profile: VersionProfile,
+        source: &str,
+        id: &str,
+        limit: u64,
+    ) -> io::Result<Vec<u8>> {
+        if !valid_id(id) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if source.starts_with("datapacks/") && source.ends_with(".json") {
+            return self.bytes(source, limit);
+        }
+        if let Some(path) = source.strip_prefix("kubejs/") {
+            return self.bytes(path, limit);
+        }
+        let (ns, name) = id.split_once(':').unwrap();
+        for (root, dir) in profile.paths() {
+            let path = format!("{root}/{ns}/{dir}/{name}.json");
+            if let Self::Jar(zip) = self
+                && zip.index_for_name(&path).is_some()
+            {
+                return self.bytes(&path, limit);
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
     }
     fn bytes(&mut self, entry: &str, limit: u64) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
@@ -97,7 +123,11 @@ impl Files<'_> {
             }
             Self::Local(root) => {
                 let mut path = root.to_path_buf();
-                for part in std::iter::once("kubejs").chain(entry.split('/')) {
+                for part in (!entry.starts_with("datapacks/"))
+                    .then_some("kubejs")
+                    .into_iter()
+                    .chain(entry.split('/'))
+                {
                     if part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', ':']) {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
@@ -202,7 +232,9 @@ impl Source {
             } else {
                 Ok(Files::Jar(archive))
             }
-        } else if source.starts_with("kubejs/") {
+        } else if source.starts_with("datapacks/") && source.ends_with(".zip") {
+            Ok(Files::Jar(crate::registry::open_pack(&self.game, source)?))
+        } else if source.starts_with("kubejs/") || source.starts_with("datapacks/") {
             Ok(Files::Local(&self.game))
         } else if let Some(client) = &self.client
             && client.file_name().is_some_and(|name| name == source)
@@ -285,9 +317,18 @@ impl Source {
         }
     }
 
+    #[cfg(test)]
     pub fn recipe(&self, source: &str, id: &str) -> io::Result<String> {
+        self.profile_recipe(VersionProfile::default(), source, id)
+    }
+    pub fn profile_recipe(
+        &self,
+        profile: VersionProfile,
+        source: &str,
+        id: &str,
+    ) -> io::Result<String> {
         let mut files = self.open(source)?;
-        let bytes = files.recipe_bytes(source, id, MAX_JSON)?;
+        let bytes = files.recipe_bytes(profile, source, id, MAX_JSON)?;
         let value: Value =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
         serde_json::to_string_pretty(&value).map_err(io::Error::other)
@@ -301,12 +342,11 @@ impl Source {
         serde_json::to_string_pretty(&value).map_err(io::Error::other)
     }
 
+    #[cfg(test)]
     pub fn machines(&self, recipes: Vec<RecipeRef>) -> Machines {
-        #[derive(serde::Deserialize)]
-        struct Header {
-            #[serde(rename = "type")]
-            kind: String,
-        }
+        self.catalog(VersionProfile::default(), recipes)
+    }
+    pub fn catalog(&self, profile: VersionProfile, recipes: Vec<RecipeRef>) -> Machines {
         let limited = recipes.len() > MAX_CATALOG_FILES;
         let mut groups: BTreeMap<&str, Vec<&RecipeRef>> = BTreeMap::new();
         for recipe in recipes.iter().take(MAX_CATALOG_FILES) {
@@ -332,20 +372,33 @@ impl Source {
                     result.limited = true;
                     break 'sources;
                 }
-                let Ok(bytes) = files.recipe_bytes(&recipe.source, &recipe.id, MAX_JSON) else {
+                let Ok(bytes) = files.recipe_bytes(profile, &recipe.source, &recipe.id, MAX_JSON)
+                else {
                     continue;
                 };
                 remaining -= bytes.len() as u64;
-                let Ok(header) = serde_json::from_slice::<Header>(
+                let Ok(raw) = serde_json::from_slice::<Value>(
                     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
                 ) else {
                     continue;
                 };
-                if header.kind.starts_with("minecraft:") || !valid_id(&header.kind) {
+                let ir = crate::recipe_ir::UniversalRecipe::parse(recipe.id.clone(), raw);
+                for output in ir.outputs {
+                    result
+                        .outputs
+                        .entry(match output.value {
+                            crate::recipe_ir::Ingredient::Item(id, _) => id,
+                            other => other.label(),
+                        })
+                        .or_default()
+                        .push(ir.id.clone())
+                }
+                let kind = ir.recipe_type;
+                if kind.starts_with("minecraft:") || !valid_id(&kind) {
                     continue;
                 }
-                let machine = types.entry(header.kind.clone()).or_insert_with(|| Machine {
-                    kind: header.kind,
+                let machine = types.entry(kind.clone()).or_insert_with(|| Machine {
+                    kind,
                     example: recipe.clone(),
                     count: 0,
                 });
@@ -828,4 +881,48 @@ mod tests {
         assert_eq!(&icon.rgba[center..center + 4], &[3, 7, 229, 255]);
         Ok(())
     }
+}
+
+#[test]
+fn legacy_and_datapack_outputs() -> io::Result<()> {
+    use std::{fs, io::Write};
+    let temp = tempfile::tempdir()?;
+    let game = temp.path();
+    let json = br#"{"type":"crafting_shapeless","ingredients":["x:a"],"result":{"item":"x:b"}} "#;
+    for (path, resource) in [
+        ("mods/demo.jar", "assets/x/recipes/old.json"),
+        ("datapacks/My Pack.zip", "data/x/recipe/zipped.json"),
+    ] {
+        let path = game.join(path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let mut writer = zip::ZipWriter::new(File::create(path)?);
+        writer.start_file(resource, zip::write::SimpleFileOptions::default())?;
+        writer.write_all(json)?;
+        writer.finish()?;
+    }
+    for path in [
+        "datapacks/Pack A/data/x/recipes/folder.json",
+        "kubejs/data/x/recipe/local.json",
+    ] {
+        let path = game.join(path);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, json)?;
+    }
+    let index = crate::registry::build(game, None, Some("1.12.2"), &["mods/demo.jar".into()]);
+    let source = Source {
+        game: game.into(),
+        client: None,
+        asset_sources: index.asset_sources,
+    };
+    let refs = index
+        .entries
+        .into_iter()
+        .map(|e| RecipeRef {
+            id: e.id,
+            source: e.source,
+        })
+        .collect();
+    let catalog = source.catalog(VersionProfile::detect(Some("1.12.2"), None), refs);
+    assert_eq!(catalog.outputs["x:b"].len(), 4);
+    Ok(())
 }

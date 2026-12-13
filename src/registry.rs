@@ -92,6 +92,13 @@ impl Builder {
                 format!("{prefix}{namespace}:{path}"),
                 tag_registry.map(str::to_owned),
             ))
+            .and_modify(|previous| {
+                if kind == Kind::Recipe
+                    && (source.starts_with("datapacks/") || source.starts_with("kubejs/"))
+                {
+                    *previous = source.clone()
+                }
+            })
             .or_insert_with(|| Arc::clone(source));
     }
 
@@ -332,7 +339,7 @@ fn parse_resource<'a>(
             }
             (Kind::Item, item, None)
         }
-        ("data", "recipe" | "recipes") => (Kind::Recipe, path, None),
+        ("assets", "recipes") | ("data", "recipe" | "recipes") => (Kind::Recipe, path, None),
         ("data", "loot_table" | "loot_tables") => (Kind::LootTable, path, None),
         ("data", "tags") => {
             // These registries renamed their tag folders in 1.21.
@@ -378,7 +385,7 @@ fn walk(
         return Ok(());
     }
     if meta.is_file() {
-        if relative.ends_with(".json") {
+        if relative.ends_with(".json") || relative.ends_with(".zip") {
             output.push(relative.into());
         }
     } else if meta.is_dir() {
@@ -389,7 +396,10 @@ fn walk(
             }
             *remaining -= 1;
             let name = entry?.file_name();
-            if let Some(name) = name.to_str().filter(|name| valid_component(name)) {
+            if let Some(name) = name.to_str().filter(|name| {
+                valid_component(name)
+                    || (relative == "datapacks" && !name.contains(['/', '\\', ':']))
+            }) {
                 match walk(
                     root,
                     &format!("{relative}/{name}"),
@@ -430,6 +440,19 @@ fn prism_root(prism_instance: Option<&Path>) -> Option<&Path> {
         .and_then(Path::parent)
 }
 
+pub fn open_pack(game: &Path, path: &str) -> io::Result<ZipArchive<File>> {
+    let name = path
+        .strip_prefix("datapacks/")
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if !name.ends_with(".zip")
+        || name.contains(['/', '\\', ':'])
+        || !regular(&game.join("datapacks").symlink_metadata()?)
+        || !regular(&game.join(path).symlink_metadata()?)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(ZipArchive::new(File::open(game.join(path))?)?)
+}
 pub fn build(
     game: &Path,
     prism_instance: Option<&Path>,
@@ -476,6 +499,44 @@ pub fn build(
         match open_mod(game, path) {
             Ok(archive) => builder.archive(archive, Arc::from(path.as_str())),
             Err(_) => builder.report.unreadable.push(path.clone()),
+        }
+    }
+
+    let mut packs = vec![];
+    let mut remaining = MAX_LOCAL_ENTRIES;
+    if let Err(e) = walk(
+        game,
+        "datapacks",
+        &mut remaining,
+        &mut packs,
+        &mut builder.report.limited,
+    ) && e.kind() != io::ErrorKind::NotFound
+    {
+        builder.report.unreadable.push("datapacks".into())
+    }
+    packs.sort();
+    let empty = HashSet::new();
+    for path in packs {
+        if path.ends_with(".zip") && path.matches('/').count() == 1 {
+            let Ok(zip) = open_pack(game, &path) else {
+                builder.report.unreadable.push(path);
+                continue;
+            };
+            if zip.len() > MAX_ARCHIVE_ENTRIES {
+                builder.report.limited = true;
+                continue;
+            }
+            let source = Arc::from(path);
+            for name in zip.file_names() {
+                if matches!(parse_resource(name, &empty), Some((Kind::Recipe, ..))) {
+                    builder.add(name, &source, &empty)
+                }
+            }
+        } else if let Some((_, tail)) = path.split_once('/')
+            && let Some((_, resource)) = tail.split_once('/')
+            && matches!(parse_resource(resource, &empty), Some((Kind::Recipe, ..)))
+        {
+            builder.add(resource, &Arc::from(path.clone()), &empty);
         }
     }
     builder.local_data(game);
