@@ -517,6 +517,7 @@ impl RecipeView {
         let mut next_page = b.page;
         let mut clear_requested = false;
         let mut slots_changed = false;
+        let mut next_craft_kind: Option<Kind> = None;
         Frame::new()
             .fill(card_bg)
             .stroke(card_border)
@@ -579,6 +580,43 @@ impl RecipeView {
                             .show(ui, |ui| {
                                 ui.label(RichText::new(label).size(10.5).strong().color(fg));
                             });
+                    }
+                    if b.editing
+                        && (recipe_dump::is_crafting_category(&c.id)
+                            || matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless))
+                    {
+                        let shapeless = self.draft.kind == Kind::Shapeless;
+                        let mode_label = if shapeless {
+                            t.recipe_craft_shapeless
+                        } else {
+                            t.recipe_craft_shaped
+                        };
+                        if ui
+                            .add(
+                                Button::new(RichText::new(mode_label).size(11.5).color(
+                                    if shapeless {
+                                        Color32::WHITE
+                                    } else {
+                                        ui.visuals().text_color()
+                                    },
+                                ))
+                                .fill(if shapeless {
+                                    crate::design::ACCENT
+                                } else if dark {
+                                    crate::design::BG_PANEL
+                                } else {
+                                    Color32::from_gray(225)
+                                })
+                                .min_size(vec2(0., 22.)),
+                            )
+                            .clicked()
+                        {
+                            next_craft_kind = Some(if shapeless {
+                                Kind::Shaped
+                            } else {
+                                Kind::Shapeless
+                            });
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !b.editing {
@@ -981,20 +1019,6 @@ impl RecipeView {
                                 Color32::from_rgba_unmultiplied(85, 16, 22, 95),
                             );
                         }
-                        if !c.workstations.is_empty() {
-                            ui.add_space(4.);
-                            ui.horizontal_wrapped(|ui| {
-                                for id in &c.workstations {
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::splat(26.), Sense::click());
-                                    if !b.editing && (resp.clicked() || resp.secondary_clicked()) {
-                                        nav = Some((id.clone(), resp.secondary_clicked()));
-                                    }
-                                    paint(ui, rect.shrink(2.), id, &self.textures, visible);
-                                    resp.on_hover_text(id);
-                                }
-                            });
-                        }
                         ui.ctx()
                             .data_mut(|d| d.insert_temp(paint_state_id, paint_mode));
                         slots_changed = changed;
@@ -1057,6 +1081,10 @@ impl RecipeView {
             self.clear_create_grid();
             ui.ctx().request_repaint();
             return;
+        }
+        if let Some(kind) = next_craft_kind {
+            self.draft.kind = kind;
+            slots_changed = true;
         }
         if slots_changed {
             self.sync_browser_slots();

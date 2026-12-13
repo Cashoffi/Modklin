@@ -3217,6 +3217,11 @@ impl RecipeView {
                     || matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless);
                 if is_crafting {
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(t.recipe_craft_mode)
+                                .size(12.5)
+                                .color(ui.visuals().text_color()),
+                        );
                         let shaped = self.draft.kind != Kind::Shapeless;
                         for (active, kind, text_label) in [
                             (shaped, Kind::Shaped, t.recipe_craft_shaped),
