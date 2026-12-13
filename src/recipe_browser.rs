@@ -45,7 +45,8 @@ pub(super) struct Browser {
     pub data: Option<Arc<Dump>>,
     pub active: bool,
     pub editing: bool,
-    pub(super) original_json: Option<String>,
+    pub(super) craft_mode: Option<Kind>,
+    pub(super) original_json: Option<serde_json::Value>,
     pub patch_failed: bool,
     creation: Option<Creation>,
     pub uses: Option<bool>,
@@ -115,13 +116,22 @@ impl Browser {
     }
 
     pub fn bind_original(&mut self, draft: &Draft) {
-        self.original_json = (draft.kind == Kind::Custom).then(|| draft.custom.clone());
+        self.original_json = if draft.kind == Kind::Custom {
+            serde_json::from_str(&draft.custom).ok()
+        } else {
+            None
+        };
+        self.craft_mode = self
+            .original_json
+            .as_ref()
+            .and_then(crate::recipe_patch::craft_mode);
         self.patch_failed = false;
         self.pick = None;
         self.selected = None;
     }
     pub fn resume(&mut self) {
         self.original_json = None;
+        self.craft_mode = None;
         self.patch_failed = false;
         if let Some(origin) = self.creation.take() {
             self.query = origin.query;
@@ -187,9 +197,24 @@ impl Browser {
             }
         }
     }
-    pub fn target(&self, registry: Option<&Registry>) -> Option<String> {
+    pub(super) fn current_recipe(&self) -> Option<&recipe_dump::Recipe> {
         let (ci, pages) = self.pages.get(self.category)?;
-        let raw = &self.data.as_ref()?.categories[*ci].recipes[pages[self.page]].id;
+        self.data
+            .as_ref()?
+            .categories
+            .get(*ci)?
+            .recipes
+            .get(*pages.get(self.page)?)
+    }
+    pub fn target(&self, registry: Option<&Registry>) -> Option<String> {
+        use recipe_dump::Source;
+        let r = self.current_recipe()?;
+        match r.source {
+            Source::RecipeManager => return recipe_dump::exact_id(&r.id).then(|| r.id.clone()),
+            Source::Legacy => {}
+            _ => return None,
+        }
+        let raw = &r.id;
         if recipe_dump::exact_id(raw) {
             return Some(raw.clone());
         }
@@ -250,8 +275,7 @@ impl Browser {
                     if !query_ok {
                         return false;
                     }
-                    let rid = resolved_recipe_id(&r.id, registry);
-                    let st = entry_status(&rid, my_recipes);
+                    let (_, st) = display_status(r, registry, my_recipes);
                     if self.status_filter != StatusFilter::Removed
                         && self.hide_removed
                         && st == RecipeStatus::Removed
@@ -356,6 +380,20 @@ pub(super) fn cycle<'a>(ctx: &Context, id: &'a str, tags: &'a Tags) -> &'a str {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(1. - time.fract()));
     }
     &items[time as usize % items.len()]
+}
+fn display_status(
+    r: &recipe_dump::Recipe,
+    registry: Option<&Registry>,
+    entries: &[CustomRecipeEntry],
+) -> (String, RecipeStatus) {
+    use recipe_dump::Source;
+    let id = match r.source {
+        Source::Legacy => resolved_recipe_id(&r.id, registry),
+        Source::RecipeManager => r.id.clone(),
+        _ => return (r.id.clone(), RecipeStatus::Normal),
+    };
+    let status = entry_status(&id, entries);
+    (id, status)
 }
 pub(super) fn resolved_recipe_id(raw: &str, registry: Option<&Registry>) -> String {
     let trimmed = raw.trim();
@@ -499,8 +537,7 @@ impl RecipeView {
         let key = (*ci, pages[b.page]);
         let c = &d.categories[key.0];
         let r = &c.recipes[key.1];
-        let resolved_id = resolved_recipe_id(&r.id, registry);
-        let status = entry_status(&resolved_id, &self.my_recipes);
+        let (resolved_id, status) = display_status(r, registry, &self.my_recipes);
         let dark = ui.visuals().dark_mode;
 
         let card_bg = if dark {
@@ -582,10 +619,11 @@ impl RecipeView {
                             });
                     }
                     if b.editing
+                        && (b.original_json.is_none() || b.craft_mode.is_some())
                         && (recipe_dump::is_crafting_category(&c.id)
                             || matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless))
                     {
-                        let shapeless = self.draft.kind == Kind::Shapeless;
+                        let shapeless = b.craft_mode.unwrap_or(self.draft.kind) == Kind::Shapeless;
                         let mode_label = if shapeless {
                             t.recipe_craft_shapeless
                         } else {
@@ -919,7 +957,7 @@ impl RecipeView {
                                 if !b.editing && (resp.clicked() || resp.secondary_clicked()) {
                                     nav = Some((icon.to_owned(), resp.secondary_clicked()));
                                 }
-                                let key = if s.kind == "fluid" {
+                                let key = if s.fluid() {
                                     format!("fluid/{icon}")
                                 } else {
                                     icon.to_owned()
@@ -1090,7 +1128,16 @@ impl RecipeView {
                     });
                 if !b.creating() && b.target(registry).is_none() {
                     ui.add_space(4.);
-                    ui.colored_label(ui.visuals().warn_fg_color, t.recipe_grouped);
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        match r.source {
+                            recipe_dump::Source::Datamap => t.recipe_datamap,
+                            recipe_dump::Source::SyntheticEmi => t.recipe_synthetic,
+                            _ => t.recipe_grouped,
+                        },
+                    );
+                } else if let Some(error) = &r.raw_json_error {
+                    ui.weak(format!("raw_json: {error}"));
                 }
             });
 
@@ -1100,7 +1147,11 @@ impl RecipeView {
             return;
         }
         if let Some(kind) = next_craft_kind {
-            self.draft.kind = kind;
+            if self.browser.original_json.is_some() {
+                self.browser.craft_mode = Some(kind)
+            } else {
+                self.draft.kind = kind
+            }
             slots_changed = true;
         }
         if slots_changed {
@@ -1146,7 +1197,10 @@ impl RecipeView {
         let r = &c.recipes[ri];
         let b = &mut self.browser;
         if let Some(raw) = &b.original_json {
-            if let Some(json) = recipe_dump::patch_original(raw, &r.slots, &b.slots) {
+            let original = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
+            if let Some(json) =
+                crate::recipe_patch::patch_original(raw, &original, &b.slots, b.craft_mode)
+            {
                 self.draft.custom = json;
                 self.draft.output = b
                     .slots
@@ -1174,11 +1228,10 @@ impl RecipeView {
             let mut draft = build(effective_cat, &b.slots, modern);
             draft.id = self.draft.id.clone();
             draft.replaces = self.draft.replaces;
-            if matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless)
-                && matches!(draft.kind, Kind::Shaped | Kind::Shapeless)
+            if (matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless)
+                && matches!(draft.kind, Kind::Shaped | Kind::Shapeless))
+                || (draft.replaces && self.draft.kind != Kind::Custom)
             {
-                draft.kind = self.draft.kind;
-            } else if draft.replaces && self.draft.kind != Kind::Custom {
                 draft.kind = self.draft.kind;
             }
             draft.ticks = self.draft.ticks;
@@ -1192,6 +1245,32 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::fs;
+    #[test]
+    fn source_controls_even_valid_looking_ids() {
+        let mut b = Browser::default();
+        let mut category: recipe_dump::Category = serde_json::from_value(
+            serde_json::json!({"id":"demo:c","width":1,"height":1,"title":"demo"}),
+        )
+        .unwrap();
+        for source in ["recipe_manager", "synthetic_emi", "datamap", "unknown"] {
+            category.recipes.push(serde_json::from_value(serde_json::json!({"id":"demo:valid","category_id":"demo:c","source":source,"slots":[]})).unwrap());
+        }
+        b.data = Some(Arc::new(Dump {
+            schema_version: 2,
+            mods: vec![],
+            categories: vec![category],
+            tags: Default::default(),
+            notes: vec![],
+            viewer: String::new(),
+            game: Default::default(),
+        }));
+        b.pages = vec![(0, vec![0, 1, 2, 3])];
+        assert_eq!(b.target(None).as_deref(), Some("demo:valid"));
+        for page in 1..4 {
+            b.page = page;
+            assert_eq!(b.target(None), None);
+        }
+    }
     #[test]
     fn dump_pages_tags_and_card_in_both_languages() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;

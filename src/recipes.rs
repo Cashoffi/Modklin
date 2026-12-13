@@ -44,7 +44,7 @@ impl Kind {
             _ => 200,
         }
     }
-    fn method(self) -> &'static str {
+    pub(crate) fn method(self) -> &'static str {
         match self {
             Self::Shaped => "shaped",
             Self::Shapeless => "shapeless",
@@ -211,6 +211,13 @@ fn extract_machine_slot(
                         "tag".to_owned(),
                         format!("{entry_ptr}/tag"),
                         display,
+                    )
+                } else if let Some(Value::String(fluid)) = map.get("fluid") {
+                    (
+                        entry_ptr.to_owned(),
+                        "fluid".into(),
+                        format!("{entry_ptr}/fluid"),
+                        fluid.clone(),
                     )
                 } else if let Some(Value::String(item)) = map.get("item") {
                     (
@@ -537,7 +544,7 @@ pub fn remove_machine_entry(recipe: &mut Value, array_pointer: &str, index: usiz
 }
 
 impl Draft {
-    fn inputs(&self) -> &[Option<String>] {
+    pub(crate) fn inputs(&self) -> &[Option<String>] {
         let n = match self.kind {
             Kind::Shaped | Kind::Shapeless => 9,
             Kind::Smithing => 3,
@@ -547,84 +554,7 @@ impl Draft {
     }
 
     pub fn fragment(&self) -> Result<String, Error> {
-        let id = self.id.trim();
-        if (!id.is_empty() || self.replaces) && !crate::recipe_dump::exact_id(id) {
-            return Err(Error::Id);
-        }
-        let args = if self.kind == Kind::Custom {
-            let value: Value = serde_json::from_str(&self.custom).map_err(|_| Error::Custom)?;
-            if !value
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|s| valid_id(&crate::recipe_ir::normalize(s)))
-            {
-                return Err(Error::Custom);
-            }
-            // JSON.parse preserves literal keys such as "__proto__" in the template.
-            format!("JSON.parse({})", json!(value.to_string()))
-        } else {
-            let output = self
-                .output
-                .as_deref()
-                .filter(|id| valid_id(id))
-                .ok_or(Error::Output)?;
-            if !(1..=64).contains(&self.count) {
-                return Err(Error::Output);
-            }
-            let output = json!(if self.count == 1 {
-                output.to_owned()
-            } else {
-                format!("{}x {output}", self.count)
-            });
-            let inputs = self.inputs();
-            let ingredients: Vec<_> = inputs.iter().filter_map(Option::as_deref).collect();
-            if ingredients.is_empty()
-                || ingredients
-                    .iter()
-                    .any(|id| !valid_id(id.strip_prefix('#').unwrap_or(id)))
-            {
-                return Err(Error::Ingredient);
-            }
-            match self.kind {
-                Kind::Shaped => {
-                    let (pattern, keys) = shaped(inputs);
-                    format!("{output}, {}, {keys}", json!(pattern))
-                }
-                Kind::Shapeless => format!("{output}, {}", json!(ingredients)),
-                Kind::Smithing => {
-                    if ingredients.len() != 3 {
-                        return Err(Error::Ingredient);
-                    }
-                    format!(
-                        "{output}, {}, {}, {}",
-                        json!(ingredients[0]),
-                        json!(ingredients[1]),
-                        json!(ingredients[2])
-                    )
-                }
-                kind if kind.cooking() => {
-                    if self.ticks == 0 || !self.experience.is_finite() || self.experience < 0. {
-                        return Err(Error::Cooking);
-                    }
-                    format!(
-                        "{output}, {}, {}, {}",
-                        json!(ingredients[0]),
-                        self.experience,
-                        self.ticks
-                    )
-                }
-                _ => format!("{output}, {}", json!(ingredients[0])),
-            }
-        };
-        let mut lines = String::new();
-        if self.replaces {
-            lines.push_str(&format!("  event.remove({{ id: {} }})\n", json!(id)));
-        }
-        lines.push_str(&format!("  event.{}({args})", self.kind.method()));
-        if !id.is_empty() {
-            lines.push_str(&format!(".id({})", json!(id)));
-        }
-        Ok(lines)
+        crate::recipe_export::core_fragment(self)
     }
 
     pub fn script(&self) -> Result<String, Error> {
@@ -638,8 +568,15 @@ impl Draft {
             let value: Value = serde_json::from_str(&self.custom).ok()?;
             return serde_json::to_string_pretty(&value).ok();
         }
-        use crate::mc_version_profile::{Format, VersionProfile};
-        let profile = VersionProfile::detect(Some(minecraft?), None);
+        let profile = crate::mc_version_profile::VersionProfile::detect(Some(minecraft?), None);
+        self.template_json(profile)
+    }
+
+    pub(crate) fn template_json(
+        &self,
+        profile: crate::mc_version_profile::VersionProfile,
+    ) -> Option<String> {
+        use crate::mc_version_profile::Format;
         if profile.format == Format::Ore
             && (!matches!(self.kind, Kind::Shaped | Kind::Shapeless)
                 || self.inputs().iter().flatten().any(|id| id.starts_with('#')))
@@ -720,7 +657,7 @@ pub fn export_filename(id: &str) -> String {
     format!("{stem}.json")
 }
 
-fn shaped(inputs: &[Option<String>]) -> (Vec<String>, Value) {
+pub(crate) fn shaped(inputs: &[Option<String>]) -> (Vec<String>, Value) {
     let occupied: Vec<_> = inputs
         .iter()
         .enumerate()
@@ -841,10 +778,6 @@ pub struct RemoveFilter {
 }
 
 impl RemoveFilter {
-    pub fn to_kubejs_fragment(&self) -> Option<String> {
-        let id = self.exact_id()?;
-        Some(format!("  event.remove({{ id: {} }})", json!(id)))
-    }
     pub fn exact_id(&self) -> Option<&str> {
         if self.output.is_some()
             || self.input.is_some()
@@ -917,6 +850,7 @@ pub struct CustomRecipeEntry {
     pub payload: Option<RecipePayload>,
     #[serde(default)]
     pub remove_filter: Option<RemoveFilter>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kubejs_fragment: String,
 }
 
@@ -1119,11 +1053,13 @@ mod tests {
             ..Default::default()
         };
         recipe.ingredients[0] = Some("minecraft:raw_iron".into());
-        assert!(
-            recipe.script().unwrap().contains(
-                r#"event.blasting("minecraft:iron_ingot", "minecraft:raw_iron", 0.1, 100)"#
-            )
-        );
+        let script = recipe.script().unwrap();
+        assert!(script.contains("event.custom("));
+        let raw: Value =
+            serde_json::from_str(&recipe.recipe_json(Some("1.21.1")).unwrap()).unwrap();
+        assert_eq!(raw["type"], "minecraft:blasting");
+        assert_eq!(raw["cookingtime"], 100);
+        assert!(script.contains(&json!(raw.to_string()).to_string()));
         recipe.kind = Kind::Smithing;
         assert_eq!(recipe.script(), Err(Error::Ingredient));
     }
@@ -1207,7 +1143,7 @@ fn custom_recipes_round_trip_and_sync_scripts() -> io::Result<()> {
         recipe_type: Some("minecraft:smelting".into()),
         ..Default::default()
     };
-    assert!(combo_filter.to_kubejs_fragment().is_none());
+    assert!(combo_filter.exact_id().is_none());
     let mut entries = vec![add_entry, remove_entry];
     sync_scripts(root, &entries, &[])?;
     let js_path = root.join("kubejs/server_scripts/modklin-recipes.js");

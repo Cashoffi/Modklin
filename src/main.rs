@@ -37,6 +37,7 @@ mod recipe_assets;
 mod recipe_dump;
 mod recipe_export;
 mod recipe_ir;
+mod recipe_patch;
 mod recipe_view;
 mod recipes;
 mod registry;

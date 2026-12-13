@@ -436,7 +436,22 @@ impl RecipeView {
         self.automatic = Backend::detect(profile, kube, ct)
     }
     pub fn export(&self) -> (Backend, VersionProfile) {
-        (self.manual_backend.unwrap_or(self.automatic), self.profile)
+        let auto = Backend::detect_dump(self.profile, self.browser.data.as_deref(), self.automatic);
+        (self.manual_backend.unwrap_or(auto), self.profile)
+    }
+
+    fn installed_backend(&self, ct: bool, kube: bool) -> bool {
+        if let Some(d) = self
+            .browser
+            .data
+            .as_ref()
+            .filter(|d| d.schema_version == 2 && !d.mods.is_empty())
+        {
+            return d
+                .mod_version(if ct { "crafttweaker" } else { "kubejs" })
+                .is_some();
+        }
+        if ct { self.ct } else { kube }
     }
 
     pub fn reset_catalog(&mut self) {
@@ -1780,6 +1795,8 @@ impl RecipeView {
             && let Some(m) = &mut self.machines
         {
             self.browser.data = Some(std::sync::Arc::new(crate::recipe_dump::Dump {
+                schema_version: 1,
+                mods: vec![],
                 game: assets.game.clone(),
                 viewer: String::new(),
                 notes: vec![],
@@ -2069,27 +2086,13 @@ impl RecipeView {
                 }
                 if this.browser.active && !this.browser.editing {
                     let target = this.browser.target(registry);
-                    if target.is_none() && !this.browser.pages.is_empty() {
-                        ui.colored_label(ui.visuals().warn_fg_color, t.recipe_grouped);
-                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(target.is_some(), Button::new(t.recipe_edit_exact))
                             .clicked()
                             && let Some(id) = target.clone()
                         {
-                            this.held = None;
-                            if let Some(original) =
-                                registry.and_then(|reg| browser::Browser::original(reg, id.clone()))
-                            {
-                                this.browser.editing = true;
-                                this.draft = Draft::default();
-                                this.import_recipe(ui.ctx(), assets, original, true);
-                            } else {
-                                this.browser.editing = true;
-                                this.draft.id = id;
-                                this.draft.replaces = true;
-                            }
+                            this.edit_target(ui.ctx(), assets, registry, id);
                         }
                         if ui
                             .add_enabled(
@@ -2343,7 +2346,7 @@ impl RecipeView {
             });
         ui.vertical(|ui| {
             let ct = self.export().0 == Backend::CraftTweaker;
-            let installed = if ct { self.ct } else { mode.kubejs };
+            let installed = self.installed_backend(ct, mode.kubejs);
             if !installed {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
@@ -2429,10 +2432,8 @@ impl RecipeView {
                     ui.visuals_mut().disabled_alpha = 0.45;
                     let save_response = ui.add_enabled(enabled, save.min_size(vec2(0., 34.)));
                     ui.visuals_mut().disabled_alpha = disabled_alpha;
-                    if save_response.clicked()
-                        && let Ok(fragment) = self.draft.fragment()
-                    {
-                        action = Some(self.save_current_recipe(t, registry, fragment));
+                    if save_response.clicked() {
+                        action = Some(self.save_current_recipe(t, registry));
                     }
                 };
                 let button_width = [t.recipe_export_json, t.recipe_copy, t.recipe_save]
@@ -2493,12 +2494,7 @@ impl RecipeView {
         label(t, self.draft.kind).to_string()
     }
 
-    fn save_current_recipe(
-        &mut self,
-        t: &Text,
-        registry: Option<&Registry>,
-        fragment: String,
-    ) -> Action {
+    fn save_current_recipe(&mut self, t: &Text, registry: Option<&Registry>) -> Action {
         let target_file = self.filename.trim().to_owned();
         let raw_id = self.draft.id.trim().to_owned();
         let entry_id = if let Some(editing) = &self.editing_entry_id {
@@ -2536,15 +2532,11 @@ impl RecipeView {
                 self.template_origin.clone(),
             )),
             remove_filter: None,
-            kubejs_fragment: fragment,
+            kubejs_fragment: String::new(),
         };
 
         let mut affected = vec![target_file];
-        let exact_id = entry
-            .remove_filter
-            .as_ref()
-            .and_then(|f| f.exact_id())
-            .map(str::to_owned);
+        let exact_id = self.draft.replaces.then(|| self.draft.id.clone());
         let pos = self.my_recipes.iter().position(|e| {
             e.id == entry_id
                 || exact_id
@@ -2575,10 +2567,39 @@ impl RecipeView {
         Action::Sync(self.my_recipes.clone(), affected)
     }
 
+    fn edit_target(
+        &mut self,
+        ctx: &Context,
+        assets: &Source,
+        registry: Option<&Registry>,
+        id: String,
+    ) {
+        self.held = None;
+        self.browser.editing = true;
+        if let Some(raw) = self
+            .browser
+            .current_recipe()
+            .and_then(|r| r.raw_json.as_ref())
+        {
+            self.draft.kind = Kind::Custom;
+            self.draft.custom = serde_json::to_string_pretty(raw).unwrap();
+            self.draft.id = id;
+            self.draft.replaces = true;
+            self.browser.bind_original(&self.draft);
+        } else if let Some(original) =
+            registry.and_then(|reg| browser::Browser::original(reg, id.clone()))
+        {
+            self.draft = Draft::default();
+            self.import_recipe(ctx, assets, original, true);
+        } else {
+            self.draft.id = id;
+            self.draft.replaces = true;
+        }
+    }
+
     fn remove_game_recipe(&mut self, t: &Text, target_id: String) -> Action {
-        let norm_id = browser::resolved_recipe_id(&target_id, None);
         let filter = RemoveFilter {
-            recipe_id: Some(norm_id),
+            recipe_id: Some(target_id),
             furnace: self.browser.category_id() == Some("minecraft:smelting"),
             ..Default::default()
         };
@@ -2594,9 +2615,6 @@ impl RecipeView {
         let target_file = self.filename.trim().to_owned();
         let summary = filter.summary();
         let entry_id = format!("remove:{summary}");
-        let kubejs_fragment = filter
-            .to_kubejs_fragment()
-            .unwrap_or_else(|| "  // empty remove filter".to_string());
         let entry = CustomRecipeEntry {
             id: entry_id.clone(),
             kind: CustomRecipeKind::Remove,
@@ -2607,7 +2625,7 @@ impl RecipeView {
             target_file: target_file.clone(),
             payload: None,
             remove_filter: Some(filter),
-            kubejs_fragment,
+            kubejs_fragment: String::new(),
         };
 
         let mut affected = vec![target_file];
@@ -2659,7 +2677,7 @@ impl RecipeView {
         ui.horizontal_wrapped(|ui| {
             self.backend_selector(ui, t);
             let ct = self.export().0 == Backend::CraftTweaker;
-            let installed = if ct { self.ct } else { availability.kubejs };
+            let installed = self.installed_backend(ct, availability.kubejs);
             if ui
                 .add_enabled(
                     availability.writable
@@ -3247,14 +3265,17 @@ impl RecipeView {
                     .category_id()
                     .is_some_and(crate::recipe_dump::is_crafting_category)
                     || matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless);
-                if is_crafting {
+                if is_crafting
+                    && (self.browser.original_json.is_none() || self.browser.craft_mode.is_some())
+                {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(t.recipe_craft_mode)
                                 .size(12.5)
                                 .color(ui.visuals().text_color()),
                         );
-                        let shaped = self.draft.kind != Kind::Shapeless;
+                        let shaped =
+                            self.browser.craft_mode.unwrap_or(self.draft.kind) != Kind::Shapeless;
                         for (active, kind, text_label) in [
                             (shaped, Kind::Shaped, t.recipe_craft_shaped),
                             (!shaped, Kind::Shapeless, t.recipe_craft_shapeless),
@@ -3273,7 +3294,11 @@ impl RecipeView {
                                     Color32::from_gray(230)
                                 });
                             if ui.add(btn).clicked() && !active {
-                                self.draft.kind = kind;
+                                if self.browser.original_json.is_some() {
+                                    self.browser.craft_mode = Some(kind)
+                                } else {
+                                    self.draft.kind = kind
+                                }
                                 self.sync_browser_slots();
                             }
                         }
@@ -3351,8 +3376,12 @@ impl RecipeView {
                                 (self.browser.data.clone(), self.browser.current)
                         {
                             let raw = self.browser.original_json.clone().unwrap();
-                            self.browser.slots = d.categories[ci].recipes[ri].slots.clone();
-                            self.draft.custom = raw;
+                            self.browser.slots = crate::recipe_dump::normalize_crafting_slots(
+                                &d.categories[ci].id,
+                                d.categories[ci].recipes[ri].slots.clone(),
+                            );
+                            self.draft.custom = serde_json::to_string_pretty(&raw).unwrap();
+                            self.browser.bind_original(&self.draft);
                             self.draft.output = self
                                 .browser
                                 .slots
@@ -3516,7 +3545,7 @@ impl RecipeView {
             });
 
         let ct = self.export().0 == Backend::CraftTweaker;
-        let installed = if ct { self.ct } else { mode.kubejs };
+        let installed = self.installed_backend(ct, mode.kubejs);
         if !installed {
             ui.add_space(4.);
             ui.colored_label(
@@ -3586,10 +3615,8 @@ impl RecipeView {
                 ui.visuals_mut().disabled_alpha = 0.45;
                 let save_response = ui.add_enabled(enabled, save.min_size(vec2(0., 34.)));
                 ui.visuals_mut().disabled_alpha = disabled_alpha;
-                if save_response.clicked()
-                    && let Ok(fragment) = self.draft.fragment()
-                {
-                    action = Some(self.save_current_recipe(t, registry, fragment));
+                if save_response.clicked() {
+                    action = Some(self.save_current_recipe(t, registry));
                 }
             });
         });
@@ -3677,8 +3704,14 @@ impl RecipeView {
                     }
                     this.show_edit_parameters_card(ui, t, minecraft);
                     ui.add_space(8.);
-                    if let Some(next) =
-                        this.show_edit_script_and_actions(ui, t, registry, &availability, minecraft)
+                    if !this.browser.patch_failed
+                        && let Some(next) = this.show_edit_script_and_actions(
+                            ui,
+                            t,
+                            registry,
+                            &availability,
+                            minecraft,
+                        )
                     {
                         action = Some(next);
                     }
@@ -3860,18 +3893,7 @@ impl RecipeView {
                         .clicked()
                         && let Some(id) = target.clone()
                     {
-                        this.held = None;
-                        if let Some(original) =
-                            registry.and_then(|reg| browser::Browser::original(reg, id.clone()))
-                        {
-                            this.browser.editing = true;
-                            this.draft = Draft::default();
-                            this.import_recipe(ui.ctx(), assets, original, true);
-                        } else {
-                            this.browser.editing = true;
-                            this.draft.id = id;
-                            this.draft.replaces = true;
-                        }
+                        this.edit_target(ui.ctx(), assets, registry, id);
                     }
 
                     if cur_status == browser::RecipeStatus::Removed {
@@ -3951,7 +3973,11 @@ impl RecipeView {
                             let code = format!(
                                 "// server_scripts/{}\n{}",
                                 entry.target_file,
-                                entry.kubejs_fragment.trim()
+                                this.export()
+                                    .0
+                                    .entry_fragment(entry, this.profile)
+                                    .unwrap_or_default()
+                                    .trim()
                             );
                             Frame::new()
                                 .fill(if dark {
@@ -4285,8 +4311,7 @@ mod tests {
         view.draft.ingredients[4] = Some("minecraft:coal".into());
         view.draft.id = "modklin:test_diamond".into();
 
-        let frag = view.draft.fragment().unwrap();
-        let Action::Sync(entries, affected) = view.save_current_recipe(t, None, frag) else {
+        let Action::Sync(entries, affected) = view.save_current_recipe(t, None) else {
             panic!("expected Sync action");
         };
         recipes::sync_scripts(root, &entries, &affected)?;
@@ -4366,7 +4391,111 @@ mod tests {
             output: Some("minecraft:iron_ingot".into()),
             ..Default::default()
         };
-        assert!(filter.to_kubejs_fragment().is_none());
+        assert!(filter.exact_id().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn v2_edit_save_reload_and_preview_in_both_languages() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join(".modklin/dump");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(
+            root.join("meta.json"),
+            json!({"schema_version":2,"mods":[{"id":"kubejs","version":"7"}]}).to_string(),
+        )?;
+        std::fs::write(
+            root.join("categories.json"),
+            json!([{"id":"minecraft:crafting","title":"Crafting","width":118,"height":54}])
+                .to_string(),
+        )?;
+        let raw = json!({"type":"minecraft:crafting_shapeless","group":"test","ingredients":[{"item":"demo:a"}],"result":{"id":"demo:x","count":1,"components":{"demo:data":42}}});
+        let record = json!({"id":"demo:exact/path","category_id":"minecraft:crafting","source":"recipe_manager","raw_json":raw,"slots":[
+            {"x":0,"y":0,"width":18,"height":18,"role":"input","kind":"item","entries":["demo:a"]},
+            {"x":90,"y":18,"width":18,"height":18,"role":"output","kind":"item","entries":["demo:x"]}]});
+        let mut emi = record.clone();
+        emi["source"] = json!("synthetic_emi");
+        let mut map = record.clone();
+        map["source"] = json!("datamap");
+        std::fs::write(
+            root.join("recipes.json"),
+            json!([record, emi, map]).to_string(),
+        )?;
+        let data = std::sync::Arc::new(crate::recipe_dump::load(dir.path()).unwrap());
+        let assets = Source {
+            game: dir.path().to_owned(),
+            asset_sources: Default::default(),
+            client: None,
+        };
+        for lang in [Language::English, Language::Russian] {
+            let t = lang.text();
+            let mut view = RecipeView::default();
+            view.configure(VersionProfile::default(), false, true);
+            view.browser.data = Some(data.clone());
+            view.browser.filter(None);
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            for page in [1, 2, 0] {
+                view.browser.page = page;
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 720.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default()
+                            .show(ctx, |ui| view.dump_card(ui, t, None, &mut Vec::new()));
+                    },
+                );
+                if page != 0 {
+                    assert!(view.browser.target(None).is_none());
+                    let label = if page == 1 {
+                        t.recipe_synthetic
+                    } else {
+                        t.recipe_datamap
+                    };
+                    fn rendered(shape: &Shape, label: &str) -> bool {
+                        match shape {
+                            Shape::Text(text) => text.galley.text() == label,
+                            Shape::Vec(shapes) => shapes.iter().any(|s| rendered(s, label)),
+                            _ => false,
+                        }
+                    }
+                    assert!(
+                        output.shapes.iter().any(|s| rendered(&s.shape, label)),
+                        "{label}"
+                    );
+                }
+            }
+            let id = view.browser.target(None).unwrap();
+            view.edit_target(&ctx, &assets, None, id);
+            assert_eq!(view.browser.craft_mode, Some(Kind::Shapeless));
+            view.browser.slots[0].entries = vec!["demo:b".into()];
+            view.browser.slots[9].count = 3;
+            view.sync_browser_slots();
+            assert!(!view.browser.patch_failed);
+            let mut expected = raw.clone();
+            expected["ingredients"][0]["item"] = json!("demo:b");
+            expected["result"]["count"] = json!(3);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&view.draft.custom).unwrap(),
+                expected
+            );
+            let Action::Sync(entries, affected) = view.save_current_recipe(t, None) else {
+                panic!()
+            };
+            let (backend, profile) = view.export();
+            assert_eq!(backend, Backend::KubeJsV7);
+            backend.sync_scripts(dir.path(), &entries, &affected, profile)?;
+            let saved = crate::recipes::load_custom_recipes(dir.path())?;
+            assert!(saved[0].kubejs_fragment.is_empty());
+            let script = backend.entry_fragment(&saved[0], profile).unwrap();
+            assert!(script.contains(r#"event.remove({ id: "demo:exact/path" })"#));
+            assert!(script.contains(&format!(
+                "event.custom(JSON.parse({}))",
+                json!(expected.to_string())
+            )));
+        }
         Ok(())
     }
 

@@ -4,7 +4,110 @@ use crate::{
     recipe_ir::{Ingredient, UniversalRecipe},
     recipes::*,
 };
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, io, path::Path};
+
+use crate::recipe_patch::{RecipePatch, RecipePatchset};
+pub trait RecipeExporter {
+    fn export(&self, changes: &RecipePatchset<'_>) -> Result<String, Error>;
+}
+#[derive(Default)]
+pub struct KubeJsCoreExporter(VersionProfile);
+impl RecipeExporter for KubeJsCoreExporter {
+    fn export(&self, changes: &RecipePatchset<'_>) -> Result<String, Error> {
+        let mut lines = Vec::new();
+        for change in changes {
+            let (id, remove, draft) = match *change {
+                RecipePatch::Remove { id } => (Some(id), true, None),
+                RecipePatch::Replace {
+                    original_id,
+                    recipe,
+                } => (Some(original_id), true, Some(recipe)),
+                RecipePatch::Add { id, recipe } => (id, false, Some(recipe)),
+            };
+            if let Some(id) = id {
+                if !crate::recipe_dump::exact_id(id) {
+                    return Err(Error::Id);
+                }
+                if remove {
+                    lines.push(format!("  event.remove({{ id: {} }})", json!(id)));
+                }
+            }
+            if let Some(draft) = draft {
+                let mut line = core_recipe(draft, self.0)?;
+                if let Some(id) = id {
+                    line.push_str(&format!(".id({})", json!(id)));
+                }
+                lines.push(line);
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+}
+pub fn core_fragment(draft: &Draft) -> Result<String, Error> {
+    KubeJsCoreExporter::default().export(&vec![RecipePatch::from_draft(draft)])
+}
+fn core_recipe(draft: &Draft, profile: VersionProfile) -> Result<String, Error> {
+    let args = if draft.kind == Kind::Custom {
+        let value: Value = serde_json::from_str(&draft.custom).map_err(|_| Error::Custom)?;
+        if !value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| valid_id(&crate::recipe_ir::normalize(s)))
+        {
+            return Err(Error::Custom);
+        }
+        // JSON.parse preserves literal keys such as "__proto__" in the template.
+        format!("JSON.parse({})", json!(value.to_string()))
+    } else {
+        let output = draft
+            .output
+            .as_deref()
+            .filter(|id| valid_id(id))
+            .ok_or(Error::Output)?;
+        if !(1..=64).contains(&draft.count) {
+            return Err(Error::Output);
+        }
+        let output = json!(if draft.count == 1 {
+            output.to_owned()
+        } else {
+            format!("{}x {output}", draft.count)
+        });
+        let inputs = draft.inputs();
+        let ingredients: Vec<_> = inputs.iter().filter_map(Option::as_deref).collect();
+        if ingredients.is_empty()
+            || ingredients
+                .iter()
+                .any(|id| !valid_id(id.strip_prefix('#').unwrap_or(id)))
+        {
+            return Err(Error::Ingredient);
+        }
+        match draft.kind {
+            Kind::Shaped => {
+                let (pattern, keys) = shaped(inputs);
+                format!("{output}, {}, {keys}", json!(pattern))
+            }
+            Kind::Shapeless => format!("{output}, {}", json!(ingredients)),
+            Kind::Smithing if ingredients.len() != 3 => return Err(Error::Ingredient),
+            kind if kind.cooking()
+                && (draft.ticks == 0 || !draft.experience.is_finite() || draft.experience < 0.) =>
+            {
+                return Err(Error::Cooking);
+            }
+            _ => {
+                let raw = draft.template_json(profile).ok_or(Error::Unsupported)?;
+                let value: Value = serde_json::from_str(&raw).map_err(|_| Error::Custom)?;
+                return Ok(format!(
+                    "  event.custom(JSON.parse({}))",
+                    json!(value.to_string())
+                ));
+            }
+        }
+    };
+
+    Ok(format!("  event.{}({args})", draft.kind.method()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RecipeExportBackend {
     #[default]
@@ -15,6 +118,20 @@ pub enum RecipeExportBackend {
 }
 use RecipeExportBackend::*;
 impl RecipeExportBackend {
+    pub fn detect_dump(
+        p: VersionProfile,
+        dump: Option<&crate::recipe_dump::Dump>,
+        fallback: Self,
+    ) -> Self {
+        let Some(d) = dump.filter(|d| d.schema_version == 2 && !d.mods.is_empty()) else {
+            return fallback;
+        };
+        Self::detect(
+            p,
+            d.mod_version("kubejs").is_some(),
+            d.mod_version("crafttweaker").is_some(),
+        )
+    }
     pub fn detect(p: VersionProfile, kube: bool, ct: bool) -> Self {
         if !kube && ct {
             return CraftTweaker;
@@ -42,15 +159,76 @@ impl RecipeExportBackend {
         }
     }
     pub fn preview(self, d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
-        let fragment = d.fragment()?;
         if self == CraftTweaker {
             return zen(d, p, id);
         }
         if !p.smithing_template && d.kind == Kind::Smithing {
             return Err(Error::Unsupported);
         }
+        let fragment = KubeJsCoreExporter(p).export(&vec![RecipePatch::from_draft(d)])?;
         Ok(self.wrap(fragment))
     }
+    pub fn entry_fragment(self, e: &CustomRecipeEntry, p: VersionProfile) -> Option<String> {
+        self.render(&[e], p).ok()
+    }
+
+    fn render(self, entries: &[&CustomRecipeEntry], p: VersionProfile) -> Result<String, Error> {
+        if self == CraftTweaker {
+            return entries
+                .iter()
+                .map(|e| match e.kind {
+                    CustomRecipeKind::Remove => remove(
+                        e.remove_filter.as_ref().ok_or(Error::Id)?,
+                        p.format == Format::Ore,
+                    )
+                    .ok_or(Error::Unsupported),
+                    CustomRecipeKind::Add => zen(
+                        &e.payload.as_ref().ok_or(Error::Custom)?.to_draft(),
+                        p,
+                        &e.id,
+                    ),
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(|lines| lines.join("\n"));
+        }
+        let drafts: Vec<_> = entries
+            .iter()
+            .map(|e| e.payload.as_ref().map(RecipePayload::to_draft))
+            .collect();
+        let exporter = KubeJsCoreExporter(p);
+        let mut changes = RecipePatchset::new();
+        let mut lines = Vec::new();
+        for (entry, draft) in entries.iter().zip(&drafts) {
+            match entry.kind {
+                CustomRecipeKind::Remove => changes.push(RecipePatch::Remove {
+                    id: entry
+                        .remove_filter
+                        .as_ref()
+                        .and_then(RemoveFilter::exact_id)
+                        .ok_or(Error::Id)?,
+                }),
+                CustomRecipeKind::Add => {
+                    if let Some(draft) = draft {
+                        changes.push(RecipePatch::from_draft(draft));
+                    } else if !entry.kubejs_fragment.is_empty() {
+                        // Pre-payload projects may contain only a saved script fragment.
+                        if !changes.is_empty() {
+                            lines.push(exporter.export(&changes)?);
+                            changes.clear();
+                        }
+                        lines.push(entry.kubejs_fragment.clone());
+                    } else {
+                        return Err(Error::Custom);
+                    }
+                }
+            }
+        }
+        if !changes.is_empty() {
+            lines.push(exporter.export(&changes)?);
+        }
+        Ok(lines.join("\n"))
+    }
+
     pub fn sync_scripts(
         self,
         root: &Path,
@@ -58,7 +236,7 @@ impl RecipeExportBackend {
         affected: &[String],
         p: VersionProfile,
     ) -> io::Result<Option<(String, config_files::Document)>> {
-        let mut files = BTreeMap::<String, Vec<String>>::new();
+        let mut files = BTreeMap::<String, Vec<&CustomRecipeEntry>>::new();
         let target = |name: &str| -> io::Result<String> {
             if self == CraftTweaker {
                 return Ok("scripts/modklin_recipes.zs".into());
@@ -77,33 +255,21 @@ impl RecipeExportBackend {
             if !e.enabled {
                 continue;
             }
-            let code = match (e.kind, self) {
-                (CustomRecipeKind::Remove, CraftTweaker) => e
-                    .remove_filter
-                    .as_ref()
-                    .and_then(|f| remove(f, p.format == Format::Ore)),
-                (CustomRecipeKind::Add, CraftTweaker) => e
-                    .payload
-                    .as_ref()
-                    .and_then(|x| zen(&x.to_draft(), p, &e.id).ok()),
-                (CustomRecipeKind::Remove, _) => e
-                    .remove_filter
-                    .as_ref()
-                    .and_then(RemoveFilter::to_kubejs_fragment),
-                (CustomRecipeKind::Add, _) => e
-                    .payload
-                    .as_ref()
-                    .map(|x| x.to_draft().fragment().ok())
-                    .unwrap_or_else(|| Some(e.kubejs_fragment.clone())),
-            }
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{} · {}", self.name(), e.id),
-                )
-            })?;
-            list.push(code);
+            list.push(e);
         }
+        // Render every target before touching any project files.
+        let files = files
+            .into_iter()
+            .map(|(path, entries)| {
+                let body = self.render(&entries, p).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{} · {path} · {error:?}", self.name()),
+                    )
+                })?;
+                Ok((path, self.wrap(body)))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let folders: &[&str] = if self == CraftTweaker {
             &["scripts"]
         } else {
@@ -117,8 +283,8 @@ impl RecipeExportBackend {
             }
         }
         let mut last = None;
-        for (path, lines) in files {
-            let text = format!("// Generated by Modklin\n{}\n", self.wrap(lines.join("\n")));
+        for (path, script) in files {
+            let text = format!("// Generated by Modklin\n{}\n", script);
             let doc = config_files::save(root, &path, config_files::read(root, &path).ok(), text)?;
             last = Some((path, doc))
         }
@@ -258,9 +424,65 @@ fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
     Ok(code)
 }
 
+pub fn installed(files: &[crate::project::ProjectFile], id: &str) -> bool {
+    files.iter().any(|file| {
+        file.enabled == Some(true)
+            && file.path.starts_with("mods/")
+            && (file.mods.iter().any(|m| m.id.eq_ignore_ascii_case(id))
+                || file.path.rsplit(['/', '\\']).next().is_some_and(|s| {
+                    let s = s.to_ascii_lowercase();
+                    s.ends_with(".jar")
+                        && (s == format!("{id}.jar")
+                            || id == "crafttweaker" && s.starts_with("crafttweaker2-")
+                            || s.strip_prefix(id)
+                                .and_then(|n| n.strip_prefix('-'))
+                                .is_some_and(|n| {
+                                    n.starts_with(|c: char| c.is_ascii_digit())
+                                        || n.starts_with("forge-")
+                                        || n.starts_with("neoforge-")
+                                        || n.starts_with("fabric-")
+                                }))
+                }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn core_patchset_preserves_exact_ids_and_raw_data() {
+        let recipe=Draft{kind:Kind::Custom,custom:json!({"type":"create:pressing","result":{"id":"demo:out","components":{"demo:data":1}}}).to_string(),..Default::default()};
+        let changes = vec![
+            RecipePatch::Remove { id: "demo:gone" },
+            RecipePatch::Replace {
+                original_id: "demo:path/old",
+                recipe: &recipe,
+            },
+            RecipePatch::Add {
+                id: Some("demo:new"),
+                recipe: &recipe,
+            },
+            RecipePatch::Add {
+                id: None,
+                recipe: &recipe,
+            },
+        ];
+        let body = KubeJsCoreExporter::default().export(&changes).unwrap();
+        let lines = body.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], r#"  event.remove({ id: "demo:gone" })"#);
+        assert_eq!(lines[1], r#"  event.remove({ id: "demo:path/old" })"#);
+        assert!(lines[2].ends_with(r#".id("demo:path/old")"#));
+        assert!(lines[3].ends_with(r#".id("demo:new")"#));
+        assert_eq!(
+            lines[4],
+            format!("  event.custom(JSON.parse({}))", json!(recipe.custom))
+        );
+        assert_eq!(
+            KubeJsCoreExporter::default().export(&vec![RecipePatch::Remove { id: "emi:group" }]),
+            Err(Error::Id)
+        );
+    }
     #[test]
     fn modern_and_legacy_scripts() {
         let mut d = Draft {
@@ -368,26 +590,4 @@ mod tests {
         assert!(js.contains("onEvent('recipes'") && !js.contains("stale"));
         Ok(())
     }
-}
-
-pub fn installed(files: &[crate::project::ProjectFile], id: &str) -> bool {
-    files.iter().any(|file| {
-        file.enabled == Some(true)
-            && file.path.starts_with("mods/")
-            && (file.mods.iter().any(|m| m.id.eq_ignore_ascii_case(id))
-                || file.path.rsplit(['/', '\\']).next().is_some_and(|s| {
-                    let s = s.to_ascii_lowercase();
-                    s.ends_with(".jar")
-                        && (s == format!("{id}.jar")
-                            || id == "crafttweaker" && s.starts_with("crafttweaker2-")
-                            || s.strip_prefix(id)
-                                .and_then(|n| n.strip_prefix('-'))
-                                .is_some_and(|n| {
-                                    n.starts_with(|c: char| c.is_ascii_digit())
-                                        || n.starts_with("forge-")
-                                        || n.starts_with("neoforge-")
-                                        || n.starts_with("fabric-")
-                                }))
-                }))
-    })
 }

@@ -17,7 +17,27 @@ pub struct Category {
     pub recipes: Vec<Recipe>,
 }
 #[derive(Deserialize)]
+pub struct ModInfo {
+    pub id: String,
+    pub version: String,
+}
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    #[default]
+    Legacy,
+    RecipeManager,
+    SyntheticEmi,
+    Datamap,
+    #[serde(other)]
+    Unknown,
+}
+#[derive(Deserialize)]
 pub struct Recipe {
+    #[serde(default)]
+    pub source: Source,
+    pub raw_json: Option<serde_json::Value>,
+    pub raw_json_error: Option<String>,
     pub id: String,
     pub category_id: String,
     #[serde(default)]
@@ -26,14 +46,17 @@ pub struct Recipe {
     pub height: i32,
     pub slots: Vec<Slot>,
 }
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, serde::Serialize, Clone)]
 pub struct Slot {
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
     pub role: String,
     pub kind: String,
+    #[serde(default)]
     pub entries: Vec<String>,
     #[serde(default = "one")]
     pub count: u64,
@@ -44,12 +67,22 @@ fn one<T: From<u8>>() -> T {
     1.into()
 }
 pub struct Dump {
+    pub schema_version: u64,
+    pub mods: Vec<ModInfo>,
     pub game: std::path::PathBuf,
     pub notes: Vec<String>,
     #[allow(dead_code)]
     pub viewer: String,
     pub categories: Vec<Category>,
     pub tags: Tags,
+}
+impl Dump {
+    pub fn mod_version(&self, id: &str) -> Option<&str> {
+        self.mods
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.version.as_str())
+    }
 }
 fn read(path: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
     let file = fs::File::open(path)?;
@@ -111,6 +144,17 @@ fn load_at(game: &Path) -> Result<Dump, String> {
     let root = game.join(".modklin").join("dump");
     let mut budget = 128 * 1024 * 1024;
     let meta: serde_json::Value = parse(&root.join("meta.json"), &mut budget)?;
+    let schema_version = meta
+        .get("schema_version")
+        .map_or(Some(1), |v| v.as_u64())
+        .filter(|v| matches!(v, 1 | 2))
+        .ok_or_else(|| format!("meta.json schema_version = {}", meta["schema_version"]))?;
+    let mods = meta
+        .get("mods")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| format!("meta.json mods — {e}"))?
+        .unwrap_or_default();
     let viewer = meta["viewer"].as_str().unwrap_or("EMI").to_uppercase();
     let mut categories: Vec<Category> = parse(&root.join("categories.json"), &mut budget)?;
     let mut notes = Vec::new();
@@ -152,8 +196,17 @@ fn load_at(game: &Path) -> Result<Dump, String> {
         }
         .map_err(|e| format!("{} — {e}", path.display()))?;
         for mut r in recipes {
+            if schema_version == 2 && r.source == Source::Legacy {
+                r.source = Source::Unknown;
+            }
             if let Some(&i) = index.get(&r.category_id) {
                 for s in &mut r.slots {
+                    if s.fluid()
+                        && let Some(amount) =
+                            s.extra.get("amount").and_then(serde_json::Value::as_u64)
+                    {
+                        s.count = amount;
+                    }
                     s.chance = s.chance.clamp(0., 1.);
                 }
                 // EMI Loot reports negative heights for empty drops. Keep the visible slot bounds.
@@ -177,6 +230,8 @@ fn load_at(game: &Path) -> Result<Dump, String> {
         ));
     }
     Ok(Dump {
+        schema_version,
+        mods,
         game: game.to_owned(),
         notes,
         viewer,
@@ -239,6 +294,9 @@ fn png(file: &Path, max: u32) -> Option<crate::recipe_assets::Icon> {
     })
 }
 impl Slot {
+    pub fn fluid(&self) -> bool {
+        matches!(self.kind.as_str(), "fluid" | "fluid_tag")
+    }
     pub fn output(&self) -> bool {
         self.role == "output"
     }
@@ -303,6 +361,7 @@ pub fn normalize_crafting_slots(category: &str, slots: Vec<Slot>) -> Vec<Slot> {
                 normalized.push(inputs.remove(pos));
             } else {
                 normalized.push(Slot {
+                    extra: Default::default(),
                     x: gx,
                     y: gy,
                     width: 18,
@@ -335,73 +394,6 @@ pub fn empty_slots(category: &str, source: &[Slot]) -> Vec<Slot> {
 
 // EMI describes the layout, not the serializer. Only patch fields that were
 // changed in the card, keeping conditions, fluid tags and mod-specific data.
-pub fn patch_original(raw: &str, original: &[Slot], edited: &[Slot]) -> Option<String> {
-    use crate::recipes::{
-        parse_machine_template, set_machine_slot_chance, set_machine_slot_count,
-        set_machine_slot_id,
-    };
-    let mut json: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let template = parse_machine_template(&json)?;
-    if original.len() != edited.len() {
-        return None;
-    }
-    for output in [false, true] {
-        let fields = if output {
-            &template.results
-        } else {
-            &template.ingredients
-        };
-        let pairs: Vec<_> = original
-            .iter()
-            .zip(edited)
-            .filter(|(s, _)| s.role == if output { "output" } else { "input" })
-            .collect();
-        for (index, &(before, after)) in pairs.iter().enumerate() {
-            if before.entries == after.entries
-                && before.count == after.count
-                && before.chance == after.chance
-            {
-                continue;
-            }
-            // Viewer-only auxiliary slots and reordered arrays must never shift an edit.
-            let field = fields.get(index)?;
-            let fluid_tag = before.kind == "fluid"
-                && field.id_key == "tag"
-                && field.count == Some(before.count)
-                && pairs.iter().filter(|(s, _)| s.kind == "fluid").count() == 1
-                && fields
-                    .iter()
-                    .filter(|f| f.count == Some(before.count) && f.id_key == "tag")
-                    .count()
-                    == 1;
-            if !before.entries.contains(&field.id) && !fluid_tag {
-                return None;
-            }
-            if before.entries != after.entries {
-                let id = after.entries.first()?;
-                if before.kind == "fluid"
-                    || (field.id_key == "id" && id.starts_with('#'))
-                    || !set_machine_slot_id(&mut json, field, id)
-                {
-                    return None;
-                }
-            }
-            if before.count != after.count
-                && (!field.supports_count || !set_machine_slot_count(&mut json, field, after.count))
-            {
-                return None;
-            }
-            if before.chance != after.chance
-                && (!field.supports_chance
-                    || !set_machine_slot_chance(&mut json, field, after.chance))
-            {
-                return None;
-            }
-        }
-    }
-    serde_json::to_string_pretty(&json).ok()
-}
-
 pub fn new_draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
     let mut recipe = draft(category, slots, modern);
     if recipe.kind == Kind::Custom
@@ -444,7 +436,7 @@ pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
         let Some(id) = s.entries.first() else {
             continue;
         };
-        let mut value = if s.kind == "fluid" {
+        let mut value = if s.fluid() {
             json!({"fluid":id,"amount":s.count})
         } else if s.output() {
             if modern {
@@ -467,7 +459,7 @@ pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
             }
             results.push(value);
         } else if s.role == "input" {
-            if s.count > 1 && s.kind != "fluid" {
+            if s.count > 1 && !s.fluid() {
                 value["count"] = json!(s.count)
             }
             let index = if kind == Kind::Shaped {
@@ -517,6 +509,7 @@ pub fn static_recipe(
             _ => vec![value.label()],
         };
         slots.push(Slot {
+            extra: Default::default(),
             x: (x * 18 + if output { 72 } else { 0 }) as i32,
             y: (y * 18) as i32,
             width: 18,
@@ -547,6 +540,9 @@ pub fn static_recipe(
     }
     let height = slots.iter().map(|s| s.y + 18).max().unwrap_or(54);
     category.recipes.push(Recipe {
+        source: Source::Legacy,
+        raw_json: None,
+        raw_json_error: None,
         id: ir.id.clone(),
         category_id: category.id.clone(),
         width: 126,
@@ -557,6 +553,8 @@ pub fn static_recipe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipe_patch::patch_original;
+    use serde_json::Value;
     #[test]
     fn separate_item_and_fluid_icons() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -593,8 +591,10 @@ mod tests {
         let mut edited = slots.clone();
         edited[1].entries = vec!["demo:other".into()];
         let read = |s: &[Slot]| {
-            serde_json::from_str::<serde_json::Value>(&patch_original(raw, &slots, s).unwrap())
-                .unwrap()
+            serde_json::from_str::<serde_json::Value>(
+                &patch_original(&serde_json::from_str(raw).unwrap(), &slots, s, None).unwrap(),
+            )
+            .unwrap()
         };
         let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
         expected["results"][0]["id"] = json!("demo:other");
@@ -603,7 +603,85 @@ mod tests {
         expected["ingredients"][0]["amount"] = json!(900);
         assert_eq!(read(&edited), expected);
         edited[1].entries.clear();
-        assert!(patch_original(raw, &slots, &edited).is_none());
+        assert!(
+            patch_original(&serde_json::from_str(raw).unwrap(), &slots, &edited, None).is_none()
+        );
+    }
+    #[test]
+    fn v2_metadata_and_universal_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path()).unwrap();
+        let root = dir.path().join(".modklin/dump");
+        fs::write(
+            root.join("meta.json"),
+            json!({"schema_version":2,"mods":[{"id":"kubejs","version":"7"}]}).to_string(),
+        )
+        .unwrap();
+        let slots=["item","item_tag","fluid","fluid_tag","other"].map(|kind|json!({"x":0,"y":0,"width":18,"height":18,"role":"input","kind":kind,"entries":["demo:x"],"amount":250,"raw_type":"demo:type","variants":[{"components":{"demo:foo":42}}]}));
+        let raw = json!({"type":"demo:mill","loops":2});
+        fs::write(root.join("recipes.json"),json!([
+            {"id":"demo:r","category_id":"demo:drops","source":"recipe_manager","slots":slots,"raw_json":raw},
+            {"id":"demo:s","category_id":"demo:drops","source":"synthetic_emi","slots":[],"raw_json_error":"codec"},
+            {"id":"demo:d","category_id":"demo:drops","source":"datamap","slots":[]}
+        ]).to_string()).unwrap();
+        let dump = load(dir.path()).unwrap();
+        assert_eq!(dump.schema_version, 2);
+        assert_eq!(dump.mods[0].id, "kubejs");
+        assert_eq!(dump.mods[0].version, "7");
+        let recipes = &dump.categories[0].recipes;
+        assert_eq!(recipes[0].source, Source::RecipeManager);
+        assert_eq!(recipes[0].raw_json.as_ref(), Some(&raw));
+        assert_eq!(recipes[1].source, Source::SyntheticEmi);
+        assert_eq!(recipes[1].raw_json_error.as_deref(), Some("codec"));
+        assert_eq!(recipes[2].source, Source::Datamap);
+        for (s, original) in recipes[0].slots.iter().zip(slots) {
+            let serialized = json!(s);
+            for (key, value) in original.as_object().unwrap() {
+                assert_eq!(serialized[key], *value)
+            }
+        }
+    }
+
+    #[test]
+    fn patch_components_chance_and_unknown_fields() {
+        let mut raw = json!({"type":"create:mixing","loops":5,"processing_time":60,"heat_requirement":"heated","ingredients":[{"item":"demo:a","extra":3}],"results":[{"item":{"id":"demo:x","count":1,"components":{"demo:data":[1,2]}},"chance":0.4}]});
+        let slots:Vec<Slot>=serde_json::from_value(json!([
+        {"x":0,"y":0,"width":18,"height":18,"role":"input","kind":"item","entries":["demo:a"]},
+        {"x":72,"y":0,"width":18,"height":18,"role":"output","kind":"item","entries":["demo:x"],"chance":0.4}])).unwrap();
+        let mut edited = slots.clone();
+        edited[0].entries = vec!["demo:b".into()];
+        edited[1].count = 3;
+        edited[1].chance = 0.8;
+        let result = patch_original(&raw, &slots, &edited, None).unwrap();
+        raw["ingredients"][0]["item"] = json!("demo:b");
+        raw["results"][0]["item"]["count"] = json!(3);
+        raw["results"][0]["chance"] = json!(0.8);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), raw);
+    }
+
+    #[test]
+    fn shared_key_splits_and_shapeless_preserves_components() {
+        let raw = json!({"type":"minecraft:crafting_shaped","pattern":["AA"],"key":{"A":{"item":"demo:a","extra":7}},"category":"misc","result":{"id":"demo:x","components":{"demo:data":true}}});
+        let slots=normalize_crafting_slots("minecraft:crafting",serde_json::from_value(json!([{"x":0,"y":0,"width":18,"height":18,"role":"input","kind":"item","entries":["demo:a"]},{"x":18,"y":0,"width":18,"height":18,"role":"input","kind":"item","entries":["demo:a"]}])).unwrap());
+        let mut edited = slots.clone();
+        edited[1].entries = vec!["demo:b".into()];
+        let patch = |mode| {
+            serde_json::from_str::<Value>(
+                &patch_original(&raw, &slots, &edited, Some(mode)).unwrap(),
+            )
+            .unwrap()
+        };
+        let shaped = patch(Kind::Shaped);
+        assert_eq!(shaped["pattern"], json!(["AB"]));
+        assert_eq!(shaped["key"]["A"], raw["key"]["A"]);
+        let shapeless = patch(Kind::Shapeless);
+        assert_eq!(
+            shapeless["ingredients"][1],
+            json!({"item":"demo:b","extra":7})
+        );
+        assert_eq!(shapeless["result"], raw["result"]);
+        assert_eq!(shapeless["category"], "misc");
+        assert!(shapeless.get("pattern").is_none());
     }
     fn fixture(game: &Path) -> std::io::Result<()> {
         let root = game.join(".modklin").join("dump");
