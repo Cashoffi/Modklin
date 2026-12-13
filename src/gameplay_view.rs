@@ -1,4 +1,5 @@
 use crate::{
+    custom_content_view::{self, CustomContentView},
     design,
     gameplay::{self, Feature, Requirement, ScanResult, Section},
     locale::Text,
@@ -31,6 +32,8 @@ pub struct GameplayView {
     tooltips: TooltipView,
     trades_open: bool,
     trades: TradeView,
+    custom_open: bool,
+    custom: CustomContentView,
 }
 
 impl GameplayView {
@@ -42,6 +45,7 @@ impl GameplayView {
         self.loot_tables.invalidate();
         self.tooltips.invalidate();
         self.trades.invalidate();
+        self.custom.invalidate();
     }
 
     fn poll(&mut self) {
@@ -207,6 +211,13 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.custom_open {
+            match self.custom.show(ui.ctx(), t, project) {
+                Some(custom_content_view::Action::Close) => self.custom_open = false,
+                Some(custom_content_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -336,6 +347,9 @@ impl GameplayView {
                 self.selected = None;
             } else if feature == Feature::VillagerTrades {
                 self.trades_open = true;
+                self.selected = None;
+            } else if feature == Feature::CustomContent {
+                self.custom_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };

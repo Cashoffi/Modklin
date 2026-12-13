@@ -4,6 +4,8 @@ mod bulk;
 mod config_editor;
 mod config_files;
 mod config_text;
+mod custom_content;
+mod custom_content_view;
 mod design;
 mod diagnostics;
 mod fabric;
