@@ -33,6 +33,7 @@ pub struct Machines {
 
 const MAX_JSON: u64 = 128 * 1024;
 const MAX_PNG: u64 = 1024 * 1024;
+const MAX_LOGO_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Source {
@@ -176,22 +177,34 @@ impl Source {
     }
 
     pub fn icons(&self, requests: Vec<(String, String)>) -> Vec<(String, Option<Icon>)> {
+        let mut results = Vec::new();
+        self.stream_icons(requests, |result| {
+            results.push(result);
+            true
+        });
+        results
+    }
+
+    pub fn stream_icons(
+        &self,
+        requests: Vec<(String, String)>,
+        mut publish: impl FnMut((String, Option<Icon>)) -> bool,
+    ) {
         let mut assets = Assets {
             source: self,
             opened: HashMap::new(),
         };
-        requests
-            .into_iter()
-            .map(|(id, source)| {
-                let preferred = if source.starts_with("kubejs/") {
-                    "kubejs/"
-                } else {
-                    &source
-                };
-                let picture = icon(&mut assets, preferred, &id);
-                (id, picture)
-            })
-            .collect()
+        for (id, source) in requests {
+            let preferred = if source.starts_with("kubejs/") {
+                "kubejs/"
+            } else {
+                &source
+            };
+            let picture = icon(&mut assets, preferred, &id);
+            if !publish((id, picture)) {
+                break;
+            }
+        }
     }
 
     pub fn recipe(&self, source: &str, id: &str) -> io::Result<String> {
@@ -297,7 +310,39 @@ fn texture_paths(
         .as_ref()
         .and_then(|v| v.get("model")?.get("model")?.as_str())
         .and_then(|value| model_path(value, namespace));
-    let mut model = model.or_else(|| Some((namespace.into(), format!("item/{name}"))));
+    fn first_model(value: &Value) -> Option<&str> {
+        match value {
+            Value::Object(object) => object
+                .get("model")
+                .and_then(Value::as_str)
+                .or_else(|| object.values().find_map(first_model)),
+            Value::Array(values) => values.iter().find_map(first_model),
+            _ => None,
+        }
+    }
+    let mut model = model.or_else(|| {
+        let path = format!("item/{name}");
+        if files
+            .json(
+                preferred,
+                namespace,
+                &format!("assets/{namespace}/models/{path}.json"),
+            )
+            .is_some()
+        {
+            return Some((namespace.into(), path));
+        }
+        files
+            .json(
+                preferred,
+                namespace,
+                &format!("assets/{namespace}/blockstates/{name}.json"),
+            )
+            .as_ref()
+            .and_then(first_model)
+            .and_then(|value| model_path(value, namespace))
+            .or_else(|| Some((namespace.into(), format!("block/{name}"))))
+    });
     let mut textures = BTreeMap::new();
     for depth in 0..8 {
         let Some((ns, path)) = model else {
@@ -372,36 +417,181 @@ fn icon(files: &mut Assets<'_>, preferred: &str, id: &str) -> Option<Icon> {
         ) else {
             continue;
         };
-        let mut decoder =
-            image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
-        let mut limits = image::Limits::default();
+        if let Some(icon) = decode_icon(bytes, true) {
+            return Some(icon);
+        }
+    }
+    None
+}
+
+pub fn mod_logo(root: &Path, path: &str) -> Option<Icon> {
+    let mut files = Files::Jar(open_mod(root, path).ok()?);
+    for metadata in [
+        "fabric.mod.json",
+        "quilt.mod.json",
+        "META-INF/neoforge.mods.toml",
+        "META-INF/mods.toml",
+    ] {
+        let Ok(bytes) = files.bytes(metadata, MAX_JSON) else {
+            continue;
+        };
+        let logo = if metadata.ends_with(".toml") {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|raw| {
+                    toml::from_str::<toml::Table>(raw.trim_start_matches('\u{feff}')).ok()
+                })
+                .and_then(|value| {
+                    value
+                        .get("logoFile")
+                        .and_then(toml::Value::as_str)
+                        .or_else(|| {
+                            value
+                                .get("mods")?
+                                .as_array()?
+                                .first()?
+                                .get("logoFile")?
+                                .as_str()
+                        })
+                        .map(str::to_owned)
+                })
+        } else {
+            serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|value| {
+                    let icon = value
+                        .get("icon")
+                        .or_else(|| value.pointer("/quilt_loader/metadata/icon"))?;
+                    icon.as_str()
+                        .or_else(|| {
+                            icon.as_object()?
+                                .iter()
+                                .filter_map(|(size, path)| {
+                                    Some((size.parse::<u32>().ok()?.abs_diff(32), path.as_str()?))
+                                })
+                                .min_by_key(|(distance, _)| *distance)
+                                .map(|(_, path)| path)
+                        })
+                        .map(str::to_owned)
+                })
+        };
+        if let Some(logo) = logo
+            && let Ok(bytes) = files.bytes(logo.trim_start_matches('/'), MAX_LOGO_BYTES)
+            && let Some(icon) = decode_icon(bytes, false)
+        {
+            return Some(icon);
+        }
+    }
+    let Files::Jar(archive) = &files else {
+        return None;
+    };
+    let jar_name = path
+        .rsplit('/')
+        .next()?
+        .trim_end_matches(".disabled")
+        .trim_end_matches(".jar");
+    let mut candidates: Vec<_> = archive
+        .file_names()
+        .filter_map(|path| {
+            let name = path.rsplit('/').next()?;
+            let stem = name.strip_suffix(".png")?;
+            let named_after_mod = !path.contains('/')
+                && jar_name
+                    .strip_prefix(stem)
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'));
+            let conventional = named_after_mod
+                || matches!(stem, "icon" | "logo" | "mod_icon" | "mod_logo")
+                || stem.starts_with("logo_")
+                || stem.ends_with("_logo");
+            if !conventional {
+                return None;
+            }
+            let depth = path.matches('/').count();
+            (depth == 0
+                || path.starts_with("assets/")
+                    && (depth == 2 || depth == 3 && path.contains("/textures/")))
+            .then_some((depth, path.to_owned()))
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates
+        .into_iter()
+        .take(8)
+        .find_map(|(_, path)| decode_icon(files.bytes(&path, MAX_LOGO_BYTES).ok()?, false))
+}
+
+fn decode_icon(bytes: Vec<u8>, animated: bool) -> Option<Icon> {
+    let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    if animated {
         limits.max_image_width = Some(512);
         limits.max_image_height = Some(1024);
         limits.max_alloc = Some(8 * 1024 * 1024);
-        decoder.limits(limits);
-        let Ok(mut image) = decoder.decode() else {
-            continue;
-        };
-        let (width, height) = (image.width(), image.height());
-        if width > 0 && height > width && height % width == 0 {
-            image = image.crop_imm(0, 0, width, width);
-        }
-        let image = image
-            .resize(40, 40, image::imageops::FilterType::Nearest)
-            .into_rgba8();
-        return Some(Icon {
-            width: image.width() as usize,
-            height: image.height() as usize,
-            rgba: image.into_raw(),
-        });
+    } else {
+        limits.max_image_width = Some(2048);
+        limits.max_image_height = Some(2048);
+        limits.max_alloc = Some(48 * 1024 * 1024);
     }
-    None
+    decoder.limits(limits);
+    let mut image = decoder.decode().ok()?;
+    let (width, height) = (image.width(), image.height());
+    if animated && width > 0 && height > width && height % width == 0 {
+        image = image.crop_imm(0, 0, width, width);
+    }
+    let image = if animated {
+        image.resize(40, 40, image::imageops::FilterType::Nearest)
+    } else {
+        image.thumbnail(40, 40)
+    }
+    .into_rgba8();
+    Some(Icon {
+        width: image.width() as usize,
+        height: image.height() as usize,
+        rgba: image.into_raw(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn loads_large_embedded_mod_logos_without_relaxing_recipe_texture_limits() -> io::Result<()> {
+        use image::ImageEncoder;
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::create_dir(root.join("mods"))?;
+        let options = zip::write::SimpleFileOptions::default();
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &vec![255; 1280 * 1280 * 4],
+                1280,
+                1280,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        assert!(decode_icon(bytes.clone(), true).is_none());
+        for (jar, entry) in [
+            ("declared.jar", "branding.png"),
+            ("discovered.jar", "assets/example/icon.png"),
+        ] {
+            let path = format!("mods/{jar}");
+            let mut archive = zip::ZipWriter::new(File::create(root.join(&path))?);
+            if jar == "declared.jar" {
+                archive.start_file("META-INF/neoforge.mods.toml", options)?;
+                archive.write_all(b"logoFile = 'branding.png'\n[[mods]]\nmodId = 'example'\n")?;
+            }
+            archive.start_file(entry, options)?;
+            archive.write_all(&bytes)?;
+            archive.finish()?;
+            let logo =
+                mod_logo(root, &path).unwrap_or_else(|| panic!("missing large logo in {jar}"));
+            assert_eq!((logo.width, logo.height), (40, 40));
+        }
+        Ok(())
+    }
     #[test]
     fn groups_machine_types_from_recipe_json_across_sources() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -471,10 +661,14 @@ mod tests {
         let options = zip::write::SimpleFileOptions::default();
         zip.start_file("assets/demo/models/item/hammer.json", options)?;
         zip.write_all(br#"{"textures":{"0":"palette:item/blue_hammer"}}"#)?;
+        zip.start_file("assets/demo/blockstates/anvil.json", options)?;
+        zip.write_all(br#"{"variants":{"":{"model":"demo:item/hammer"}}}"#)?;
         zip.start_file("data/demo/recipe/hammer.json", options)?;
         zip.write_all(br#"{"type":"minecraft:crafting_shapeless"}"#)?;
         zip.finish()?;
         let mut zip = zip::ZipWriter::new(File::create(root.join("mods/palette.jar"))?);
+        zip.start_file("fabric.mod.json", options)?;
+        zip.write_all(br#"{"icon":{"32":"assets/palette/textures/item/blue_hammer.png"}}"#)?;
         zip.start_file("assets/palette/textures/item/blue_hammer.png", options)?;
         use image::ImageEncoder;
         let mut bytes = Vec::new();
@@ -497,9 +691,15 @@ mod tests {
         let icons = source.icons(vec![
             ("demo:hammer".into(), "mods/example.jar".into()),
             ("demo:missing".into(), "mods/example.jar".into()),
+            ("demo:anvil".into(), "mods/example.jar".into()),
         ]);
         assert_eq!(&icons[0].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
         assert!(icons[1].1.is_none());
+        assert_eq!(&icons[2].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
+        assert_eq!(
+            &mod_logo(root, "mods/palette.jar").unwrap().rgba[..4],
+            &[3, 7, 229, 255]
+        );
         assert!(
             source
                 .recipe("mods/example.jar", "demo:hammer")?

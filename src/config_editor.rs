@@ -922,8 +922,8 @@ impl ConfigEditor {
             };
             let ctx = ui.ctx().clone();
             let area = ctx.content_rect();
-            let width = (area.width() - 32.).min(880.);
-            let height = (area.height() - 36.).min(760.);
+            let width = (area.width() * 0.94).min(1440.);
+            let height = (area.height() * 0.90).min(920.);
             let frame = Frame::popup(&ctx.style())
                 .inner_margin(16)
                 .corner_radius(10);
@@ -1292,7 +1292,12 @@ mod tests {
         let project = crate::project::open(root.into())?;
         for language in [Language::Russian, Language::English] {
             let text = language.text();
-            for (size, dark) in [(vec2(760., 460.), true), (vec2(1200., 740.), false)] {
+            for (size, dark) in [
+                (vec2(760., 460.), true),
+                (vec2(1200., 740.), false),
+                (vec2(1920., 1080.), true),
+                (vec2(2560., 1440.), true),
+            ] {
                 let context = Context::default();
                 crate::design::apply_theme(&context, dark);
                 let mut editor = ConfigEditor::default();

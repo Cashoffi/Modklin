@@ -1,5 +1,6 @@
 use crate::prism::{Action, Edit};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{self, *};
 
@@ -17,6 +18,9 @@ pub struct Workspace {
     selected: Option<String>,
     checked: HashSet<String>,
     bar: crate::bulk::Bar,
+    logos: HashMap<String, Option<TextureHandle>>,
+    missing_mod_logo: Option<TextureHandle>,
+    logo_job: Option<Receiver<(String, Option<crate::recipe_assets::Icon>)>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -48,6 +52,8 @@ enum Sort {
 
 impl Workspace {
     pub fn refresh(&mut self, project: &Project, edited: bool) {
+        self.logo_job = None;
+        self.logos.clear();
         self.bar.cancel_confirmation();
         if edited {
             self.checked.clear();
@@ -55,6 +61,73 @@ impl Workspace {
             let paths: HashSet<_> = project.files.iter().map(|f| f.path.as_str()).collect();
             self.checked.retain(|p| paths.contains(p.as_str()));
         }
+    }
+
+    fn update_logos(&mut self, ctx: &Context, project: &Project) {
+        self.missing_mod_logo.get_or_insert_with(|| {
+            let icon = crate::app_icon();
+            ctx.load_texture(
+                "Modklin mod logo placeholder",
+                ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                ),
+                TextureOptions::LINEAR,
+            )
+        });
+        if let Some(job) = &self.logo_job {
+            loop {
+                match job.try_recv() {
+                    Ok((path, icon)) => {
+                        self.logos.insert(
+                            path.clone(),
+                            icon.map(|icon| {
+                                ctx.load_texture(
+                                    path,
+                                    ColorImage::from_rgba_unmultiplied(
+                                        [icon.width, icon.height],
+                                        &icon.rgba,
+                                    ),
+                                    TextureOptions::LINEAR,
+                                )
+                            }),
+                        );
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            self.logo_job = None;
+        }
+        let root = project.prism_game.as_ref().unwrap_or(&project.source);
+        if root
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mrpack"))
+        {
+            return;
+        }
+        let paths: Vec<_> = project
+            .files
+            .iter()
+            .filter(|file| file.path.starts_with("mods/") && !self.logos.contains_key(&file.path))
+            .map(|file| file.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let root = root.clone();
+        let ctx = ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.logo_job = Some(receiver);
+        std::thread::spawn(move || {
+            for path in paths {
+                let icon = crate::recipe_assets::mod_logo(&root, &path);
+                if sender.send((path, icon)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
     }
 
     pub fn show(
@@ -101,6 +174,7 @@ impl Workspace {
             return None;
         }
 
+        self.update_logos(ui.ctx(), project);
         let anchor = ui.max_rect().center_bottom() - vec2(0., 4.);
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             self.checked.clear();
@@ -382,13 +456,35 @@ impl Workspace {
         }
         let tile = Rect::from_center_size(col(1).left_center() + vec2(14., 0.), Vec2::splat(28.));
         p.rect_filled(tile, 6, v.faint_bg_color);
-        p.text(
-            tile.center(),
-            Align2::CENTER_CENTER,
-            file.name().chars().next().unwrap_or('?'),
-            FontId::proportional(18.),
-            fg,
-        );
+        let texture = self
+            .logos
+            .get(&file.path)
+            .and_then(Option::as_ref)
+            .or_else(|| {
+                if file.path.starts_with("mods/") {
+                    self.missing_mod_logo.as_ref()
+                } else {
+                    None
+                }
+            });
+        if let Some(texture) = texture {
+            let size = texture.size_vec2();
+            let rect = Rect::from_center_size(tile.center(), size * (24. / size.x.max(size.y)));
+            p.image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        } else {
+            p.text(
+                tile.center(),
+                Align2::CENTER_CENTER,
+                file.name().chars().next().unwrap_or('?'),
+                FontId::proportional(18.),
+                fg,
+            );
+        }
         cell(ui, col(2), file.name(), 14., fg);
         cell(ui, col(3), file.version().unwrap_or("—"), 14., fg);
         cell(ui, col(4), file.catalog.unwrap_or("—"), 13., muted);

@@ -9,7 +9,7 @@ use eframe::egui::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-type Icons = Vec<(String, Option<Icon>)>;
+type Icons = (String, Option<Icon>);
 type ImportedRecipe = std::io::Result<(String, String, bool)>;
 
 pub enum Action {
@@ -28,6 +28,8 @@ pub struct RecipeView {
     draft: Draft,
     query: String,
     existing: bool,
+    item_page: usize,
+    item_filter: usize,
     held: Option<String>,
     manual: String,
     filename: String,
@@ -51,6 +53,8 @@ impl Default for RecipeView {
             draft: Draft::default(),
             query: String::new(),
             existing: false,
+            item_page: 0,
+            item_filter: 0,
             held: None,
             manual: String::new(),
             filename: "modklin-recipes.js".into(),
@@ -81,6 +85,19 @@ fn label(t: &Text, kind: Kind) -> &str {
         Kind::Stonecutting => t.recipe_stonecutting,
         Kind::Smithing => t.recipe_smithing,
         Kind::Custom => t.recipe_machine,
+    }
+}
+
+fn category_item<'a>(kind: Kind) -> &'a str {
+    match kind {
+        Kind::Shaped | Kind::Shapeless => "minecraft:crafting_table",
+        Kind::Smelting => "minecraft:furnace",
+        Kind::Blasting => "minecraft:blast_furnace",
+        Kind::Smoking => "minecraft:smoker",
+        Kind::Campfire => "minecraft:campfire",
+        Kind::Stonecutting => "minecraft:stonecutter",
+        Kind::Smithing => "minecraft:smithing_table",
+        Kind::Custom => "create:cogwheel",
     }
 }
 
@@ -141,20 +158,20 @@ fn texture_slot(
         WidgetInfo::labeled(WidgetType::Button, true, slot.as_deref().unwrap_or(role))
     });
     let fill = if response.hovered() || response.has_focus() {
-        Color32::from_rgb(143, 141, 156)
+        Color32::from_gray(40)
     } else {
-        Color32::from_rgb(105, 106, 119)
+        Color32::from_gray(24)
     };
     let painter = ui.painter();
     bevel(
         painter,
         rect,
         fill,
-        Color32::from_rgb(66, 65, 77),
-        Color32::from_rgb(228, 225, 222),
+        Color32::from_gray(14),
+        Color32::from_gray(48),
         2.,
     );
-    if response.has_focus() {
+    if response.has_focus() || response.hovered() {
         painter.rect_stroke(
             rect,
             0,
@@ -362,6 +379,8 @@ fn machine_row(
 
 impl RecipeView {
     pub fn reset_catalog(&mut self) {
+        self.icons = None;
+        self.textures.clear();
         self.machines = None;
         self.machine_scan = None;
     }
@@ -380,29 +399,23 @@ impl RecipeView {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        if let Some(receiver) = &self.icons {
+        while let Some(receiver) = &self.icons {
             match receiver.try_recv() {
-                Ok(images) => {
-                    self.icons = None;
-                    if self.textures.len() + images.len() > 768 {
-                        self.textures.clear();
-                    }
-                    for (id, icon) in images {
-                        let texture = icon.map(|icon| {
-                            ctx.load_texture(
-                                format!("modklin recipe {id}"),
-                                ColorImage::from_rgba_unmultiplied(
-                                    [icon.width, icon.height],
-                                    &icon.rgba,
-                                ),
-                                TextureOptions::NEAREST,
-                            )
-                        });
-                        self.textures.insert(id, texture);
-                    }
+                Ok((id, icon)) => {
+                    let texture = icon.map(|icon| {
+                        ctx.load_texture(
+                            format!("modklin recipe {id}"),
+                            ColorImage::from_rgba_unmultiplied(
+                                [icon.width, icon.height],
+                                &icon.rgba,
+                            ),
+                            TextureOptions::NEAREST,
+                        )
+                    });
+                    self.textures.insert(id, texture);
                 }
                 Err(TryRecvError::Disconnected) => self.icons = None,
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => break,
             }
         }
         if let Some(receiver) = &self.importing {
@@ -458,43 +471,49 @@ impl RecipeView {
             return;
         }
         let mut seen = HashSet::new();
+        let wanted: HashSet<_> = visible.iter().map(|entry| entry.id.as_str()).collect();
         let requests: Vec<_> = visible
             .into_iter()
             .filter(|entry| {
                 !self.textures.contains_key(&entry.id) && seen.insert(entry.id.as_str())
             })
-            .take(32)
+            .take(160)
             .map(|entry| (entry.id.clone(), entry.source.to_string()))
             .collect();
         if requests.is_empty() {
             return;
+        }
+        if self.textures.len() + requests.len() > 1024 {
+            self.textures.retain(|id, _| wanted.contains(id.as_str()));
         }
         let ctx = ctx.clone();
         let assets = assets.clone();
         let (sender, receiver) = mpsc::channel();
         self.icons = Some(receiver);
         std::thread::spawn(move || {
-            let _ = sender.send(assets.icons(requests));
+            assets.stream_icons(requests, |result| {
+                if sender.send(result).is_err() {
+                    return false;
+                }
+                ctx.request_repaint();
+                true
+            });
             ctx.request_repaint();
         });
     }
 
     fn slots(&mut self, ui: &mut Ui, t: &Text) {
         let kind = self.draft.kind;
-        let (board, _) =
-            ui.allocate_exact_size(vec2(ui.available_width().min(434.), 222.), Sense::hover());
+        let (board, _) = ui.allocate_exact_size(vec2(ui.available_width(), 302.), Sense::hover());
         let painter = ui.painter().clone();
-        let base = Color32::from_rgb(200, 197, 196);
-        let ink = Color32::from_rgb(52, 49, 61);
-        bevel(
-            &painter,
+        let ink = Color32::from_gray(236);
+        painter.rect_filled(board, 10, Color32::from_gray(34));
+        painter.rect_stroke(
             board,
-            base,
-            Color32::from_rgb(242, 238, 233),
-            Color32::from_rgb(116, 109, 119),
-            4.,
+            10,
+            Stroke::new(1_f32, Color32::from_white_alpha(20)),
+            StrokeKind::Inside,
         );
-        painter.rect_stroke(board, 1, Stroke::new(1_f32, ink), StrokeKind::Inside);
         painter.text(
             board.left_top() + vec2(18., 15.),
             Align2::LEFT_TOP,
@@ -503,10 +522,10 @@ impl RecipeView {
             ink,
         );
 
-        let tile = 46.;
-        let first = board.left_top() + vec2(22., 52.);
-        let y = board.top() + 125.;
-        let result = Rect::from_center_size(pos2(board.right() - 54., y), Vec2::splat(61.));
+        let tile = ((board.width() - 172.) / 3. - 6.).clamp(34., 64.);
+        let first = board.left_top() + vec2(24., 58.);
+        let y = board.top() + 158.;
+        let result = Rect::from_center_size(pos2(board.right() - 60., y), Vec2::splat(72.));
         let end = if matches!(kind, Kind::Shaped | Kind::Shapeless | Kind::Smithing) {
             first.x + 3. * tile + 8.
         } else {
@@ -534,8 +553,8 @@ impl RecipeView {
             for (index, slot) in self.draft.ingredients.iter_mut().enumerate() {
                 let at = first
                     + vec2(
-                        (index % 3) as f32 * (tile + 4.),
-                        (index / 3) as f32 * (tile + 4.),
+                        (index % 3) as f32 * (tile + 6.),
+                        (index / 3) as f32 * (tile + 6.),
                     );
                 texture_slot(
                     ui,
@@ -552,7 +571,7 @@ impl RecipeView {
                 .into_iter()
                 .enumerate()
             {
-                let at = pos2(first.x + index as f32 * (tile + 4.), y - tile * 0.5);
+                let at = pos2(first.x + index as f32 * (tile + 6.), y - tile * 0.5);
                 let rect = Rect::from_min_size(at, Vec2::splat(tile));
                 texture_slot(
                     ui,
@@ -674,11 +693,36 @@ impl RecipeView {
             ui.selectable_value(&mut self.existing, true, t.recipe_existing);
         });
         if let Some(registry) = registry {
-            ui.add(
+            let search = ui.add(
                 TextEdit::singleline(&mut self.query)
                     .hint_text(t.recipe_search_name)
                     .desired_width(ui.available_width()),
             );
+            if search.changed() {
+                self.item_page = 0;
+                self.icons = None;
+            }
+            if !self.existing {
+                ui.horizontal_wrapped(|ui| {
+                    for (index, label) in [
+                        t.recipe_filter_all,
+                        t.recipe_filter_blocks,
+                        t.registry_item,
+                        t.recipe_filter_mods,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if ui
+                            .selectable_value(&mut self.item_filter, index, label)
+                            .changed()
+                        {
+                            self.item_page = 0;
+                            self.icons = None;
+                        }
+                    }
+                });
+            }
             if !self.existing {
                 self.in_hand_bar(ui, t, Some(registry));
                 ui.horizontal(|ui| {
@@ -707,6 +751,15 @@ impl RecipeView {
                 ui.colored_label(ui.visuals().error_fg_color, t.recipe_archive_error);
             }
             let needle = crate::item_names::normalize(&self.query);
+            let mod_query = (!self.existing).then(|| needle.strip_prefix('@')).flatten();
+            let mod_names: HashMap<_, _> = if mod_query.is_some() {
+                files
+                    .iter()
+                    .map(|file| (file.key(), crate::item_names::normalize(file.name())))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             let mut ids = HashSet::new();
             let mut matches: Vec<_> = registry
                 .entries
@@ -719,10 +772,30 @@ impl RecipeView {
                             || entry.kind == ResourceKind::Tag
                                 && entry.tag_registry.as_deref() == Some("item")
                     };
-                    if !allowed {
+                    let filtered = self.existing
+                        || match self.item_filter {
+                            1 => entry.kind == ResourceKind::Block,
+                            2 => entry.kind == ResourceKind::Item,
+                            3 => !entry.id.starts_with("minecraft:"),
+                            _ => true,
+                        };
+                    if !allowed || !filtered {
                         return None;
                     }
-                    let score = entry.search_score(&needle)?;
+                    let score = if let Some(query) = mod_query {
+                        let namespace = entry.id.trim_start_matches('#').split_once(':')?.0;
+                        let query = query.trim();
+                        crate::item_names::score(namespace, query)
+                            .into_iter()
+                            .chain(
+                                mod_names
+                                    .get(entry.source.as_ref())
+                                    .and_then(|name| crate::item_names::score(name, query)),
+                            )
+                            .min()?
+                    } else {
+                        entry.search_score(&needle)?
+                    };
                     ids.insert(entry.id.as_str()).then_some((score, entry))
                 })
                 .collect();
@@ -738,12 +811,19 @@ impl RecipeView {
             if matches.is_empty() {
                 ui.weak(t.no_matches);
             }
-            ScrollArea::vertical()
-                .id_salt(("recipe_results", self.existing, &needle))
-                .max_height(310.)
-                .show_rows(ui, 40., matches.len(), |ui, range| {
-                    for index in range {
-                        let entry = matches[index].1;
+            let columns = ((ui.available_width() + 4.) / 44.).floor().max(1.) as usize;
+            let page_size = columns * 7;
+            let pages = matches.len().div_ceil(page_size).max(1);
+            self.item_page = self.item_page.min(pages - 1);
+            Grid::new("jei_item_grid")
+                .spacing(vec2(4., 4.))
+                .show(ui, |ui| {
+                    for (index, (_, entry)) in matches
+                        .iter()
+                        .skip(self.item_page * page_size)
+                        .take(page_size)
+                        .enumerate()
+                    {
                         if !self.existing {
                             visible.push(entry.id.clone());
                         }
@@ -751,7 +831,62 @@ impl RecipeView {
                         let selected = self.held.as_ref() == Some(&entry.id);
                         let clicked = ui
                             .add_enabled_ui(self.importing.is_none(), |ui| {
-                                recipe_result_row(ui, t, entry, files, icon, selected).clicked()
+                                if self.existing {
+                                    let response =
+                                        recipe_result_row(ui, t, entry, files, icon, selected);
+                                    ui.end_row();
+                                    response.clicked()
+                                } else {
+                                    let (rect, response) =
+                                        ui.allocate_exact_size(vec2(40., 40.), Sense::click());
+                                    ui.painter().rect_filled(rect, 4, Color32::from_gray(24));
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        4,
+                                        Stroke::new(
+                                            1_f32,
+                                            if selected || response.hovered() {
+                                                crate::design::ACCENT
+                                            } else {
+                                                Color32::from_gray(40)
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    if let Some(texture) = icon {
+                                        ui.painter().image(
+                                            texture.id(),
+                                            rect.shrink(4.),
+                                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            entry
+                                                .id
+                                                .split(':')
+                                                .next_back()
+                                                .unwrap_or("?")
+                                                .chars()
+                                                .take(2)
+                                                .collect::<String>(),
+                                            FontId::monospace(11.),
+                                            Color32::GRAY,
+                                        );
+                                    }
+                                    let clicked = response.clicked();
+                                    response.on_hover_ui(|ui| {
+                                        ui.strong(entry.display_name(t.russian));
+                                        ui.label(&entry.id);
+                                        ui.colored_label(
+                                            crate::design::ACCENT,
+                                            source_label(files, &entry.source),
+                                        );
+                                    });
+                                    clicked
+                                }
                             })
                             .inner;
                         if clicked {
@@ -761,8 +896,30 @@ impl RecipeView {
                                 self.held = Some(entry.id.clone());
                             }
                         }
+                        if !self.existing && (index + 1) % columns == 0 {
+                            ui.end_row();
+                        }
                     }
                 });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.item_page > 0, Button::new("‹"))
+                    .clicked()
+                {
+                    self.item_page -= 1;
+                    self.icons = None;
+                    visible.clear();
+                }
+                ui.label(format!("{} / {}", self.item_page + 1, pages));
+                if ui
+                    .add_enabled(self.item_page + 1 < pages, Button::new("›"))
+                    .clicked()
+                {
+                    self.item_page += 1;
+                    self.icons = None;
+                    visible.clear();
+                }
+            });
         } else {
             if !self.existing {
                 self.in_hand_bar(ui, t, None);
@@ -779,7 +936,13 @@ impl RecipeView {
         if self.draft.kind != Kind::Custom {
             ui.horizontal_wrapped(|ui| {
                 ui.label(t.recipe_count);
+                if ui.small_button("−").clicked() {
+                    self.draft.count = self.draft.count.saturating_sub(1).max(1);
+                }
                 ui.add(DragValue::new(&mut self.draft.count).range(1..=64));
+                if ui.small_button("+").clicked() {
+                    self.draft.count = self.draft.count.saturating_add(1).min(64);
+                }
                 if self.draft.kind.cooking() {
                     ui.label(t.recipe_experience);
                     ui.add(
@@ -800,7 +963,7 @@ impl RecipeView {
         ui.add(
             TextEdit::singleline(&mut self.draft.id)
                 .desired_width(ui.available_width().min(320.))
-                .hint_text("kubejs:my_recipe"),
+                .hint_text("kubejs:custom_recipe"),
         );
         ui.checkbox(&mut self.draft.replaces, t.recipe_replace);
     }
@@ -1249,14 +1412,39 @@ impl RecipeView {
         let mut action = None;
         let kind_selector = |this: &mut Self, ui: &mut Ui| {
             let before = this.draft.kind;
-            ComboBox::from_id_salt("recipe_kind")
-                .height(320.)
-                .selected_text(label(t, before))
-                .show_ui(ui, |ui| {
+            ui.scope(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for kind in Kind::ALL {
-                        ui.selectable_value(&mut this.draft.kind, kind, label(t, kind));
+                        if let Some(Some(texture)) = this.textures.get(category_item(kind)) {
+                            ui.add(Image::new(texture).fit_to_exact_size(vec2(16., 16.)));
+                        }
+                        let active = this.draft.kind == kind;
+                        let color = if active {
+                            crate::design::ACCENT
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        if ui
+                            .add(
+                                Button::new(RichText::new(label(t, kind)).color(color))
+                                    .corner_radius(6)
+                                    .fill(Color32::from_gray(if active { 40 } else { 28 }))
+                                    .stroke(Stroke::new(
+                                        1_f32,
+                                        if active {
+                                            crate::design::ACCENT.gamma_multiply(0.3)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        },
+                                    )),
+                            )
+                            .clicked()
+                        {
+                            this.draft.kind = kind;
+                        }
                     }
                 });
+            });
             if before != this.draft.kind {
                 this.draft.ticks = this.draft.kind.default_ticks();
                 this.reset_scroll = true;
@@ -1272,8 +1460,9 @@ impl RecipeView {
         };
         if ui.available_width() >= 520. {
             ui.horizontal(|ui| {
-                ui.strong(RichText::new(t.recipe_builder).size(16.));
-                kind_selector(self, ui);
+                ui.strong(
+                    RichText::new(format!("{} › {}", t.gameplay, t.recipe_builder)).size(16.),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(t.config_close).clicked() {
                         action = Some(Action::Close);
@@ -1282,13 +1471,15 @@ impl RecipeView {
             });
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(RichText::new(t.recipe_builder).size(16.));
-                kind_selector(self, ui);
+                ui.strong(
+                    RichText::new(format!("{} › {}", t.gameplay, t.recipe_builder)).size(16.),
+                );
                 if ui.button(t.config_close).clicked() {
                     action = Some(Action::Close);
                 }
             });
         }
+        kind_selector(self, ui);
         action
     }
 
@@ -1301,7 +1492,7 @@ impl RecipeView {
         assets: &Source,
         availability: Availability,
     ) -> Option<Action> {
-        let panel_width = ui.available_width().min(900.);
+        let panel_width = ui.available_width();
         let Availability {
             kubejs: has_kubejs,
             writable,
@@ -1319,6 +1510,9 @@ impl RecipeView {
         }
         area.show(ui, |ui| {
             ui.set_width(panel_width);
+            if self.draft.kind == Kind::Custom && self.draft.custom.trim().is_empty() {
+                ui.weak(t.recipe_pick_machine_or_existing);
+            }
             let mut build = false;
             let mut configure = |this: &mut Self, ui: &mut Ui| {
                 if this.draft.kind == Kind::Custom {
@@ -1332,7 +1526,7 @@ impl RecipeView {
                 ui.add_space(4.);
                 this.fields(ui, t);
             };
-            let (picker_build, items) = if ui.available_width() >= 675. {
+            let (picker_build, items) = if ui.available_width() >= 900. {
                 ui.columns(2, |cols| {
                     configure(self, &mut cols[0]);
                     Frame::group(cols[1].style())
@@ -1367,12 +1561,21 @@ impl RecipeView {
                     .id_salt("recipe_script")
                     .max_height(130.)
                     .show(ui, |ui| {
-                        let mut view = code.as_str();
-                        ui.add(
-                            TextEdit::multiline(&mut view)
-                                .code_editor()
-                                .desired_width(ui.available_width()),
-                        );
+                        Frame::new()
+                            .fill(Color32::from_gray(20))
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                let job = crate::config_text::script_layout(
+                                    code,
+                                    true,
+                                    Color32::from_gray(236),
+                                );
+                                ui.add(
+                                    Label::new(job)
+                                        .selectable(true)
+                                        .wrap_mode(TextWrapMode::Extend),
+                                );
+                            });
                     });
             } else if self.draft.kind == Kind::Custom && self.draft.custom.trim().is_empty() {
                 Frame::group(ui.style())
@@ -1501,6 +1704,7 @@ impl RecipeView {
                 .chain(self.draft.output.as_deref())
                 .chain(self.held.as_deref());
             let wants = selected
+                .chain(Kind::ALL.into_iter().map(category_item))
                 .chain(visible.iter().map(String::as_str))
                 .filter_map(|id| resource(registry, id))
                 .collect();

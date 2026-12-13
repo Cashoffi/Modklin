@@ -56,10 +56,19 @@ use eframe::egui;
 use locale::{Language, Text};
 use project::Project;
 
+fn app_icon() -> &'static egui::IconData {
+    static ICON: std::sync::OnceLock<egui::IconData> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        eframe::icon_data::from_png_bytes(include_bytes!("../assets/modklin.png"))
+            .expect("valid embedded Modklin icon")
+    })
+}
+
 fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(app_icon().clone())
             .with_inner_size([1200.0, 740.0])
             .with_min_inner_size([760.0, 460.0]),
         ..Default::default()

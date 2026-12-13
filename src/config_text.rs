@@ -474,6 +474,10 @@ impl FileFormat {
     }
 }
 
+pub(crate) fn script_layout(source: &str, dark: bool, plain: Color32) -> text::LayoutJob {
+    layout(source, FileFormat::Script, dark, plain)
+}
+
 fn layout(source: &str, format: FileFormat, dark: bool, plain: Color32) -> text::LayoutJob {
     const FONT: f32 = 13.;
     let theme = if dark {
