@@ -273,13 +273,7 @@ impl Modklin {
                     self.gameplay.invalidate();
                 }
                 if changed_project || !watch {
-                    self.configs.load_dump(
-                        project
-                            .prism_game
-                            .as_ref()
-                            .unwrap_or(&project.source)
-                            .clone(),
-                    );
+                    self.configs.load_dump(project.source.clone());
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Browser {
-    pending: Option<Receiver<Option<Dump>>>,
+    pub pending: Option<Receiver<Result<Dump, String>>>,
+    pub error: Option<String>,
     pub data: Option<Arc<Dump>>,
     pub active: bool,
     pub pages: Vec<(usize, Vec<usize>)>,
@@ -37,8 +38,16 @@ impl Browser {
                 }
                 result => {
                     self.pending = None;
-                    self.data = result.ok().flatten().map(Arc::new);
-                    self.filter(None);
+                    match result.unwrap_or_else(|e| Err(e.to_string())) {
+                        Ok(dump) => {
+                            self.data = Some(Arc::new(dump));
+                            self.filter(None);
+                        }
+                        Err(error) => {
+                            eprintln!("[Modklin] {error}");
+                            self.error = Some(error);
+                        }
+                    }
                 }
             }
         }
@@ -186,7 +195,7 @@ impl RecipeView {
         &mut self,
         ui: &mut Ui,
         t: &Text,
-        assets: &Source,
+
         visible: &mut Vec<String>,
         minecraft: Option<&str>,
     ) {
@@ -299,13 +308,13 @@ impl RecipeView {
                 }
                 let size = vec2(
                     c.width.max(r.width).clamp(1, 4096) as f32,
-                    c.height.max(r.height).clamp(1, 4096) as f32,
+                    c.height.max(r.height as u32).clamp(1, 4096) as f32,
                 );
                 let scale = (ui.available_width() / size.x).min(3.);
                 let bg = c
                     .background_png
                     .as_deref()
-                    .and_then(|name| b.background(ui.ctx(), &assets.game, name));
+                    .and_then(|name| b.background(ui.ctx(), &d.game, name));
                 let (area, _) = ui.allocate_exact_size(
                     vec2(ui.available_width(), size.y * scale),
                     Sense::hover(),
@@ -517,7 +526,7 @@ mod tests {
         let game = dir.path();
         let root = game.join(".modklin/dump");
         fs::create_dir_all(root.join("recipes"))?;
-        assert!(recipe_dump::load(game).is_none());
+        assert!(recipe_dump::load(game).is_err());
         fs::write(root.join("meta.json"), r#"{"viewer":"emi"}"#)?;
         fs::write(
             root.join("categories.json"),
@@ -550,11 +559,7 @@ mod tests {
             recipe_dump::load(game).unwrap().categories[0].recipes.len(),
             2
         );
-        let assets = Source {
-            game: game.into(),
-            client: None,
-            asset_sources: Default::default(),
-        };
+
         let mut view = RecipeView::default();
         view.browser.data = Some(Arc::new(data));
         view.browser.filter(Some("demo:oak"));
@@ -575,7 +580,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        view.dump_card(ui, lang.text(), &assets, &mut visible, Some("1.21.1"));
+                        view.dump_card(ui, lang.text(), &mut visible, Some("1.21.1"));
                         assert!(ui.min_rect().width() <= 460.);
                     });
                 },
@@ -607,7 +612,6 @@ mod tests {
                             view.dump_card(
                                 ui,
                                 Language::Russian.text(),
-                                &assets,
                                 &mut vec![],
                                 Some("1.21.1"),
                             );

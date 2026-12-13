@@ -1765,15 +1765,30 @@ impl RecipeView {
                     &d.categories.len().to_string(),
                     1,
                 );
-                if ui.selectable_label(self.browser.active, title).clicked() {
+                let mut info = d.game.join(".modklin").join("dump").display().to_string();
+                for note in &d.notes {
+                    info.push('\n');
+                    info.push_str(note);
+                }
+                if ui
+                    .selectable_label(self.browser.active, title)
+                    .on_hover_text(info)
+                    .clicked()
+                {
                     self.show_my_recipes = false;
                     self.importing = None;
                     self.browser.query.clear();
                     self.browser.filter(None);
                 }
             }
-            if !self.browser.active {
-                ui.weak(t.recipe_static);
+            if self.browser.pending.is_some() {
+                ui.spinner();
+                ui.weak(t.recipe_loading_dump);
+            } else if !self.browser.active {
+                let response = ui.weak(t.recipe_static);
+                if let Some(error) = &self.browser.error {
+                    response.on_hover_text(format!("{}\n{error}", t.recipe_dump_error));
+                }
             }
             ComboBox::from_id_salt("recipe_category_select")
                 .selected_text(if self.browser.active {
@@ -2012,7 +2027,7 @@ impl RecipeView {
                             ui.add_space((ui.available_width() - w) * 0.5);
                             ui.vertical(|ui| {
                                 ui.set_width(w);
-                                this.dump_card(ui, t, assets, &mut visible, minecraft);
+                                this.dump_card(ui, t, &mut visible, minecraft);
                             });
                         });
                         return;
