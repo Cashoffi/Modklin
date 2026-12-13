@@ -1,9 +1,9 @@
 use crate::{
     design, gameplay,
+    item_picker::ItemPickerWidget,
     locale::Text,
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::item_pick_row,
     registry::{self, Entry, Kind as ResourceKind, Registry},
     trades::{
         self, BUILTIN_PROFESSIONS, LevelRule, ProfessionTrades, TradeCost, TradeOffer,
@@ -47,7 +47,6 @@ pub struct TradeView {
     selected_prof: String,
     new_prof_id: String,
     active_slot: Option<ActiveSlot>,
-    item_query: String,
     num_drafts: HashMap<Id, String>,
     dirty: bool,
     saved_notice: bool,
@@ -66,7 +65,6 @@ impl Default for TradeView {
             selected_prof: "minecraft:armorer".to_owned(),
             new_prof_id: String::new(),
             active_slot: None,
-            item_query: String::new(),
             num_drafts: HashMap::new(),
             dirty: false,
             saved_notice: false,
@@ -840,11 +838,6 @@ impl TradeView {
             return;
         };
         ui.add(
-            TextEdit::singleline(&mut self.item_query)
-                .hint_text(t.recipe_search_name)
-                .desired_width(ui.available_width()),
-        );
-        ui.add(
             Label::new(
                 RichText::new(t.vt_pick_hint)
                     .size(11.5)
@@ -852,55 +845,19 @@ impl TradeView {
             )
             .wrap(),
         );
-        let needle = crate::item_names::normalize(&self.item_query);
-        let mut ids = HashSet::new();
-        let mut matches: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let allowed = matches!(entry.kind, ResourceKind::Item | ResourceKind::Block)
-                    || entry.kind == ResourceKind::Tag
-                        && entry.tag_registry.as_deref() == Some("item");
-                if !allowed {
-                    return None;
-                }
-                let score = entry.search_score(&needle)?;
-                ids.insert(entry.id.as_str()).then_some((score, entry))
-            })
-            .collect();
-        if !needle.is_empty() {
-            matches.sort_unstable_by(|(a, left), (b, right)| {
-                (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
-                    b,
-                    !right.id.starts_with("minecraft:"),
-                    right.id.as_str(),
-                ))
-            });
+        let result = ItemPickerWidget {
+            id: "trade_items",
+            registry: registry,
+            files: &project.files,
+            textures: &self.textures,
+            height: (max_height - 22.).max(125.),
+            tags: true,
+            enabled: self.active_slot.is_some(),
+            selected: None,
         }
-        if matches.is_empty() {
-            ui.weak(t.no_matches);
-        }
-        let mut picked_id = None;
-        let has_slot = self.active_slot.is_some();
-        ScrollArea::vertical()
-            .id_salt(("trade_item_picker", &needle))
-            .max_height((max_height - 76.).max(80.))
-            .show_rows(ui, 48., matches.len(), |ui, range| {
-                for index in range {
-                    let entry = matches[index].1;
-                    visible_items.push(entry.id.clone());
-                    let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
-                    let clicked = ui
-                        .add_enabled_ui(has_slot, |ui| {
-                            item_pick_row(ui, t, entry, &project.files, icon, false, 34., 48.)
-                                .clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        picked_id = Some(entry.id.clone());
-                    }
-                }
-            });
+        .show(ui, t);
+        visible_items.extend(result.visible.into_iter().map(|entry| entry.id.clone()));
+        let picked_id = result.picked.map(|entry| entry.id.clone());
         if let (Some(id), Some(slot)) = (picked_id, &self.active_slot)
             && let Some(prof) = self
                 .entries
@@ -1266,6 +1223,7 @@ mod tests {
             let text = language.text();
             for (size, light) in [(vec2(760., 460.), false), (vec2(1200., 740.), true)] {
                 let context = Context::default();
+                context.enable_accesskit();
                 design::apply_theme(&context, light);
                 let mut view = TradeView::default();
                 let frame = |view: &mut TradeView, events| {
@@ -1354,7 +1312,8 @@ mod tests {
                     } else {
                         "Diamond"
                     };
-                    let diamond = position(&output, diamond_label).unwrap();
+                    let diamond =
+                        crate::item_picker::item_position(&output, diamond_label).unwrap();
                     click(&mut view, diamond);
                     assert_eq!(
                         view.entries[0].levels[0].trades[0].output_id,

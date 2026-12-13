@@ -53,6 +53,7 @@ impl Entry {
 #[derive(Default)]
 pub struct Registry {
     pub entries: Vec<Entry>,
+    pub(crate) picker_order: [Vec<usize>; 3],
     pub asset_sources: Arc<BTreeMap<String, Vec<Arc<str>>>>,
     pub missing_client: bool,
     pub limited: bool,
@@ -201,6 +202,27 @@ impl Builder {
                 })
             })
             .collect();
+        let entries = &self.report.entries;
+        let mut emi: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                (matches!(entry.kind, Kind::Item | Kind::Block)
+                    || entry.kind == Kind::Tag && entry.tag_registry.as_deref() == Some("item"))
+                .then_some(index)
+            })
+            .collect();
+        emi.sort_by_cached_key(|&index| crate::item_sort::emi_sort_key(&entries[index].id));
+        let alphabetical = |russian| {
+            let mut order = emi.clone();
+            order.sort_by_cached_key(|&index| {
+                item_names::normalize(entries[index].display_name(russian))
+            });
+            order
+        };
+        let english = alphabetical(false);
+        let russian = alphabetical(true);
+        self.report.picker_order = [emi, english, russian];
         self.report
     }
 }

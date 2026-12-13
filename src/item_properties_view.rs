@@ -1,10 +1,10 @@
 use crate::{
     design, gameplay,
+    item_picker::ItemPickerWidget,
     item_properties::{self, PropEntry, PropRarity},
     locale::Text,
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::item_pick_row,
     registry::{self, Entry, Kind as ResourceKind, Registry},
 };
 use eframe::egui::*;
@@ -28,7 +28,6 @@ pub struct ItemPropertiesView {
     saving: Option<Receiver<io::Result<Option<String>>>>,
     entries: Vec<PropEntry>,
     selected_id: Option<String>,
-    item_query: String,
     num_drafts: HashMap<Id, String>,
     dirty: bool,
     saved_notice: bool,
@@ -697,11 +696,6 @@ impl ItemPropertiesView {
             return;
         };
         ui.add(
-            TextEdit::singleline(&mut self.item_query)
-                .hint_text(t.ip_search_item)
-                .desired_width(ui.available_width()),
-        );
-        ui.add(
             Label::new(
                 RichText::new(t.ip_pick_hint)
                     .size(11.5)
@@ -709,49 +703,21 @@ impl ItemPropertiesView {
             )
             .wrap(),
         );
-        let needle = crate::item_names::normalize(&self.item_query);
-        let mut ids = HashSet::new();
-        let mut matches: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let allowed = matches!(entry.kind, ResourceKind::Item | ResourceKind::Block);
-                if !allowed {
-                    return None;
-                }
-                let score = entry.search_score(&needle)?;
-                ids.insert(entry.id.as_str()).then_some((score, entry))
-            })
-            .collect();
-        if !needle.is_empty() {
-            matches.sort_unstable_by(|(a, left), (b, right)| {
-                (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
-                    b,
-                    !right.id.starts_with("minecraft:"),
-                    right.id.as_str(),
-                ))
-            });
+        let result = ItemPickerWidget {
+            id: "item_properties_items",
+            registry: registry,
+            files: &project.files,
+            textures: &self.textures,
+            height: (max_height - 22.).max(125.),
+            tags: false,
+            enabled: true,
+            selected: self.selected_id.as_deref(),
         }
-        if matches.is_empty() {
-            ui.weak(t.no_matches);
-        }
-        let mut picked = None;
-        ScrollArea::vertical()
-            .id_salt(("item_props_picker", &needle))
-            .max_height((max_height - 76.).max(80.))
-            .show_rows(ui, 48., matches.len(), |ui, range| {
-                for index in range {
-                    let entry = matches[index].1;
-                    visible_items.push(entry.id.clone());
-                    let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
-                    let selected = self.selected_id.as_ref() == Some(&entry.id);
-                    if item_pick_row(ui, t, entry, &project.files, icon, selected, 34., 48.)
-                        .clicked()
-                    {
-                        picked = Some((entry.id.clone(), entry.kind == ResourceKind::Block));
-                    }
-                }
-            });
+        .show(ui, t);
+        visible_items.extend(result.visible.into_iter().map(|entry| entry.id.clone()));
+        let picked = result
+            .picked
+            .map(|entry| (entry.id.clone(), entry.kind == ResourceKind::Block));
         if let Some((id, is_block)) = picked {
             if !self.entries.iter().any(|e| e.id == id) {
                 self.entries.push(PropEntry::new(id.clone(), is_block));
@@ -1010,6 +976,7 @@ mod tests {
             let text = language.text();
             for (size, light) in [(vec2(760., 460.), false), (vec2(1200., 740.), true)] {
                 let context = Context::default();
+                context.enable_accesskit();
                 design::apply_theme(&context, light);
                 let mut view = ItemPropertiesView::default();
                 let frame = |view: &mut ItemPropertiesView, events| {
@@ -1073,7 +1040,7 @@ mod tests {
                     "Bow"
                 };
                 for _ in 0..8 {
-                    if position(&output, bow_label).is_some() {
+                    if crate::item_picker::item_position(&output, bow_label).is_some() {
                         break;
                     }
                     let target = position(&output, text.tt_empty_saved)
@@ -1091,7 +1058,7 @@ mod tests {
                     );
                     output = frame(&mut view, vec![]);
                 }
-                let pick = position(&output, bow_label).unwrap();
+                let pick = crate::item_picker::item_position(&output, bow_label).unwrap();
                 click(&mut view, pick);
                 assert_eq!(view.selected_id.as_deref(), Some("minecraft:bow"));
 

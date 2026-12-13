@@ -1,10 +1,10 @@
 use crate::{
     design,
+    item_picker::{ItemPickerWidget, source_label},
     locale::Text,
     loot_tables::{self, Category, EntryKind, SaveMode},
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::{item_pick_row, source_label},
     recipes::valid_id,
     registry::{self, Entry, Kind as ResourceKind, Registry},
 };
@@ -43,7 +43,6 @@ pub struct LootTableView {
     removing: Option<Receiver<io::Result<String>>>,
     error: Option<String>,
     saved_notice: bool,
-    item_query: String,
     textures: HashMap<String, Option<TextureHandle>>,
     icons: Option<Receiver<Icons>>,
 }
@@ -1028,11 +1027,6 @@ impl LootTableView {
             return;
         };
         ui.add(
-            TextEdit::singleline(&mut self.item_query)
-                .hint_text(t.recipe_search_name)
-                .desired_width(ui.available_width()),
-        );
-        ui.add(
             Label::new(
                 RichText::new(t.lt_item_hint)
                     .size(11.5)
@@ -1040,55 +1034,19 @@ impl LootTableView {
             )
             .wrap(),
         );
-        let needle = crate::item_names::normalize(&self.item_query);
-        let mut ids = HashSet::new();
-        let mut matches: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let allowed = matches!(entry.kind, ResourceKind::Item | ResourceKind::Block)
-                    || entry.kind == ResourceKind::Tag
-                        && entry.tag_registry.as_deref() == Some("item");
-                if !allowed {
-                    return None;
-                }
-                let score = entry.search_score(&needle)?;
-                ids.insert(entry.id.as_str()).then_some((score, entry))
-            })
-            .collect();
-        if !needle.is_empty() {
-            matches.sort_unstable_by(|(a, left), (b, right)| {
-                (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
-                    b,
-                    !right.id.starts_with("minecraft:"),
-                    right.id.as_str(),
-                ))
-            });
+        let result = ItemPickerWidget {
+            id: "loot_table_items",
+            registry: registry,
+            files: &project.files,
+            textures: &self.textures,
+            height: (max_height - 22.).max(125.),
+            tags: true,
+            enabled: self.selected_id.is_some(),
+            selected: None,
         }
-        if matches.is_empty() {
-            ui.weak(t.no_matches);
-        }
-        let can_add = self.selected_id.is_some();
-        let mut picked_id = None;
-        ScrollArea::vertical()
-            .id_salt(("loot_item_picker", &needle))
-            .max_height((max_height - 76.).max(80.))
-            .show_rows(ui, 48., matches.len(), |ui, range| {
-                for index in range {
-                    let entry = matches[index].1;
-                    visible_items.push(entry.id.clone());
-                    let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
-                    let clicked = ui
-                        .add_enabled_ui(can_add, |ui| {
-                            item_pick_row(ui, t, entry, &project.files, icon, false, 34., 48.)
-                                .clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        picked_id = Some(entry.id.clone());
-                    }
-                }
-            });
+        .show(ui, t);
+        visible_items.extend(result.visible.into_iter().map(|entry| entry.id.clone()));
+        let picked_id = result.picked.map(|entry| entry.id.clone());
         if let Some(id) = picked_id
             && let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&self.raw_json)
         {

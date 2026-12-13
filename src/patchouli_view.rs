@@ -1,5 +1,6 @@
 use crate::{
     design,
+    item_picker::ItemPickerWidget,
     locale::Text,
     loot_tables::{self, SaveMode},
     patchouli::{
@@ -7,7 +8,6 @@ use crate::{
     },
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::item_pick_row,
     registry::{self, Kind as ResourceKind, Registry},
     starter_kit::{self, StarterItem},
 };
@@ -48,7 +48,6 @@ pub struct PatchouliView {
     selection: Selection,
     pick_target: Option<PickTarget>,
     new_book_name: String,
-    item_query: String,
     sort_draft: String,
     show_json: bool,
     kit_added: bool,
@@ -1165,11 +1164,6 @@ impl PatchouliView {
             return;
         };
 
-        ui.add(
-            TextEdit::singleline(&mut self.item_query)
-                .hint_text(t.ip_search_item)
-                .desired_width(ui.available_width()),
-        );
         ui.add_space(4.);
         ui.add(
             Label::new(
@@ -1180,49 +1174,24 @@ impl PatchouliView {
             .wrap(),
         );
 
-        let needle = crate::item_names::normalize(&self.item_query);
-        let mut ids = HashSet::new();
-        let mut matches: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let allowed = matches!(entry.kind, ResourceKind::Item | ResourceKind::Block);
-                if !allowed {
-                    return None;
-                }
-                let score = entry.search_score(&needle)?;
-                ids.insert(entry.id.as_str()).then_some((score, entry))
-            })
-            .collect();
-        if !needle.is_empty() {
-            matches.sort_unstable_by(|(a, left), (b, right)| {
-                (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
-                    b,
-                    !right.id.starts_with("minecraft:"),
-                    right.id.as_str(),
-                ))
-            });
+        let result = ItemPickerWidget {
+            id: "patchouli_items",
+            registry: registry,
+            files: &project.files,
+            textures: &self.textures,
+            height: (max_height - 22.).max(125.),
+            tags: false,
+            enabled: true,
+            selected: None,
         }
-        if matches.is_empty() {
-            ui.weak(t.no_matches);
-        }
-
-        let mut picked = None;
-        ScrollArea::vertical()
-            .id_salt(("pb_picker", &needle))
-            .max_height((max_height - 68.).max(80.))
-            .show_rows(ui, 48., matches.len(), |ui, range| {
-                for index in range {
-                    let entry = matches[index].1;
-                    visible_items.push((entry.id.clone(), entry.source.to_string()));
-                    let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
-                    if item_pick_row(ui, t, entry, &project.files, icon, false, 34., 48.).clicked()
-                    {
-                        picked = Some(entry.id.clone());
-                    }
-                }
-            });
-
+        .show(ui, t);
+        visible_items.extend(
+            result
+                .visible
+                .into_iter()
+                .map(|entry| (entry.id.clone(), entry.source.to_string())),
+        );
+        let picked = result.picked.map(|entry| entry.id.clone());
         if let Some(id) = picked
             && let Some(target) = self.pick_target
             && let Some(book) = self.books.get_mut(self.active_book)

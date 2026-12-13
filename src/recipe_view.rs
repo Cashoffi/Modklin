@@ -1,4 +1,5 @@
 use crate::{
+    item_picker::{ItemPickerWidget, source_label},
     locale::Text,
     project::ProjectFile,
     recipe_assets::{Icon, Machines, RecipeRef, Source},
@@ -27,13 +28,9 @@ pub struct Availability {
 
 pub struct RecipeView {
     draft: Draft,
-    query: String,
     recipe_query: String,
     recipe_page: usize,
     recipe_match: Option<RecipeRef>,
-    favorites: Option<HashSet<String>>,
-    item_page: usize,
-    item_filter: usize,
     held: Option<String>,
     manual: String,
     filename: String,
@@ -55,13 +52,9 @@ impl Default for RecipeView {
     fn default() -> Self {
         Self {
             draft: Draft::default(),
-            query: String::new(),
             recipe_query: String::new(),
             recipe_page: 0,
             recipe_match: None,
-            favorites: None,
-            item_page: 0,
-            item_filter: 0,
             held: None,
             manual: String::new(),
             filename: "modklin-recipes.js".into(),
@@ -120,6 +113,146 @@ fn resource<'a>(registry: &'a Registry, id: &str) -> Option<&'a Entry> {
         })
 }
 
+fn draw_jei_bevel(painter: &Painter, rect: Rect, top_left: Color32, bottom_right: Color32) {
+    let pixel = 2.;
+    for (min, size, color) in [
+        (rect.min, vec2(pixel, rect.height()), top_left),
+        (rect.min, vec2(rect.width(), pixel), top_left),
+        (
+            rect.right_top() - vec2(pixel, 0.),
+            vec2(pixel, rect.height()),
+            bottom_right,
+        ),
+        (
+            rect.left_bottom() - vec2(0., pixel),
+            vec2(rect.width(), pixel),
+            bottom_right,
+        ),
+    ] {
+        painter.rect_filled(Rect::from_min_size(min, size), CornerRadius::ZERO, color);
+    }
+}
+
+fn draw_jei_panel(ui: &Ui, rect: Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        Color32::from_rgb(0x25, 0x25, 0x28),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(2_f32, Color32::from_rgb(0x0F, 0x0F, 0x11)),
+        StrokeKind::Inside,
+    );
+    draw_jei_bevel(
+        painter,
+        rect.shrink(2.),
+        Color32::from_rgb(0x3A, 0x3A, 0x40),
+        Color32::from_rgb(0x17, 0x17, 0x1A),
+    );
+}
+
+fn draw_jei_slot(ui: &Ui, rect: Rect, is_hovered: bool, is_output: bool) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        Color32::from_rgb(0x18, 0x18, 0x1B),
+    );
+    draw_jei_bevel(
+        painter,
+        rect,
+        Color32::from_rgb(0x0C, 0x0C, 0x0E),
+        Color32::from_rgb(0x3A, 0x3A, 0x40),
+    );
+    if is_hovered {
+        painter.rect_filled(
+            rect.shrink(2.),
+            CornerRadius::ZERO,
+            Color32::from_white_alpha(31),
+        );
+    }
+    if is_output {
+        painter.rect_stroke(
+            rect.expand(3.),
+            CornerRadius::ZERO,
+            Stroke::new(1_f32, Color32::from_rgb(0x5A, 0x5A, 0x62)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn draw_jei_arrow(painter: &Painter, rect: Rect) {
+    let ink = Color32::from_rgb(0x5A, 0x5A, 0x62);
+    let pixel = rect.size() / vec2(12., 9.);
+    for (row, (start, width)) in [
+        (7., 1.),
+        (7., 2.),
+        (7., 3.),
+        (0., 11.),
+        (0., 12.),
+        (0., 11.),
+        (7., 3.),
+        (7., 2.),
+        (7., 1.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        painter.rect_filled(
+            Rect::from_min_size(
+                rect.min + vec2(start * pixel.x, row as f32 * pixel.y),
+                vec2(width * pixel.x, pixel.y),
+            ),
+            CornerRadius::ZERO,
+            ink,
+        );
+    }
+}
+
+fn draw_jei_flame(painter: &Painter, rect: Rect) {
+    let pixel = rect.size() / 7.;
+    for (y, row) in [
+        "...x...", "..xx.x.", "..xxxx.", ".xxxxxx", "xxxoxxx", "xxoooxx", ".xxxxx.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (x, part) in row.bytes().enumerate() {
+            let color = match part {
+                b'x' => Color32::from_rgb(0x5A, 0x5A, 0x62),
+                b'o' => Color32::from_rgb(0xD9, 0x8A, 0x3C),
+                _ => continue,
+            };
+            painter.rect_filled(
+                Rect::from_min_size(rect.min + vec2(x as f32, y as f32) * pixel, pixel),
+                CornerRadius::ZERO,
+                color,
+            );
+        }
+    }
+}
+
+fn draw_shapeless_icon(painter: &Painter, pos: Pos2) {
+    let ink = Stroke::new(2_f32, Color32::from_gray(155));
+    for (start, end) in [(0., 14.), (14., 0.)] {
+        painter.add(Shape::line(
+            vec![
+                pos + vec2(0., start),
+                pos + vec2(5., start),
+                pos + vec2(15., end),
+                pos + vec2(21., end),
+            ],
+            ink,
+        ));
+        for delta in [-4., 4.] {
+            painter.line_segment([pos + vec2(17., end + delta), pos + vec2(21., end)], ink);
+        }
+    }
+}
+
 fn texture_slot(
     ui: &mut Ui,
     t: &Text,
@@ -138,19 +271,16 @@ fn texture_slot(
     response.widget_info(|| {
         WidgetInfo::labeled(WidgetType::Button, true, slot.as_deref().unwrap_or(role))
     });
-    let fill = if response.hovered() || response.has_focus() {
-        Color32::from_gray(40)
-    } else {
-        Color32::from_gray(20)
-    };
+    draw_jei_slot(ui, rect, response.hovered(), role == t.recipe_output);
     let painter = ui.painter();
-    painter.rect_filled(rect, 6, fill);
-    let border = if response.has_focus() || response.hovered() {
-        crate::design::ACCENT
-    } else {
-        Color32::from_white_alpha(36)
-    };
-    painter.rect_stroke(rect, 6, Stroke::new(1_f32, border), StrokeKind::Inside);
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1_f32, crate::design::ACCENT),
+            StrokeKind::Inside,
+        );
+    }
     if let Some(id) = slot.as_deref() {
         if let Some(Some(texture)) = textures.get(id) {
             painter.image(
@@ -200,97 +330,6 @@ fn texture_slot(
             }
         }
     });
-}
-
-pub(crate) fn source_label<'a>(files: &'a [ProjectFile], source: &'a str) -> &'a str {
-    if source.starts_with("kubejs/") {
-        return "KubeJS";
-    }
-    if let Some(file) = files.iter().find(|file| file.key() == source) {
-        return file.name();
-    }
-    if !source.starts_with("mods/") {
-        return "Minecraft";
-    }
-    source.rsplit('/').next().unwrap_or(source)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn item_pick_row(
-    ui: &mut Ui,
-    t: &Text,
-    entry: &Entry,
-    files: &[ProjectFile],
-    icon: Option<&TextureHandle>,
-    selected: bool,
-    icon_size: f32,
-    row_height: f32,
-) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
-    let name = entry.display_name(t.russian);
-    let mod_name = source_label(files, &entry.source);
-    let subtitle = format!("{}, {mod_name}", entry.id);
-    response.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::SelectableLabel,
-            true,
-            selected,
-            format!("{name} · {}", entry.id),
-        )
-    });
-    let painter = ui.painter_at(rect);
-    if selected || response.hovered() || response.has_focus() {
-        painter.rect_filled(rect, 6, ui.visuals().widgets.hovered.weak_bg_fill);
-    }
-    if selected || response.has_focus() {
-        painter.rect_filled(
-            Rect::from_min_size(rect.left_top() + vec2(0., 5.), vec2(2., row_height - 10.)),
-            1,
-            crate::design::ACCENT,
-        );
-    }
-    let left_pad = icon_size + 14.;
-    let marker = Rect::from_center_size(
-        pos2(rect.left() + 6. + icon_size * 0.5, rect.center().y),
-        Vec2::splat(icon_size),
-    );
-    if let Some(icon) = icon {
-        painter.image(
-            icon.id(),
-            marker,
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE,
-        );
-    } else {
-        painter.rect_filled(marker, 4, ui.visuals().extreme_bg_color);
-        if entry.id.starts_with('#') {
-            painter.text(
-                marker.center(),
-                Align2::CENTER_CENTER,
-                "#",
-                FontId::monospace(14.),
-                ui.visuals().weak_text_color(),
-            );
-        }
-    }
-    for (value, size, color, y) in [
-        (name, 13.5, ui.visuals().text_color(), rect.top() + 5.),
-        (
-            subtitle.as_str(),
-            11.,
-            ui.visuals().weak_text_color(),
-            rect.top() + row_height * 0.54,
-        ),
-    ] {
-        let mut job =
-            text::LayoutJob::simple_singleline(value.to_owned(), FontId::proportional(size), color);
-        job.wrap.max_width = (rect.width() - left_pad - 6.).max(0.);
-        job.wrap.max_rows = 1;
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        painter.galley(pos2(rect.left() + left_pad, y), galley, color);
-    }
-    response.on_hover_text(format!("{name}\n{}\n{}", entry.id, entry.source))
 }
 
 fn machine_row(
@@ -454,21 +493,17 @@ impl RecipeView {
     fn slots(&mut self, ui: &mut Ui, t: &Text) {
         let kind = self.draft.kind;
         let width = ui.available_width();
-        let target_tile = if width >= 820. { 80. } else { 72. };
-        let tile = ((width - 205.) / 3.).clamp(28., target_tile);
-        let output_size = (tile + 24.).min(96.);
-        let gap = 6.;
+        let tile = ((width - 146.) / 4.2).floor().clamp(28., 64.);
+        let output_size = (tile * 1.2).round();
+        let gap = if kind == Kind::Smithing { 6. } else { 0. };
         let grid_size = 3. * tile + 2. * gap;
         let (board, _) = ui.allocate_exact_size(vec2(width, grid_size + 100.), Sense::hover());
         let painter = ui.painter().clone();
         let ink = Color32::from_gray(236);
-        painter.rect_filled(board, 12, Color32::from_rgb(30, 30, 34));
-        painter.rect_stroke(
-            board,
-            10,
-            Stroke::new(1_f32, Color32::from_white_alpha(20)),
-            StrokeKind::Inside,
-        );
+        draw_jei_panel(ui, board);
+        if kind == Kind::Shapeless {
+            draw_shapeless_icon(&painter, board.right_top() + vec2(-39., 17.));
+        }
         painter.text(
             board.left_top() + vec2(18., 15.),
             Align2::LEFT_TOP,
@@ -487,22 +522,10 @@ impl RecipeView {
             pos2(first.x + input_width + separation, y - output_size * 0.5),
             Vec2::splat(output_size),
         );
-        let arrow = pos2(first.x + input_width + 15., y);
-        let arrow_color = Color32::from_rgb(116, 105, 130);
-        painter.rect_filled(
-            Rect::from_min_size(arrow + vec2(0., -7.), vec2(35., 14.)),
-            0,
-            arrow_color,
+        draw_jei_arrow(
+            &painter,
+            Rect::from_min_size(pos2(first.x + input_width + 17., y - 18.), vec2(48., 36.)),
         );
-        painter.add(Shape::convex_polygon(
-            vec![
-                arrow + vec2(30., -19.),
-                arrow + vec2(54., 0.),
-                arrow + vec2(30., 19.),
-            ],
-            arrow_color,
-            Stroke::NONE,
-        ));
 
         if matches!(kind, Kind::Shaped | Kind::Shapeless) {
             for (index, slot) in self.draft.ingredients.iter_mut().enumerate() {
@@ -546,7 +569,13 @@ impl RecipeView {
                 );
             }
         } else {
-            let rect = Rect::from_center_size(pos2(first.x + tile * 0.5, y), Vec2::splat(tile));
+            let input_y = if kind.cooking() {
+                y - (tile + 28.) * 0.5
+            } else {
+                y
+            };
+            let rect =
+                Rect::from_center_size(pos2(first.x + tile * 0.5, input_y), Vec2::splat(tile));
             texture_slot(
                 ui,
                 t,
@@ -557,14 +586,15 @@ impl RecipeView {
                 t.recipe_ingredient,
             );
             if kind.cooking() {
-                let origin = rect.center_bottom() + vec2(0., 16.);
-                for (offset, height) in [(-8., 8.), (0., 13.), (8., 9.)] {
-                    painter.rect_filled(
-                        Rect::from_center_size(origin + vec2(offset, 0.), vec2(4., height)),
-                        0,
-                        Color32::from_rgb(158, 82, 42),
-                    );
-                }
+                let center = pos2(rect.center().x, y);
+                draw_jei_flame(&painter, Rect::from_center_size(center, Vec2::splat(21.)));
+                let fuel = Rect::from_center_size(
+                    center + vec2(0., (tile + 28.) * 0.5),
+                    Vec2::splat(tile),
+                );
+                draw_jei_slot(ui, fuel, false, false);
+                ui.interact(fuel, ui.id().with("recipe_fuel"), Sense::hover())
+                    .on_hover_text(t.recipe_fuel);
             }
         }
         texture_slot(
@@ -575,12 +605,6 @@ impl RecipeView {
             &mut self.held,
             &self.textures,
             t.recipe_output,
-        );
-        painter.rect_stroke(
-            result.expand(4.),
-            3,
-            Stroke::new(1_f32, Color32::from_gray(74)),
-            StrokeKind::Inside,
         );
         let badge = Rect::from_min_size(result.right_bottom() - vec2(36., 24.), vec2(32., 20.));
         painter.rect_filled(badge, 4, Color32::from_black_alpha(200));
@@ -676,247 +700,28 @@ impl RecipeView {
                 .clicked();
             return (build, Vec::new());
         };
-        let favorites_id = Id::new("recipe_item_favorites");
-        let ctx = ui.ctx().clone();
-        let favorites = self.favorites.get_or_insert_with(|| {
-            ctx.data_mut(|data| data.get_persisted(favorites_id))
-                .unwrap_or_default()
-        });
-        let mut reset = false;
-        ui.horizontal(|ui| {
-            ui.label("⌕");
-            reset |= ui
-                .add_sized(
-                    [(ui.available_width() - 42.).max(60.), 32.],
-                    TextEdit::singleline(&mut self.query).hint_text(t.recipe_search_name),
-                )
-                .changed();
-            if ui
-                .selectable_label(self.item_filter == 4, "★")
-                .on_hover_text(t.recipe_favorites)
-                .clicked()
-            {
-                self.item_filter = if self.item_filter == 4 { 0 } else { 4 };
-                reset = true;
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            for (index, label) in [
-                t.recipe_filter_all,
-                t.recipe_filter_blocks,
-                t.registry_item,
-                t.recipe_filter_mods,
-                t.recipe_favorites,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                reset |= ui
-                    .selectable_value(&mut self.item_filter, index, label)
-                    .changed();
-            }
-        });
-        if reset {
-            self.item_page = 0;
+        let result = ItemPickerWidget {
+            id: "recipe_items",
+            registry,
+            files,
+            textures: &self.textures,
+            height: height - 32.,
+            tags: true,
+            enabled: true,
+            selected: self.held.as_deref(),
+        }
+        .show(ui, t);
+        if result.page_changed {
             self.icons = None;
         }
-        let mut visible = Vec::new();
-        let needle = crate::item_names::normalize(&self.query);
-        let mod_query = needle.strip_prefix('@');
-        let mod_names: HashMap<_, _> = if mod_query.is_some() {
-            files
-                .iter()
-                .map(|file| (file.key(), crate::item_names::normalize(file.name())))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let mut ids = HashSet::new();
-        let mut matches: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let item = matches!(entry.kind, ResourceKind::Item | ResourceKind::Block);
-                let tag = entry.kind == ResourceKind::Tag
-                    && entry.tag_registry.as_deref() == Some("item");
-                let allowed = match self.item_filter {
-                    1 => entry.kind == ResourceKind::Block,
-                    2 => entry.kind == ResourceKind::Item,
-                    3 => {
-                        (item || tag) && !entry.id.trim_start_matches('#').starts_with("minecraft:")
-                    }
-                    4 => (item || tag) && favorites.contains(&entry.id),
-                    _ => item || tag,
-                };
-                if !allowed {
-                    return None;
-                }
-                let score = if let Some(query) = mod_query {
-                    let namespace = entry.id.trim_start_matches('#').split_once(':')?.0;
-                    let query = query.trim();
-                    crate::item_names::score(namespace, query)
-                        .into_iter()
-                        .chain(
-                            mod_names
-                                .get(entry.source.as_ref())
-                                .and_then(|name| crate::item_names::score(name, query)),
-                        )
-                        .min()?
-                } else {
-                    entry.search_score(&needle)?
-                };
-                ids.insert(entry.id.as_str()).then_some((score, entry))
-            })
+        let visible = result
+            .visible
+            .into_iter()
+            .map(|entry| entry.id.clone())
             .collect();
-        matches.sort_unstable_by(|(a, left), (b, right)| {
-            (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
-                b,
-                !right.id.starts_with("minecraft:"),
-                right.id.as_str(),
-            ))
-        });
-
-        let width = ui.available_width();
-        let gap = 6.;
-        let columns = ((width + gap) / (44. + gap)).floor().max(1.) as usize;
-        let slot = (width - columns.saturating_sub(1) as f32 * gap) / columns as f32;
-        let rows = ((height - 135.) / (slot + gap)).floor().clamp(3., 22.) as usize;
-        let page_size = columns * rows;
-        let pages = matches.len().div_ceil(page_size);
-        self.item_page = self.item_page.min(pages.saturating_sub(1));
-        if matches.is_empty() {
-            ui.weak(t.no_matches);
-        } else {
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = gap;
-                for row in matches
-                    .iter()
-                    .skip(self.item_page * page_size)
-                    .take(page_size)
-                    .collect::<Vec<_>>()
-                    .chunks(columns)
-                {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for (_, entry) in row.iter().copied() {
-                            visible.push(entry.id.clone());
-                            let (rect, response) =
-                                ui.allocate_exact_size(Vec2::splat(slot), Sense::click());
-                            response.widget_info(|| {
-                                WidgetInfo::labeled(
-                                    WidgetType::Button,
-                                    true,
-                                    entry.display_name(t.russian),
-                                )
-                            });
-                            let selected = self.held.as_ref() == Some(&entry.id);
-                            ui.painter().rect_filled(rect, 6, Color32::from_gray(24));
-                            ui.painter().rect_stroke(
-                                rect,
-                                6,
-                                Stroke::new(
-                                    1_f32,
-                                    if selected || response.hovered() || response.has_focus() {
-                                        crate::design::ACCENT
-                                    } else {
-                                        Color32::from_white_alpha(15)
-                                    },
-                                ),
-                                StrokeKind::Inside,
-                            );
-                            if let Some(Some(texture)) = self.textures.get(&entry.id) {
-                                ui.painter().image(
-                                    texture.id(),
-                                    rect.shrink(5.),
-                                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                                    Color32::WHITE,
-                                );
-                            } else {
-                                let letters: String = entry
-                                    .id
-                                    .rsplit(':')
-                                    .next()
-                                    .unwrap_or("?")
-                                    .chars()
-                                    .take(2)
-                                    .collect();
-                                ui.painter().text(
-                                    rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    letters,
-                                    FontId::monospace(12.),
-                                    Color32::GRAY,
-                                );
-                            }
-                            if response.clicked() {
-                                self.held = Some(entry.id.clone());
-                            }
-                            if favorites.contains(&entry.id) {
-                                ui.painter().text(
-                                    rect.right_top() + vec2(-3., 2.),
-                                    Align2::RIGHT_TOP,
-                                    "★",
-                                    FontId::proportional(11.),
-                                    crate::design::ACCENT,
-                                );
-                            }
-                            response.context_menu(|ui| {
-                                let marked = favorites.contains(&entry.id);
-                                if ui
-                                    .button(if marked {
-                                        t.recipe_unbookmark
-                                    } else {
-                                        t.recipe_bookmark
-                                    })
-                                    .clicked()
-                                {
-                                    if marked {
-                                        favorites.remove(&entry.id);
-                                    } else {
-                                        favorites.insert(entry.id.clone());
-                                    }
-                                    ctx.data_mut(|data| {
-                                        data.insert_persisted(favorites_id, favorites.clone())
-                                    });
-                                    ui.close();
-                                }
-                            });
-                            response.on_hover_ui(|ui| {
-                                ui.strong(entry.display_name(t.russian));
-                                ui.label(&entry.id);
-                                ui.colored_label(
-                                    crate::design::ACCENT,
-                                    source_label(files, &entry.source),
-                                );
-                            });
-                        }
-                    });
-                }
-            });
+        if let Some(entry) = result.picked {
+            self.held = Some(entry.id.clone());
         }
-        ui.horizontal(|ui| {
-            let before = self.item_page;
-            if ui
-                .add_enabled(self.item_page > 0, Button::new("‹"))
-                .clicked()
-            {
-                self.item_page -= 1;
-            }
-            ui.label(format!(
-                "{} / {pages}",
-                if pages == 0 { 0 } else { self.item_page + 1 }
-            ));
-            if ui
-                .add_enabled(self.item_page + 1 < pages, Button::new("›"))
-                .clicked()
-            {
-                self.item_page += 1;
-            }
-            if self.item_page != before {
-                self.icons = None;
-                visible.clear();
-            }
-        });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
             let hand_width = (ui.available_width() * 0.40).clamp(100., 340.);

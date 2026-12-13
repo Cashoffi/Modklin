@@ -1,10 +1,10 @@
 use crate::{
     design,
+    item_picker::ItemPickerWidget,
     locale::Text,
     loot_tables::{self, SaveMode},
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::item_pick_row,
     registry::{self, Entry, Kind as ResourceKind, Registry},
     worldgen::{
         self, CustomOre, CustomSpawn, Dimension, Distribution, FrequencyMode, ScannedOre,
@@ -44,7 +44,6 @@ pub struct WorldgenView {
     dimension: Dimension,
     ore_query: String,
     mob_query: String,
-    block_query: String,
     entity_query: String,
     active_ore_idx: Option<usize>,
     selected_mob: Option<String>,
@@ -842,11 +841,6 @@ impl WorldgenView {
             return;
         };
         ui.add(
-            TextEdit::singleline(&mut self.block_query)
-                .hint_text(t.wg_search_block)
-                .desired_width(ui.available_width()),
-        );
-        ui.add(
             Label::new(
                 RichText::new(t.wg_ores_pick_hint)
                     .size(11.5)
@@ -854,49 +848,19 @@ impl WorldgenView {
             )
             .wrap(),
         );
-        let needle = crate::item_names::normalize(&self.block_query);
-        let mut ids = HashSet::new();
-        let mut matches: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                if !matches!(entry.kind, ResourceKind::Block | ResourceKind::Item) {
-                    return None;
-                }
-                let score = entry.search_score(&needle)?;
-                ids.insert(entry.id.as_str()).then_some((score, entry))
-            })
-            .collect();
-        if !needle.is_empty() {
-            matches.sort_unstable_by(|(a, left), (b, right)| {
-                (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
-                    b,
-                    !right.id.starts_with("minecraft:"),
-                    right.id.as_str(),
-                ))
-            });
+        let result = ItemPickerWidget {
+            id: "worldgen_items",
+            registry: registry,
+            files: &project.files,
+            textures: &self.textures,
+            height: (max_height - 22.).max(125.),
+            tags: false,
+            enabled: self.active_ore_idx.is_some(),
+            selected: None,
         }
-        let has_slot = self.active_ore_idx.is_some();
-        let mut picked = None;
-        ScrollArea::vertical()
-            .id_salt(("wg_block_picker", &needle))
-            .max_height((max_height - 76.).max(80.))
-            .show_rows(ui, 48., matches.len(), |ui, range| {
-                for index in range {
-                    let entry = matches[index].1;
-                    visible_items.push(entry.id.clone());
-                    let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
-                    let clicked = ui
-                        .add_enabled_ui(has_slot, |ui| {
-                            item_pick_row(ui, t, entry, &project.files, icon, false, 34., 48.)
-                                .clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        picked = Some(entry.id.clone());
-                    }
-                }
-            });
+        .show(ui, t);
+        visible_items.extend(result.visible.into_iter().map(|entry| entry.id.clone()));
+        let picked = result.picked.map(|entry| entry.id.clone());
         if let (Some(id), Some(idx)) = (picked, self.active_ore_idx)
             && let Some(ore) = self.config.custom_ores.get_mut(idx)
         {

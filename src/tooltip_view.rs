@@ -1,9 +1,9 @@
 use crate::{
     design, gameplay,
+    item_picker::ItemPickerWidget,
     locale::Text,
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::item_pick_row,
     registry::{self, Entry, Kind as ResourceKind, Registry},
     tooltips::{self, NoteEntry},
 };
@@ -29,7 +29,6 @@ pub struct TooltipView {
     entries: Vec<NoteEntry>,
     selected_id: Option<String>,
     saved_query: String,
-    item_query: String,
     dirty: bool,
     saved_notice: bool,
     error: Option<String>,
@@ -618,11 +617,6 @@ impl TooltipView {
             return;
         };
         ui.add(
-            TextEdit::singleline(&mut self.item_query)
-                .hint_text(t.recipe_search_name)
-                .desired_width(ui.available_width()),
-        );
-        ui.add(
             Label::new(
                 RichText::new(t.tt_pick_hint)
                     .size(11.5)
@@ -630,51 +624,19 @@ impl TooltipView {
             )
             .wrap(),
         );
-        let needle = crate::item_names::normalize(&self.item_query);
-        let mut ids = HashSet::new();
-        let mut matches: Vec<_> = registry
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let allowed = matches!(entry.kind, ResourceKind::Item | ResourceKind::Block)
-                    || entry.kind == ResourceKind::Tag
-                        && entry.tag_registry.as_deref() == Some("item");
-                if !allowed {
-                    return None;
-                }
-                let score = entry.search_score(&needle)?;
-                ids.insert(entry.id.as_str()).then_some((score, entry))
-            })
-            .collect();
-        if !needle.is_empty() {
-            matches.sort_unstable_by(|(a, left), (b, right)| {
-                (a, !left.id.starts_with("minecraft:"), left.id.as_str()).cmp(&(
-                    b,
-                    !right.id.starts_with("minecraft:"),
-                    right.id.as_str(),
-                ))
-            });
+        let result = ItemPickerWidget {
+            id: "tooltip_items",
+            registry: registry,
+            files: &project.files,
+            textures: &self.textures,
+            height: (max_height - 22.).max(125.),
+            tags: true,
+            enabled: true,
+            selected: self.selected_id.as_deref(),
         }
-        if matches.is_empty() {
-            ui.weak(t.no_matches);
-        }
-        let mut picked_id = None;
-        ScrollArea::vertical()
-            .id_salt(("tooltip_item_picker", &needle))
-            .max_height((max_height - 76.).max(80.))
-            .show_rows(ui, 48., matches.len(), |ui, range| {
-                for index in range {
-                    let entry = matches[index].1;
-                    visible_items.push(entry.id.clone());
-                    let icon = self.textures.get(&entry.id).and_then(Option::as_ref);
-                    let selected = self.selected_id.as_ref() == Some(&entry.id);
-                    if item_pick_row(ui, t, entry, &project.files, icon, selected, 34., 48.)
-                        .clicked()
-                    {
-                        picked_id = Some(entry.id.clone());
-                    }
-                }
-            });
+        .show(ui, t);
+        visible_items.extend(result.visible.into_iter().map(|entry| entry.id.clone()));
+        let picked_id = result.picked.map(|entry| entry.id.clone());
         if let Some(id) = picked_id {
             if !self.entries.iter().any(|entry| entry.id == id) {
                 self.entries.push(NoteEntry {
@@ -867,6 +829,7 @@ mod tests {
             let text = language.text();
             for (size, light) in [(vec2(760., 460.), false), (vec2(1200., 740.), true)] {
                 let context = Context::default();
+                context.enable_accesskit();
                 design::apply_theme(&context, light);
                 let mut view = TooltipView::default();
                 let frame = |view: &mut TooltipView, events| {
@@ -930,7 +893,7 @@ mod tests {
                     "Bow"
                 };
                 for _ in 0..8 {
-                    if position(&output, bow_label).is_some() {
+                    if crate::item_picker::item_position(&output, bow_label).is_some() {
                         break;
                     }
                     let target = position(&output, text.tt_empty_saved)
@@ -948,7 +911,7 @@ mod tests {
                     );
                     output = frame(&mut view, vec![]);
                 }
-                let pick = position(&output, bow_label).unwrap();
+                let pick = crate::item_picker::item_position(&output, bow_label).unwrap();
                 click(&mut view, pick);
                 assert_eq!(view.selected_id.as_deref(), Some("minecraft:bow"));
 

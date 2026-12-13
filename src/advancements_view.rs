@@ -1,12 +1,12 @@
 use crate::{
     advancements::{self, AdvDoc, AdvScan, CriterionEdit, CriterionKind, FrameType},
     design,
+    item_picker::ItemPickerWidget,
     locale::Text,
     loot_tables::{self, SaveMode},
     patchouli,
     project::Project,
     recipe_assets::{Icon, Source},
-    recipe_view::item_pick_row,
     registry::{self, Kind as ResourceKind, Registry},
 };
 use eframe::egui::*;
@@ -40,7 +40,6 @@ pub struct AdvancementsView {
     modified: HashSet<String>,
     removed: HashSet<String>,
     picker_target: Option<PickerTarget>,
-    item_query: String,
     xp_draft: String,
     show_json: bool,
     pan: Vec2,
@@ -1153,36 +1152,25 @@ impl AdvancementsView {
                     ui.separator();
                     ui.add_space(4.);
                     if let Some(reg) = registry {
-                        ui.add(
-                            TextEdit::singleline(&mut self.item_query)
-                                .hint_text(t.ip_search_item)
-                                .desired_width(ui.available_width()),
-                        );
                         ui.add_space(4.);
-                        let needle = crate::item_names::normalize(&self.item_query);
-                        let mut ids = HashSet::new();
-                        let matches: Vec<_> = reg
-                            .entries
-                            .iter()
-                            .filter_map(|e| {
-                                if !matches!(e.kind, ResourceKind::Item | ResourceKind::Block) {
-                                    return None;
-                                }
-                                let score = e.search_score(&needle)?;
-                                ids.insert(e.id.as_str()).then_some((score, e))
-                            })
-                            .take(40)
-                            .collect();
-                        let mut picked = None;
-                        for (_, entry) in matches {
-                            visible_items.push((entry.id.clone(), entry.source.to_string()));
-                            let tex = self.textures.get(&entry.id).and_then(Option::as_ref);
-                            if item_pick_row(ui, t, entry, &project.files, tex, false, 28., 40.)
-                                .clicked()
-                            {
-                                picked = Some(entry.id.clone());
-                            }
+                        let result = ItemPickerWidget {
+                            id: "advancements_items",
+                            registry: reg,
+                            files: &project.files,
+                            textures: &self.textures,
+                            height: 280.,
+                            tags: false,
+                            enabled: true,
+                            selected: None,
                         }
+                        .show(ui, t);
+                        visible_items.extend(
+                            result
+                                .visible
+                                .into_iter()
+                                .map(|entry| (entry.id.clone(), entry.source.to_string())),
+                        );
+                        let picked = result.picked.map(|entry| entry.id.clone());
                         if let Some(id) = picked
                             && let Some(doc) = self.scan.docs.get_mut(&selected_id)
                         {
