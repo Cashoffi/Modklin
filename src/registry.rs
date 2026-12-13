@@ -2,7 +2,7 @@ use crate::config_files::{open_mod, regular};
 use crate::item_names::{self, Languages, MAX_LANGUAGE_BYTES, Names};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Cursor};
 use std::path::Path;
 use std::sync::Arc;
 use zip::ZipArchive;
@@ -11,6 +11,13 @@ const MAX_IDS: usize = 100_000;
 const MAX_ARCHIVE_ENTRIES: usize = 200_000;
 const MAX_LOCAL_ENTRIES: usize = 25_000;
 const MAX_DEPTH: usize = 24;
+pub(crate) const MAX_EMBEDDED_ASSET_JAR: u64 = 32 * 1024 * 1024;
+const MAX_EMBEDDED_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_EMBEDDED_ASSET_JARS: usize = 48;
+
+pub(crate) fn asset_archive_path(source: &str) -> &str {
+    source.split_once("!/").map_or(source, |(outer, _)| outer)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Kind {
@@ -65,6 +72,8 @@ struct Builder {
     ids: BTreeMap<(Kind, String, Option<String>), Arc<str>>,
     report: Registry,
     languages: Languages,
+    embedded_bytes: u64,
+    embedded_jars: usize,
 }
 
 impl Builder {
@@ -119,6 +128,64 @@ impl Builder {
                 }
             }
             assets.entry(namespace).or_default().push(source.clone());
+        }
+        if source.starts_with("mods/") {
+            self.embedded_assets(&mut archive, &source);
+        }
+    }
+
+    fn embedded_assets(&mut self, archive: &mut ZipArchive<File>, source: &str) {
+        let paths = if archive
+            .index_for_name("META-INF/jarjar/metadata.json")
+            .is_some()
+        {
+            crate::neoforge::read_archive(archive).map(|(_, paths)| paths)
+        } else if archive.index_for_name(crate::fabric::METADATA).is_some() {
+            crate::fabric::read_archive(archive).map(|(_, paths)| paths)
+        } else {
+            return;
+        };
+        for path in paths.unwrap_or_default() {
+            let remaining = MAX_EMBEDDED_ASSET_BYTES.saturating_sub(self.embedded_bytes);
+            if remaining == 0 || self.embedded_jars >= MAX_EMBEDDED_ASSET_JARS {
+                self.report.limited = true;
+                break;
+            }
+            self.embedded_jars += 1;
+            let limit = remaining.min(MAX_EMBEDDED_ASSET_JAR);
+            if archive
+                .by_name(&path)
+                .is_ok_and(|entry| entry.size() > limit)
+            {
+                self.report.limited = true;
+                continue;
+            }
+            let Ok(Some(bytes)) = crate::jar::read_entry(archive, &path, limit) else {
+                continue;
+            };
+            self.embedded_bytes += bytes.len() as u64;
+            let Ok(nested) = ZipArchive::new(Cursor::new(bytes)) else {
+                continue;
+            };
+            if nested.len() > MAX_ARCHIVE_ENTRIES {
+                self.report.limited = true;
+                continue;
+            }
+            let namespaces: HashSet<_> = nested
+                .file_names()
+                .filter_map(|resource| {
+                    let (namespace, _) = resource.strip_prefix("assets/")?.split_once('/')?;
+                    valid_component(namespace).then_some(namespace)
+                })
+                .collect();
+            let provider: Arc<str> = format!("{source}!/{path}").into();
+            let assets = Arc::make_mut(&mut self.report.asset_sources);
+            for namespace in namespaces {
+                assets
+                    .entry(namespace.into())
+                    .or_default()
+                    .push(provider.clone());
+            }
         }
     }
 

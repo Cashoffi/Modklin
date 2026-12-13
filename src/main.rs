@@ -25,6 +25,8 @@ mod locale;
 mod loot_table_view;
 mod loot_tables;
 mod maven;
+mod mc_icon_cache;
+mod mc_model_renderer;
 mod neoforge;
 mod patchouli;
 mod patchouli_view;

@@ -1,5 +1,7 @@
 use crate::{
     config_files::{open_mod, regular},
+    mc_icon_cache::IconCache,
+    mc_model_renderer::{self, SIZE},
     recipes::valid_id,
 };
 use serde_json::Value;
@@ -50,6 +52,7 @@ pub struct Icon {
 
 enum Files<'a> {
     Jar(ZipArchive<File>),
+    Nested(ZipArchive<Cursor<Vec<u8>>>),
     Local(&'a Path),
 }
 
@@ -87,6 +90,10 @@ impl Files<'_> {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 file.take(limit + 1).read_to_end(&mut bytes)?;
+            }
+            Self::Nested(archive) => {
+                return crate::jar::read_entry(archive, entry, limit)?
+                    .ok_or_else(|| io::ErrorKind::NotFound.into());
             }
             Self::Local(root) => {
                 let mut path = root.to_path_buf();
@@ -135,12 +142,30 @@ impl Assets<'_> {
             .into_iter()
             .flatten()
             .map(AsRef::as_ref);
+        let vanilla = self
+            .source
+            .client
+            .as_ref()
+            .filter(|_| namespace == "minecraft")
+            .and_then(|path| path.file_name()?.to_str());
         for source in std::iter::once(preferred)
             .chain(sources.filter(|source| *source != preferred))
             .take(12)
+            .chain(vanilla.filter(|source| *source != preferred))
         {
             if self.opened.len() >= 64 && !self.opened.contains_key(source) {
                 self.opened.clear();
+            }
+            if source.contains("!/")
+                && !self.opened.contains_key(source)
+                && self
+                    .opened
+                    .keys()
+                    .filter(|source| source.contains("!/"))
+                    .count()
+                    >= 2
+            {
+                self.opened.retain(|source, _| !source.contains("!/"));
             }
             let files = self
                 .opened
@@ -164,7 +189,19 @@ impl Assets<'_> {
 impl Source {
     fn open(&self, source: &str) -> io::Result<Files<'_>> {
         if source.starts_with("mods/") {
-            Ok(Files::Jar(open_mod(&self.game, source)?))
+            let outer = crate::registry::asset_archive_path(source);
+            let mut archive = open_mod(&self.game, outer)?;
+            if let Some((_, entry)) = source.split_once("!/") {
+                let bytes = crate::jar::read_entry(
+                    &mut archive,
+                    entry,
+                    crate::registry::MAX_EMBEDDED_ASSET_JAR,
+                )?
+                .ok_or(io::ErrorKind::NotFound)?;
+                Ok(Files::Nested(ZipArchive::new(Cursor::new(bytes))?))
+            } else {
+                Ok(Files::Jar(archive))
+            }
         } else if source.starts_with("kubejs/") {
             Ok(Files::Local(&self.game))
         } else if let Some(client) = &self.client
@@ -194,13 +231,54 @@ impl Source {
             source: self,
             opened: HashMap::new(),
         };
+        let cache = IconCache::for_source(self);
         for (id, source) in requests {
             let preferred = if source.starts_with("kubejs/") {
                 "kubejs/"
             } else {
                 &source
             };
-            let picture = icon(&mut assets, preferred, &id);
+            let cached = cache.as_ref().and_then(|cache| cache.get(&id, preferred));
+            let picture = cached
+                .or_else(|| {
+                    let image = mc_model_renderer::render(&id, &mut |namespace, path, limit| {
+                        assets.bytes(preferred, namespace, path, limit)
+                    })
+                    .or_else(|| {
+                        let fallback = icon(&mut assets, preferred, &id)?;
+                        let image = image::RgbaImage::from_raw(
+                            fallback.width as u32,
+                            fallback.height as u32,
+                            fallback.rgba,
+                        )?;
+                        let ratio = SIZE as f32 / image.width().max(image.height()) as f32;
+                        let width = (image.width() as f32 * ratio).round().max(1.) as u32;
+                        let height = (image.height() as f32 * ratio).round().max(1.) as u32;
+                        let resized = image::imageops::resize(
+                            &image,
+                            width,
+                            height,
+                            image::imageops::FilterType::Nearest,
+                        );
+                        let mut canvas = image::RgbaImage::new(SIZE, SIZE);
+                        image::imageops::overlay(
+                            &mut canvas,
+                            &resized,
+                            i64::from((SIZE - width) / 2),
+                            i64::from((SIZE - height) / 2),
+                        );
+                        Some(canvas)
+                    })?;
+                    if let Some(cache) = &cache {
+                        cache.put(&id, preferred, &image);
+                    }
+                    Some(image)
+                })
+                .map(|image| Icon {
+                    width: SIZE as usize,
+                    height: SIZE as usize,
+                    rgba: image.into_raw(),
+                });
             if !publish((id, picture)) {
                 break;
             }
@@ -539,7 +617,7 @@ fn decode_icon(bytes: Vec<u8>, animated: bool) -> Option<Icon> {
         image = image.crop_imm(0, 0, width, width);
     }
     let image = if animated {
-        image.resize(40, 40, image::imageops::FilterType::Nearest)
+        image.resize(SIZE, SIZE, image::imageops::FilterType::Nearest)
     } else {
         image.thumbnail(40, 40)
     }
@@ -705,6 +783,49 @@ mod tests {
                 .recipe("mods/example.jar", "demo:hammer")?
                 .contains("minecraft:crafting_shapeless")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn renders_geometry_with_a_texture_from_a_bundled_mod() -> io::Result<()> {
+        use image::ImageEncoder;
+        let directory = tempfile::tempdir()?;
+        let game = directory.path();
+        std::fs::create_dir(game.join("mods"))?;
+        let options = zip::write::SimpleFileOptions::default();
+        let mut nested = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        nested.start_file("assets/bundled/textures/block/blue.png", options)?;
+        image::codecs::png::PngEncoder::new(&mut nested)
+            .write_image(&[3, 7, 229, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let nested = nested.finish()?.into_inner();
+        let mut outer = zip::ZipWriter::new(File::create(game.join("mods/bundle.jar"))?);
+        outer.start_file("META-INF/jarjar/metadata.json", options)?;
+        outer.write_all(br#"{"jars":[{"path":"META-INF/jarjar/bundled.jar"}]}"#)?;
+        outer.start_file("META-INF/jarjar/bundled.jar", options)?;
+        outer.write_all(&nested)?;
+        outer.start_file("assets/example/models/item/panel.json", options)?;
+        outer.write_all(
+            br##"{
+          "display":{"gui":{"scale":[0.5,0.5,0.5]}},
+          "textures":{"side":"bundled:block/blue"},
+          "elements":[{"from":[0,0,0],"to":[16,16,16],"shade":false,
+            "faces":{"south":{"texture":"#side"}}}]
+        }"##,
+        )?;
+        outer.finish()?;
+        let index = crate::registry::build(game, None, None, &["mods/bundle.jar".into()]);
+        let source = Source {
+            game: game.into(),
+            client: None,
+            asset_sources: index.asset_sources,
+        };
+        let icons = source.icons(vec![("example:panel".into(), "mods/bundle.jar".into())]);
+        let icon = icons[0].1.as_ref().expect("bundled texture should render");
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(&icon.rgba[..4], &[0; 4]);
+        let center = 4 * (32 * icon.width + 32);
+        assert_eq!(&icon.rgba[center..center + 4], &[3, 7, 229, 255]);
         Ok(())
     }
 }
