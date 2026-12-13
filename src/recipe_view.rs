@@ -489,6 +489,9 @@ impl RecipeView {
                 Ok(Ok((id, raw, replace))) => {
                     self.importing = None;
                     self.apply_imported_recipe(id, raw, replace);
+                    if self.browser.active && self.browser.editing && replace {
+                        self.browser.bind_original(&self.draft);
+                    }
                 }
                 Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
                     self.importing = None;
@@ -2033,6 +2036,14 @@ impl RecipeView {
             ui.vertical(|ui| {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.;
+                    if this.importing.is_some() {
+                        ui.spinner();
+                        return;
+                    }
+                    if this.import_failed {
+                        ui.weak(t.recipe_archive_error);
+                        return;
+                    }
                     if this.browser.active {
                         ui.spacing_mut().item_spacing.y = 4.;
                         let w = ui.available_width().min(960.);
@@ -2041,17 +2052,9 @@ impl RecipeView {
                             ui.add_space((ui.available_width() - w) * 0.5);
                             ui.vertical(|ui| {
                                 ui.set_width(w);
-                                this.dump_card(ui, t, &mut visible, minecraft);
+                                this.dump_card(ui, t, &mut visible);
                             });
                         });
-                        return;
-                    }
-                    if this.importing.is_some() {
-                        ui.spinner();
-                        return;
-                    }
-                    if this.import_failed {
-                        ui.weak(t.recipe_archive_error);
                         return;
                     }
                     let active_tab = this.station_tabs(ui, t);
@@ -2115,7 +2118,7 @@ impl RecipeView {
                             if let Some(original) =
                                 registry.and_then(|reg| browser::Browser::original(reg, id.clone()))
                             {
-                                this.browser.active = false;
+                                this.browser.editing = true;
                                 this.draft = Draft::default();
                                 this.import_recipe(ui.ctx(), assets, original, true);
                             } else {
@@ -2147,6 +2150,10 @@ impl RecipeView {
                             this.browser.create();
                         }
                     });
+                    return;
+                }
+                if this.browser.patch_failed {
+                    ui.colored_label(ui.visuals().warn_fg_color, t.recipe_slot_mismatch);
                     return;
                 }
                 if this.browser.creating() && this.browser.pages.is_empty() {
@@ -2394,12 +2401,10 @@ impl RecipeView {
                 && script.is_ok();
             let export = self.draft.recipe_json(minecraft);
             let controls = |ui: &mut Ui| {
-                if ui
-                    .add_enabled(
-                        !self.draft.replaces,
-                        Button::new(t.recipe_clear).min_size(vec2(0., 34.)),
-                    )
-                    .clicked()
+                if !self.draft.replaces
+                    && ui
+                        .add(Button::new(t.recipe_clear).min_size(vec2(0., 34.)))
+                        .clicked()
                 {
                     if self.browser.creating() {
                         self.browser.clear_template();

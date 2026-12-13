@@ -1390,6 +1390,27 @@ mod tests {
                     output = frame(&mut editor, vec![]);
                 }
                 assert!(position(&output, text.recipe_code).is_none());
+                if size.x >= 1920. {
+                    click(
+                        &mut editor,
+                        position(&output, text.recipe_edit_exact).unwrap(),
+                    );
+                    for _ in 0..100 {
+                        output = frame(&mut editor, vec![]);
+                        if position(&output, text.recipe_code).is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    assert!(position(&output, text.recipe_code).is_some());
+                    assert!(position(&output, text.recipe_json).is_some());
+                    assert!(position(&output, text.recipe_ingredients).is_none());
+                    assert!(
+                        crate::item_picker::item_position(&output, "create:crushing").is_some()
+                    );
+                    click(&mut editor, position(&output, text.recipe_back).unwrap());
+                    output = frame(&mut editor, vec![]);
+                }
                 click(
                     &mut editor,
                     position(&output, text.recipe_create_new).unwrap(),

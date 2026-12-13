@@ -282,6 +282,75 @@ pub fn empty_slots(category: &str, source: &[Slot]) -> Vec<Slot> {
     slots
 }
 
+// EMI describes the layout, not the serializer. Only patch fields that were
+// changed in the card, keeping conditions, fluid tags and mod-specific data.
+pub fn patch_original(raw: &str, original: &[Slot], edited: &[Slot]) -> Option<String> {
+    use crate::recipes::{
+        parse_machine_template, set_machine_slot_chance, set_machine_slot_count,
+        set_machine_slot_id,
+    };
+    let mut json: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let template = parse_machine_template(&json)?;
+    if original.len() != edited.len() {
+        return None;
+    }
+    for output in [false, true] {
+        let fields = if output {
+            &template.results
+        } else {
+            &template.ingredients
+        };
+        let pairs: Vec<_> = original
+            .iter()
+            .zip(edited)
+            .filter(|(s, _)| s.role == if output { "output" } else { "input" })
+            .collect();
+        for (index, &(before, after)) in pairs.iter().enumerate() {
+            if before.entries == after.entries
+                && before.count == after.count
+                && before.chance == after.chance
+            {
+                continue;
+            }
+            // Viewer-only auxiliary slots and reordered arrays must never shift an edit.
+            let field = fields.get(index)?;
+            let fluid_tag = before.kind == "fluid"
+                && field.id_key == "tag"
+                && field.count == Some(before.count)
+                && pairs.iter().filter(|(s, _)| s.kind == "fluid").count() == 1
+                && fields
+                    .iter()
+                    .filter(|f| f.count == Some(before.count) && f.id_key == "tag")
+                    .count()
+                    == 1;
+            if !before.entries.contains(&field.id) && !fluid_tag {
+                return None;
+            }
+            if before.entries != after.entries {
+                let id = after.entries.first()?;
+                if before.kind == "fluid"
+                    || (field.id_key == "id" && id.starts_with('#'))
+                    || !set_machine_slot_id(&mut json, field, id)
+                {
+                    return None;
+                }
+            }
+            if before.count != after.count
+                && (!field.supports_count || !set_machine_slot_count(&mut json, field, after.count))
+            {
+                return None;
+            }
+            if before.chance != after.chance
+                && (!field.supports_chance
+                    || !set_machine_slot_chance(&mut json, field, after.chance))
+            {
+                return None;
+            }
+        }
+    }
+    serde_json::to_string_pretty(&json).ok()
+}
+
 pub fn new_draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
     let mut recipe = draft(category, slots, modern);
     if recipe.kind == Kind::Custom
@@ -297,6 +366,10 @@ pub fn new_draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
 
 // Viewer slots describe a display, not a serializer. Keep inferred recipes as new drafts.
 pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
+    let category = match category {
+        "create:packing" => "create:compacting",
+        other => other,
+    };
     let kind = match category {
         "minecraft:crafting" | "minecraft:crafting_shaped" => Kind::Shaped,
         "minecraft:crafting_shapeless" => Kind::Shapeless,
@@ -455,6 +528,28 @@ mod tests {
         assert!(!exact_id("emi:grouped"));
         assert!(!exact_id("demo:/grouped"));
         Ok(())
+    }
+    #[test]
+    fn compacting_preserves_the_serializer_and_fluid_tag() {
+        let raw = r#"{"type":"create:compacting","ingredients":[{"type":"neoforge:tag","amount":810,"tag":"c:molten_steel"}],"results":[{"id":"demo:steel_block"}],"heatRequirement":"heated","neoforge:conditions":[{"type":"demo:test"}]}"#;
+        let slots:Vec<Slot>=serde_json::from_value(json!([
+        {"role":"input","kind":"fluid","x":35,"y":50,"width":18,"height":18,"entries":["demo:molten_steel"],"count":810},
+        {"role":"output","kind":"item","x":141,"y":50,"width":18,"height":18,"entries":["demo:steel_block"]}
+        ])).unwrap();
+        let mut edited = slots.clone();
+        edited[1].entries = vec!["demo:other".into()];
+        let read = |s: &[Slot]| {
+            serde_json::from_str::<serde_json::Value>(&patch_original(raw, &slots, s).unwrap())
+                .unwrap()
+        };
+        let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+        expected["results"][0]["id"] = json!("demo:other");
+        assert_eq!(read(&edited), expected);
+        edited[0].count = 900;
+        expected["ingredients"][0]["amount"] = json!(900);
+        assert_eq!(read(&edited), expected);
+        edited[1].entries.clear();
+        assert!(patch_original(raw, &slots, &edited).is_none());
     }
     fn fixture(game: &Path) -> std::io::Result<()> {
         let root = game.join(".modklin").join("dump");

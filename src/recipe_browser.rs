@@ -27,6 +27,8 @@ pub(super) struct Browser {
     pub data: Option<Arc<Dump>>,
     pub active: bool,
     pub editing: bool,
+    original_json: Option<String>,
+    pub patch_failed: bool,
     creation: Option<Creation>,
     pub uses: Option<bool>,
     pub pick: Option<String>,
@@ -90,7 +92,15 @@ impl Browser {
         self.selected = None;
     }
 
+    pub fn bind_original(&mut self, draft: &Draft) {
+        self.original_json = (draft.kind == Kind::Custom).then(|| draft.custom.clone());
+        self.patch_failed = false;
+        self.pick = None;
+        self.selected = None;
+    }
     pub fn resume(&mut self) {
+        self.original_json = None;
+        self.patch_failed = false;
         if let Some(origin) = self.creation.take() {
             self.query = origin.query;
             self.uses = origin.uses;
@@ -293,14 +303,7 @@ fn step(ui: &mut Ui, index: &mut usize, len: usize, title: &str, width: f32) -> 
     before != *index
 }
 impl RecipeView {
-    pub(super) fn dump_card(
-        &mut self,
-        ui: &mut Ui,
-        t: &Text,
-
-        visible: &mut Vec<String>,
-        minecraft: Option<&str>,
-    ) {
+    pub(super) fn dump_card(&mut self, ui: &mut Ui, t: &Text, visible: &mut Vec<String>) {
         let b = &mut self.browser;
         let d = b.data.clone().unwrap();
         if b.pages.is_empty() {
@@ -669,7 +672,20 @@ impl RecipeView {
                         });
                     }
                 }
-                if changed {
+                if changed && let Some(raw) = &b.original_json {
+                    if let Some(json) = recipe_dump::patch_original(raw, &r.slots, &b.slots) {
+                        self.draft.custom = json;
+                        self.draft.output = b
+                            .slots
+                            .iter()
+                            .find(|s| s.output())
+                            .and_then(|s| s.entries.first())
+                            .cloned();
+                        b.patch_failed = false;
+                    } else {
+                        b.patch_failed = true;
+                    }
+                } else if changed {
                     let build = if creating {
                         recipe_dump::new_draft
                     } else {
@@ -678,6 +694,9 @@ impl RecipeView {
                     let mut draft = build(&c.id, &b.slots, modern);
                     draft.id = self.draft.id.clone();
                     draft.replaces = self.draft.replaces;
+                    if draft.replaces && self.draft.kind != Kind::Custom {
+                        draft.kind = self.draft.kind;
+                    }
                     draft.ticks = self.draft.ticks;
                     draft.experience = self.draft.experience;
                     self.draft = draft;
@@ -700,27 +719,32 @@ impl RecipeView {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.weak(t.recipe_inferred);
-            if b.creating() {
-                if self.draft.kind == Kind::Custom {
-                    ui.toggle_value(&mut self.show_json, t.recipe_json);
+            if let Some(raw) = &b.original_json {
+                if ui.button(t.config_discard).clicked()
+                    && let Some((ci, ri)) = b.current
+                {
+                    b.slots = d.categories[ci].recipes[ri].slots.clone();
+                    self.draft.custom = raw.clone();
+                    self.draft.output = b
+                        .slots
+                        .iter()
+                        .find(|s| s.output())
+                        .and_then(|s| s.entries.first())
+                        .cloned();
+                    b.patch_failed = false;
+                    b.selected = None;
+                    b.pick = None;
                 }
-                return;
-            }
-            let json = self.draft.recipe_json(minecraft);
-            if ui
-                .add_enabled(json.is_some(), Button::new(t.recipe_json))
-                .clicked()
-                && let Some(json) = json
+            } else if b.creating()
+                || self.template_origin.is_none() && self.draft.kind == Kind::Custom
             {
-                self.draft.custom = json;
-                self.draft.kind = Kind::Custom;
-                self.show_json = true;
-                self.choose_machine = false;
-                b.active = false;
+                ui.weak(t.recipe_inferred);
+            }
+            if self.draft.kind == Kind::Custom {
+                ui.toggle_value(&mut self.show_json, t.recipe_json);
             }
         });
-        if b.creating() && self.show_json {
+        if self.show_json && self.draft.kind == Kind::Custom {
             ui.weak(t.recipe_json_rebuild);
             ui.add(
                 TextEdit::multiline(&mut self.draft.custom)
@@ -802,7 +826,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        view.dump_card(ui, lang.text(), &mut visible, Some("1.21.1"));
+                        view.dump_card(ui, lang.text(), &mut visible);
                         assert!(ui.min_rect().width() <= 460.);
                     });
                 },
@@ -831,12 +855,7 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().show(ctx, |ui| {
-                            view.dump_card(
-                                ui,
-                                Language::English.text(),
-                                &mut vec![],
-                                Some("1.21.1"),
-                            )
+                            view.dump_card(ui, Language::English.text(), &mut vec![])
                         });
                     },
                 );
@@ -893,7 +912,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        view.dump_card(ui, Language::Russian.text(), &mut vec![], Some("1.21.1"))
+                        view.dump_card(ui, Language::Russian.text(), &mut vec![])
                     });
                 },
             );
@@ -938,7 +957,7 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    view.dump_card(ui, Language::English.text(), &mut vec![], Some("1.21.1"))
+                    view.dump_card(ui, Language::English.text(), &mut vec![])
                 });
             },
         );
@@ -961,12 +980,7 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().show(ctx, |ui| {
-                            view.dump_card(
-                                ui,
-                                Language::Russian.text(),
-                                &mut vec![],
-                                Some("1.21.1"),
-                            );
+                            view.dump_card(ui, Language::Russian.text(), &mut vec![]);
                         });
                     },
                 );
@@ -980,12 +994,7 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().show(ctx, |ui| {
-                            view.dump_card(
-                                ui,
-                                Language::Russian.text(),
-                                &mut vec![],
-                                Some("1.21.1"),
-                            )
+                            view.dump_card(ui, Language::Russian.text(), &mut vec![])
                         });
                     },
                 );
