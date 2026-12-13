@@ -6,6 +6,7 @@ use crate::{
     project::Project,
     registry::Registry,
     tooltip_view::{self, TooltipView},
+    trade_view::{self, TradeView},
 };
 use eframe::egui::*;
 use std::io;
@@ -28,6 +29,8 @@ pub struct GameplayView {
     loot_tables: LootTableView,
     tooltips_open: bool,
     tooltips: TooltipView,
+    trades_open: bool,
+    trades: TradeView,
 }
 
 impl GameplayView {
@@ -38,6 +41,7 @@ impl GameplayView {
         self.scan_error = None;
         self.loot_tables.invalidate();
         self.tooltips.invalidate();
+        self.trades.invalidate();
     }
 
     fn poll(&mut self) {
@@ -190,6 +194,19 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.trades_open {
+            match self
+                .trades
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(trade_view::Action::Close) => self.trades_open = false,
+                Some(trade_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(trade_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -316,6 +333,9 @@ impl GameplayView {
                 self.selected = None;
             } else if feature == Feature::Tooltips {
                 self.tooltips_open = true;
+                self.selected = None;
+            } else if feature == Feature::VillagerTrades {
+                self.trades_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };

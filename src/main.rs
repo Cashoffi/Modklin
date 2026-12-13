@@ -28,6 +28,8 @@ mod registry_view;
 mod report;
 mod tooltip_view;
 mod tooltips;
+mod trade_view;
+mod trades;
 mod versions;
 mod workspace;
 
