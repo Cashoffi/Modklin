@@ -3,11 +3,16 @@ use crate::{
     locale::Text,
     project::ProjectFile,
     recipe_assets::{Icon, Machines, RecipeRef, Source},
-    recipes::{self, Draft, Error, Kind, MachineSlot, MachineTemplate},
+    recipes::{
+        self, CustomRecipeEntry, CustomRecipeKind, Draft, Error, Kind, MachineSlot,
+        MachineTemplate, RecipePayload,
+    },
     registry::{Entry, Kind as ResourceKind, Registry},
 };
 use eframe::egui::*;
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 type Icons = (String, Option<Icon>);
@@ -15,7 +20,7 @@ type ImportedRecipe = std::io::Result<(String, String, bool)>;
 
 pub enum Action {
     Build,
-    Save(String, String),
+    Sync(Vec<CustomRecipeEntry>, Vec<String>),
     Export(std::path::PathBuf, String),
     Close,
 }
@@ -46,6 +51,11 @@ pub struct RecipeView {
     template_origin: Option<String>,
     show_json: bool,
     reset_scroll: bool,
+    show_my_recipes: bool,
+    my_recipes: Vec<CustomRecipeEntry>,
+    my_recipes_query: String,
+    editing_entry_id: Option<String>,
+    loaded_game: Option<PathBuf>,
 }
 
 impl Default for RecipeView {
@@ -70,6 +80,11 @@ impl Default for RecipeView {
             template_origin: None,
             show_json: false,
             reset_scroll: false,
+            show_my_recipes: false,
+            my_recipes: Vec::new(),
+            my_recipes_query: String::new(),
+            editing_entry_id: None,
+            loaded_game: None,
         }
     }
 }
@@ -1394,6 +1409,15 @@ impl RecipeView {
         active_tab
     }
 
+    fn ensure_my_recipes(&mut self, game: &Path) {
+        if self.loaded_game.as_deref() == Some(game) {
+            return;
+        }
+        self.loaded_game = Some(game.to_path_buf());
+        self.my_recipes = recipes::load_custom_recipes(game).unwrap_or_default();
+        self.editing_entry_id = None;
+    }
+
     pub fn show_header(
         &mut self,
         ui: &mut Ui,
@@ -1402,7 +1426,9 @@ impl RecipeView {
         assets: &Source,
     ) -> Option<Action> {
         self.poll(ui.ctx());
+        self.ensure_my_recipes(&assets.game);
         let mut close = false;
+        let mut action = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{} › {}", t.gameplay, t.recipe_builder))
@@ -1417,17 +1443,36 @@ impl RecipeView {
                             .selectable_label(kind == self.draft.kind, label(t, kind))
                             .clicked()
                         {
+                            self.show_my_recipes = false;
                             self.set_kind(kind);
                         }
                     }
                 });
+            let my_label = format!("{} ({})", t.recipe_my_recipes, self.my_recipes.len());
+            let my_btn = if self.show_my_recipes {
+                Button::new(
+                    RichText::new(my_label)
+                        .strong()
+                        .color(Color32::from_gray(20)),
+                )
+                .fill(crate::design::ACCENT)
+            } else {
+                Button::new(my_label)
+            };
+            if ui.add(my_btn).clicked() {
+                self.show_my_recipes = !self.show_my_recipes;
+            }
             if ui.button(t.config_close).clicked() {
                 close = true;
             }
         });
-        ui.add_space(6.);
-        self.recipe_search(ui, t, registry, assets);
-        close.then_some(Action::Close)
+        if !self.show_my_recipes {
+            ui.add_space(6.);
+            if let Some(a) = self.recipe_search(ui, t, registry, assets) {
+                action = Some(a);
+            }
+        }
+        if close { Some(Action::Close) } else { action }
     }
 
     fn recipe_search(
@@ -1436,7 +1481,8 @@ impl RecipeView {
         t: &Text,
         registry: Option<&Registry>,
         assets: &Source,
-    ) {
+    ) -> Option<Action> {
+        let mut action = None;
         let width = ui.available_width();
         let can_choose_machine = self.draft.kind == Kind::Custom
             && (!self.choose_machine || !self.draft.custom.is_empty());
@@ -1510,6 +1556,19 @@ impl RecipeView {
             } else if !self.recipe_query.is_empty() {
                 ui.weak(t.no_matches);
             }
+            let remove_target = if self.draft.replaces && recipes::valid_id(self.draft.id.trim()) {
+                Some(self.draft.id.trim().to_owned())
+            } else {
+                self.recipe_match.as_ref().map(|r| r.id.clone())
+            };
+            if let Some(target_id) = remove_target {
+                let rm_btn = Button::new(
+                    RichText::new(t.recipe_remove_from_game).color(ui.visuals().error_fg_color),
+                );
+                if ui.add(rm_btn).clicked() {
+                    action = Some(self.remove_game_recipe(t, target_id));
+                }
+            }
             if can_choose_machine && ui.button(t.recipe_machine_choose).clicked() {
                 self.choose_machine = !self.choose_machine;
                 self.show_json = false;
@@ -1521,11 +1580,12 @@ impl RecipeView {
                 ui.colored_label(ui.visuals().error_fg_color, t.recipe_archive_error);
             }
         };
-        if width >= 600. {
+        if width >= 920. {
             ui.horizontal(row);
         } else {
             ui.horizontal_wrapped(row);
         }
+        action
     }
     pub fn show(
         &mut self,
@@ -1537,6 +1597,10 @@ impl RecipeView {
         availability: Availability,
         minecraft: Option<&str>,
     ) -> Option<Action> {
+        self.ensure_my_recipes(&assets.game);
+        if self.show_my_recipes {
+            return self.show_my_recipes_tab(ui, t, registry, assets, availability);
+        }
         let width = ui.available_width();
         let height = ui.available_height().max(80.);
         let reset_scroll = std::mem::take(&mut self.reset_scroll);
@@ -1597,7 +1661,7 @@ impl RecipeView {
             let controls = ui.vertical(|ui| {
                 this.fields(ui, t);
                 ui.add_space(6.);
-                if let Some(next) = this.script_panel(ui, t, &availability, minecraft) {
+                if let Some(next) = this.script_panel(ui, t, registry, &availability, minecraft) {
                     action = Some(next);
                 }
             });
@@ -1695,6 +1759,7 @@ impl RecipeView {
         &mut self,
         ui: &mut Ui,
         t: &Text,
+        registry: Option<&Registry>,
         mode: &Availability,
         minecraft: Option<&str>,
     ) -> Option<Action> {
@@ -1825,9 +1890,9 @@ impl RecipeView {
                     let save_response = ui.add_enabled(enabled, save.min_size(vec2(0., 34.)));
                     ui.visuals_mut().disabled_alpha = disabled_alpha;
                     if save_response.clicked()
-                        && let Ok(code) = &script
+                        && let Ok(fragment) = self.draft.fragment()
                     {
-                        action = Some(Action::Save(self.filename.trim().to_owned(), code.clone()));
+                        action = Some(self.save_current_recipe(t, registry, fragment));
                     }
                 };
                 let button_width = [t.recipe_export_json, t.recipe_copy, t.recipe_save]
@@ -1865,6 +1930,339 @@ impl RecipeView {
                 ui.weak(t.recipe_copied);
             }
         });
+        action
+    }
+
+    fn next_auto_id(&self) -> String {
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("modklin:recipe_{n}");
+            if self.my_recipes.iter().all(|e| e.id != candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn station_title(&self, t: &Text) -> String {
+        if self.draft.kind == Kind::Custom
+            && let Some(origin) = &self.template_origin
+        {
+            return origin.clone();
+        }
+        label(t, self.draft.kind).to_string()
+    }
+
+    fn save_current_recipe(
+        &mut self,
+        t: &Text,
+        registry: Option<&Registry>,
+        fragment: String,
+    ) -> Action {
+        let target_file = self.filename.trim().to_owned();
+        let raw_id = self.draft.id.trim().to_owned();
+        let entry_id = if let Some(editing) = &self.editing_entry_id {
+            editing.clone()
+        } else if !raw_id.is_empty() {
+            raw_id.clone()
+        } else {
+            self.next_auto_id()
+        };
+
+        let result_item = self.draft.output.clone();
+        let title = result_item
+            .as_deref()
+            .and_then(|id| registry.and_then(|r| resource(r, id)))
+            .map(|e| e.display_name(t.russian).to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if !raw_id.is_empty() {
+                    raw_id.clone()
+                } else {
+                    entry_id.clone()
+                }
+            });
+
+        let entry = CustomRecipeEntry {
+            id: entry_id.clone(),
+            kind: CustomRecipeKind::Add,
+            enabled: true,
+            station: self.station_title(t),
+            result_item,
+            title,
+            target_file: target_file.clone(),
+            payload: Some(RecipePayload::from_draft(
+                &self.draft,
+                self.template_origin.clone(),
+            )),
+            kubejs_fragment: fragment,
+        };
+
+        let mut affected = vec![target_file];
+        if let Some(pos) = self.my_recipes.iter().position(|e| e.id == entry_id) {
+            let old_file = self.my_recipes[pos].target_file.clone();
+            if !affected.contains(&old_file) {
+                affected.push(old_file);
+            }
+            self.my_recipes[pos] = entry;
+        } else {
+            self.my_recipes.push(entry);
+        }
+        self.editing_entry_id = Some(entry_id);
+        Action::Sync(self.my_recipes.clone(), affected)
+    }
+
+    fn remove_game_recipe(&mut self, t: &Text, target_id: String) -> Action {
+        let target_file = self.filename.trim().to_owned();
+        let entry_id = format!("remove:{target_id}");
+        let entry = CustomRecipeEntry {
+            id: entry_id.clone(),
+            kind: CustomRecipeKind::Remove,
+            enabled: true,
+            station: t.recipe_station_remove.to_string(),
+            result_item: self.draft.output.clone(),
+            title: target_id.clone(),
+            target_file: target_file.clone(),
+            payload: None,
+            kubejs_fragment: format!("  event.remove({{ id: {} }})", json!(target_id)),
+        };
+
+        let mut affected = vec![target_file];
+        if let Some(pos) = self.my_recipes.iter().position(|e| e.id == entry_id) {
+            let old_file = self.my_recipes[pos].target_file.clone();
+            if !affected.contains(&old_file) {
+                affected.push(old_file);
+            }
+            self.my_recipes[pos] = entry;
+        } else {
+            self.my_recipes.push(entry);
+        }
+        Action::Sync(self.my_recipes.clone(), affected)
+    }
+
+    fn show_my_recipes_tab(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        registry: Option<&Registry>,
+        assets: &Source,
+        availability: Availability,
+    ) -> Option<Action> {
+        let mut action = None;
+        let mut icons_needed = Vec::new();
+
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.my_recipes_query)
+                    .hint_text(t.recipe_my_search)
+                    .desired_width((ui.available_width() - 12.).min(340.)),
+            );
+        });
+        ui.add_space(6.);
+
+        let q = self.my_recipes_query.trim().to_lowercase();
+        let indices: Vec<usize> = self
+            .my_recipes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if q.is_empty() {
+                    return true;
+                }
+                e.title.to_lowercase().contains(&q)
+                    || e.id.to_lowercase().contains(&q)
+                    || e.station.to_lowercase().contains(&q)
+                    || e.target_file.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if indices.is_empty() {
+            ui.add_space(20.);
+            ui.weak(t.recipe_my_empty);
+            return None;
+        }
+
+        let mut toggle_idx = None;
+        let mut edit_idx = None;
+        let mut delete_idx = None;
+
+        ScrollArea::vertical()
+            .id_salt("recipe_my_list")
+            .max_height((ui.available_height() - 8.).max(120.))
+            .show(ui, |ui| {
+                for idx in indices {
+                    let entry = &self.my_recipes[idx];
+                    if let Some(item_id) = &entry.result_item {
+                        icons_needed.push(item_id.clone());
+                    }
+                    Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                // Icon
+                                let (icon_rect, _) =
+                                    ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
+                                let painter = ui.painter_at(icon_rect);
+                                if entry.kind == CustomRecipeKind::Remove
+                                    && entry
+                                        .result_item
+                                        .as_ref()
+                                        .and_then(|id| self.textures.get(id))
+                                        .and_then(Option::as_ref)
+                                        .is_none()
+                                {
+                                    painter.rect_filled(
+                                        icon_rect,
+                                        6.,
+                                        Color32::from_rgb(90, 36, 36),
+                                    );
+                                    painter.text(
+                                        icon_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        "🗑",
+                                        FontId::proportional(16.),
+                                        Color32::from_rgb(245, 160, 160),
+                                    );
+                                } else if let Some(item_id) = &entry.result_item
+                                    && let Some(Some(tex)) = self.textures.get(item_id)
+                                {
+                                    painter.image(
+                                        tex.id(),
+                                        icon_rect,
+                                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    painter.rect_filled(
+                                        icon_rect,
+                                        6.,
+                                        ui.visuals().extreme_bg_color,
+                                    );
+                                }
+
+                                ui.add_space(6.);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        let title_color = if entry.enabled {
+                                            ui.visuals().text_color()
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        ui.label(
+                                            RichText::new(&entry.title)
+                                                .strong()
+                                                .size(13.)
+                                                .color(title_color),
+                                        );
+                                        let (badge_text, badge_bg, badge_fg) = match entry.kind {
+                                            CustomRecipeKind::Add => (
+                                                t.recipe_badge_added,
+                                                Color32::from_rgb(42, 74, 52),
+                                                Color32::from_rgb(165, 232, 182),
+                                            ),
+                                            CustomRecipeKind::Remove => (
+                                                t.recipe_badge_removed,
+                                                Color32::from_rgb(86, 40, 40),
+                                                Color32::from_rgb(245, 165, 165),
+                                            ),
+                                        };
+                                        Frame::new()
+                                            .fill(badge_bg)
+                                            .corner_radius(4)
+                                            .inner_margin(Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(badge_text)
+                                                        .size(10.5)
+                                                        .color(badge_fg),
+                                                );
+                                            });
+                                    });
+                                    ui.weak(
+                                        RichText::new(format!(
+                                            "{} · {} · {}",
+                                            entry.id, entry.station, entry.target_file
+                                        ))
+                                        .size(11.),
+                                    );
+                                });
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let del_btn = Button::new(
+                                        RichText::new(t.recipe_delete_btn)
+                                            .color(ui.visuals().error_fg_color),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            availability.writable && !availability.busy,
+                                            del_btn,
+                                        )
+                                        .clicked()
+                                    {
+                                        delete_idx = Some(idx);
+                                    }
+                                    if entry.payload.is_some()
+                                        && ui.button(t.recipe_edit_btn).clicked()
+                                    {
+                                        edit_idx = Some(idx);
+                                    }
+                                    let mut enabled = entry.enabled;
+                                    if ui
+                                        .add_enabled(
+                                            availability.writable && !availability.busy,
+                                            Checkbox::new(&mut enabled, ""),
+                                        )
+                                        .changed()
+                                    {
+                                        toggle_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(4.);
+                }
+            });
+
+        if !icons_needed.is_empty()
+            && let Some(reg) = registry
+        {
+            let wants: Vec<&Entry> = icons_needed
+                .iter()
+                .filter_map(|id| resource(reg, id))
+                .collect();
+            self.load_icons(ui.ctx(), assets, wants);
+        }
+
+        if let Some(idx) = toggle_idx {
+            let entry = &mut self.my_recipes[idx];
+            entry.enabled = !entry.enabled;
+            let file = entry.target_file.clone();
+            action = Some(Action::Sync(self.my_recipes.clone(), vec![file]));
+        } else if let Some(idx) = edit_idx {
+            let entry = &self.my_recipes[idx];
+            if let Some(payload) = &entry.payload {
+                self.draft = payload.to_draft();
+                self.filename = entry.target_file.clone();
+                self.template_origin = payload.template_origin.clone();
+                self.editing_entry_id = Some(entry.id.clone());
+                self.choose_machine = false;
+                self.show_my_recipes = false;
+            }
+        } else if let Some(idx) = delete_idx {
+            let removed = self.my_recipes.remove(idx);
+            if self.editing_entry_id.as_ref() == Some(&removed.id) {
+                self.editing_entry_id = None;
+            }
+            action = Some(Action::Sync(
+                self.my_recipes.clone(),
+                vec![removed.target_file],
+            ));
+        }
+
         action
     }
 }
@@ -2047,5 +2445,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn my_recipes_tab_adds_toggles_edits_removes_and_deletes_game_recipe() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut view = RecipeView::default();
+        let t = Language::Russian.text();
+
+        view.draft.output = Some("minecraft:diamond".into());
+        view.draft.ingredients[4] = Some("minecraft:coal".into());
+        view.draft.id = "modklin:test_diamond".into();
+
+        let frag = view.draft.fragment().unwrap();
+        let Action::Sync(entries, affected) = view.save_current_recipe(t, None, frag) else {
+            panic!("expected Sync action");
+        };
+        recipes::sync_scripts(root, &entries, &affected)?;
+        assert_eq!(view.my_recipes.len(), 1);
+
+        let Action::Sync(entries2, affected2) =
+            view.remove_game_recipe(t, "minecraft:stick".into())
+        else {
+            panic!("expected Sync action");
+        };
+        recipes::sync_scripts(root, &entries2, &affected2)?;
+        assert_eq!(view.my_recipes.len(), 2);
+
+        let js = std::fs::read_to_string(root.join("kubejs/server_scripts/modklin-recipes.js"))?;
+        assert!(js.contains("modklin:test_diamond"));
+        assert!(js.contains(r#"event.remove({ id: "minecraft:stick" })"#));
+
+        view.show_my_recipes = true;
+        let ctx = Context::default();
+        let assets = Source {
+            game: root.to_path_buf(),
+            asset_sources: Default::default(),
+            client: None,
+        };
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = view.show_header(ui, t, None, &assets);
+                let _ = view.show(
+                    ui,
+                    t,
+                    None,
+                    &[],
+                    &assets,
+                    Availability {
+                        kubejs: true,
+                        writable: true,
+                        busy: false,
+                    },
+                    None,
+                );
+            });
+        });
+        Ok(())
     }
 }

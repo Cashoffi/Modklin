@@ -1,7 +1,12 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io;
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Shaped,
@@ -541,7 +546,7 @@ impl Draft {
         &self.ingredients[..n]
     }
 
-    pub fn script(&self) -> Result<String, Error> {
+    pub fn fragment(&self) -> Result<String, Error> {
         let id = self.id.trim();
         if (!id.is_empty() || self.replaces) && !valid_id(id) {
             return Err(Error::Id);
@@ -611,7 +616,7 @@ impl Draft {
                 _ => format!("{output}, {}", json!(ingredients[0])),
             }
         };
-        let mut lines = String::from("ServerEvents.recipes(event => {\n");
+        let mut lines = String::new();
         if self.replaces {
             lines.push_str(&format!("  event.remove({{ id: {} }})\n", json!(id)));
         }
@@ -619,8 +624,12 @@ impl Draft {
         if !id.is_empty() {
             lines.push_str(&format!(".id({})", json!(id)));
         }
-        lines.push_str("\n})\n");
         Ok(lines)
+    }
+
+    pub fn script(&self) -> Result<String, Error> {
+        let frag = self.fragment()?;
+        Ok(format!("ServerEvents.recipes(event => {{\n{frag}\n}})\n"))
     }
 
     pub fn recipe_json(&self, minecraft: Option<&str>) -> Option<String> {
@@ -748,6 +757,7 @@ fn shaped(inputs: &[Option<String>]) -> (Vec<String>, Value) {
     (rows, Value::Object(keys))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save(
     game: &std::path::Path,
     filename: &str,
@@ -766,6 +776,158 @@ pub fn save(
     let path = format!("kubejs/server_scripts/{filename}");
     let doc = crate::config_files::save(game, &path, None, script)?;
     Ok((path, doc))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustomRecipeKind {
+    Add,
+    Remove,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecipePayload {
+    pub kind: Kind,
+    pub ingredients: [Option<String>; 9],
+    pub output: Option<String>,
+    pub count: u8,
+    pub experience: f32,
+    pub ticks: u32,
+    pub id: String,
+    pub replaces: bool,
+    pub custom: String,
+    #[serde(default)]
+    pub template_origin: Option<String>,
+}
+
+impl RecipePayload {
+    pub fn from_draft(draft: &Draft, template_origin: Option<String>) -> Self {
+        Self {
+            kind: draft.kind,
+            ingredients: draft.ingredients.clone(),
+            output: draft.output.clone(),
+            count: draft.count,
+            experience: draft.experience,
+            ticks: draft.ticks,
+            id: draft.id.clone(),
+            replaces: draft.replaces,
+            custom: draft.custom.clone(),
+            template_origin,
+        }
+    }
+
+    pub fn to_draft(&self) -> Draft {
+        Draft {
+            kind: self.kind,
+            ingredients: self.ingredients.clone(),
+            output: self.output.clone(),
+            count: self.count,
+            experience: self.experience,
+            ticks: self.ticks,
+            id: self.id.clone(),
+            replaces: self.replaces,
+            custom: self.custom.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomRecipeEntry {
+    pub id: String,
+    pub kind: CustomRecipeKind,
+    pub enabled: bool,
+    pub station: String,
+    #[serde(default)]
+    pub result_item: Option<String>,
+    pub title: String,
+    pub target_file: String,
+    #[serde(default)]
+    pub payload: Option<RecipePayload>,
+    pub kubejs_fragment: String,
+}
+
+fn custom_recipes_path(game: &Path) -> PathBuf {
+    game.join(".modklin/custom_recipes.json")
+}
+
+pub fn load_custom_recipes(game: &Path) -> io::Result<Vec<CustomRecipeEntry>> {
+    let path = custom_recipes_path(game);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&path)?;
+    serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn save_custom_recipes(game: &Path, entries: &[CustomRecipeEntry]) -> io::Result<()> {
+    let path = custom_recipes_path(game);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body =
+        serde_json::to_string_pretty(entries).map_err(|e| io::Error::other(e.to_string()))?;
+    fs::write(path, body)
+}
+
+fn valid_script_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && !filename.contains(['/', '\\'])
+        && !filename.contains("..")
+        && filename.ends_with(".js")
+}
+
+pub fn sync_scripts(
+    game: &Path,
+    entries: &[CustomRecipeEntry],
+    affected_files: &[String],
+) -> io::Result<Option<(String, crate::config_files::Document)>> {
+    save_custom_recipes(game, entries)?;
+
+    let mut by_file: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for f in affected_files {
+        let trimmed = f.trim();
+        if valid_script_filename(trimmed) {
+            by_file.entry(trimmed.to_string()).or_default();
+        }
+    }
+    for entry in entries {
+        let file = entry.target_file.trim();
+        if !valid_script_filename(file) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid script filename",
+            ));
+        }
+        let list = by_file.entry(file.to_string()).or_default();
+        if entry.enabled {
+            list.push(entry.kubejs_fragment.as_str());
+        }
+    }
+
+    for folder in ["kubejs", "kubejs/server_scripts"] {
+        match crate::config_files::create_folder(game, folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let mut last_doc = None;
+    for (filename, fragments) in by_file {
+        let rel = format!("kubejs/server_scripts/{filename}");
+        let script = if fragments.is_empty() {
+            "// Generated by Modklin\nServerEvents.recipes(event => {})\n".to_string()
+        } else {
+            format!(
+                "// Generated by Modklin\nServerEvents.recipes(event => {{\n{}\n}})\n",
+                fragments.join("\n")
+            )
+        };
+        let existing = crate::config_files::read(game, &rel).ok();
+        let doc = crate::config_files::save(game, &rel, existing, script)?;
+        last_doc = Some((rel, doc));
+    }
+
+    Ok(last_doc)
 }
 
 #[cfg(test)]
@@ -899,4 +1061,58 @@ fn exports_version_specific_ingredient_and_result_formats() {
         assert_eq!(exported["result"]["count"], 4);
     }
     assert!(draft.recipe_json(None).is_none());
+}
+
+#[test]
+fn custom_recipes_round_trip_and_sync_scripts() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+
+    let mut draft = Draft {
+        output: Some("minecraft:diamond".into()),
+        count: 1,
+        id: "modklin:easy_diamond".into(),
+        ..Default::default()
+    };
+    draft.ingredients[4] = Some("minecraft:coal".into());
+
+    let add_entry = CustomRecipeEntry {
+        id: "modklin:easy_diamond".into(),
+        kind: CustomRecipeKind::Add,
+        enabled: true,
+        station: "shaped".into(),
+        result_item: Some("minecraft:diamond".into()),
+        title: "minecraft:diamond".into(),
+        target_file: "modklin-recipes.js".into(),
+        payload: Some(RecipePayload::from_draft(&draft, None)),
+        kubejs_fragment: draft.fragment().unwrap(),
+    };
+    let remove_entry = CustomRecipeEntry {
+        id: "minecraft:stick".into(),
+        kind: CustomRecipeKind::Remove,
+        enabled: true,
+        station: "remove".into(),
+        result_item: None,
+        title: "minecraft:stick".into(),
+        target_file: "modklin-recipes.js".into(),
+        payload: None,
+        kubejs_fragment: r#"  event.remove({ id: "minecraft:stick" })"#.into(),
+    };
+
+    let mut entries = vec![add_entry, remove_entry];
+    sync_scripts(root, &entries, &[])?;
+    let js_path = root.join("kubejs/server_scripts/modklin-recipes.js");
+    let js_text = fs::read_to_string(&js_path)?;
+    assert!(js_text.contains(r#"event.shaped("minecraft:diamond""#));
+    assert!(js_text.contains(r#"event.remove({ id: "minecraft:stick" })"#));
+
+    entries[0].enabled = false;
+    sync_scripts(root, &entries, &[])?;
+    let js_text2 = fs::read_to_string(&js_path)?;
+    assert!(!js_text2.contains(r#"event.shaped"#));
+    assert!(js_text2.contains(r#"event.remove({ id: "minecraft:stick" })"#));
+
+    let loaded = load_custom_recipes(root)?;
+    assert_eq!(loaded, entries);
+    Ok(())
 }

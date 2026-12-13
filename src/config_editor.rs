@@ -1007,11 +1007,16 @@ impl ConfigEditor {
                     self.recipe_registry_requested = false;
                 }
                 Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
-                Some(recipe_view::Action::Save(filename, script)) => {
+                Some(recipe_view::Action::Sync(entries, affected)) => {
                     let root = root.clone();
                     self.spawn(ui.ctx(), move || {
-                        let (path, document) = recipes::save(&root, &filename, script)?;
-                        Ok(Update::RecipeSaved(path, document))
+                        if let Some((path, document)) =
+                            recipes::sync_scripts(&root, &entries, &affected)?
+                        {
+                            Ok(Update::RecipeSaved(path, document))
+                        } else {
+                            Ok(Update::RecipeExported)
+                        }
                     });
                 }
                 Some(recipe_view::Action::Export(path, data)) => self.spawn(ui.ctx(), move || {
