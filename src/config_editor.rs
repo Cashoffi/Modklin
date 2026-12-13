@@ -1304,6 +1304,7 @@ mod tests {
                 (vec2(2560., 1440.), true),
             ] {
                 let context = Context::default();
+                context.enable_accesskit();
                 crate::design::apply_theme(&context, dark);
                 let mut editor = ConfigEditor::default();
                 let frame = |editor: &mut ConfigEditor, events| {
@@ -1379,7 +1380,8 @@ mod tests {
                     assert!(save.y > size.y - 85. && save.y < size.y);
                     assert!(hand.x < use_id.x && (hand.y - use_id.y).abs() < 10.);
                 }
-                let machine_button = position(&output, text.recipe_machine).unwrap();
+                let machine_button =
+                    crate::item_picker::item_position(&output, text.recipe_machine).unwrap();
                 assert!(machine_button.x > 0. && machine_button.x < size.x);
                 assert!(machine_button.y > 0. && machine_button.y < size.y);
                 click(&mut editor, machine_button);
@@ -1428,6 +1430,7 @@ mod tests {
                 assert!(position(&output, text.recipe_json).is_some());
                 assert!(position(&output, text.recipe_machine_choose).is_some());
                 if size.y >= 500. {
+                    assert!(position(&output, &format!("(6 {})", text.recipe_seconds)).is_some());
                     let add = position(&output, text.recipe_add).unwrap();
                     click(&mut editor, add);
                 }

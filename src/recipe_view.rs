@@ -90,7 +90,8 @@ fn label(t: &Text, kind: Kind) -> &str {
 
 fn category_item<'a>(kind: Kind) -> &'a str {
     match kind {
-        Kind::Shaped | Kind::Shapeless => "minecraft:crafting_table",
+        Kind::Shaped => "minecraft:crafting_table",
+        Kind::Shapeless => "minecraft:book",
         Kind::Smelting => "minecraft:furnace",
         Kind::Blasting => "minecraft:blast_furnace",
         Kind::Smoking => "minecraft:smoker",
@@ -100,6 +101,11 @@ fn category_item<'a>(kind: Kind) -> &'a str {
         Kind::Custom => "create:cogwheel",
     }
 }
+
+const EMI_SURFACE: Color32 = Color32::from_gray(0xC6);
+const EMI_INK: Color32 = Color32::from_gray(0x3F);
+const EMI_SHADOW: Color32 = Color32::from_gray(0x55);
+const EMI_SLOT: Color32 = Color32::from_gray(0x8B);
 
 fn resource<'a>(registry: &'a Registry, id: &str) -> Option<&'a Entry> {
     [ResourceKind::Item, ResourceKind::Block]
@@ -135,38 +141,31 @@ fn draw_jei_bevel(painter: &Painter, rect: Rect, top_left: Color32, bottom_right
 
 fn draw_jei_panel(ui: &Ui, rect: Rect) {
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        Color32::from_rgb(0x25, 0x25, 0x28),
-    );
+    painter.rect_filled(rect, CornerRadius::ZERO, EMI_SURFACE);
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
-        Stroke::new(2_f32, Color32::from_rgb(0x0F, 0x0F, 0x11)),
+        Stroke::new(2_f32, Color32::BLACK),
         StrokeKind::Inside,
     );
-    draw_jei_bevel(
-        painter,
-        rect.shrink(2.),
-        Color32::from_rgb(0x3A, 0x3A, 0x40),
-        Color32::from_rgb(0x17, 0x17, 0x1A),
+    draw_jei_bevel(painter, rect.shrink(2.), Color32::WHITE, EMI_SHADOW);
+}
+
+fn join_station_tab(painter: &Painter, tab: Rect, panel: Rect) {
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(tab.left() + 2., tab.bottom() - 4.),
+            pos2(tab.right() - 2., panel.top() + 4.),
+        ),
+        CornerRadius::ZERO,
+        EMI_SURFACE,
     );
 }
 
 fn draw_jei_slot(ui: &Ui, rect: Rect, is_hovered: bool, is_output: bool) {
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        Color32::from_rgb(0x18, 0x18, 0x1B),
-    );
-    draw_jei_bevel(
-        painter,
-        rect,
-        Color32::from_rgb(0x0C, 0x0C, 0x0E),
-        Color32::from_rgb(0x3A, 0x3A, 0x40),
-    );
+    painter.rect_filled(rect, CornerRadius::ZERO, EMI_SLOT);
+    draw_jei_bevel(painter, rect, Color32::from_gray(0x37), Color32::WHITE);
     if is_hovered {
         painter.rect_filled(
             rect.shrink(2.),
@@ -178,14 +177,14 @@ fn draw_jei_slot(ui: &Ui, rect: Rect, is_hovered: bool, is_output: bool) {
         painter.rect_stroke(
             rect.expand(3.),
             CornerRadius::ZERO,
-            Stroke::new(1_f32, Color32::from_rgb(0x5A, 0x5A, 0x62)),
+            Stroke::new(1_f32, EMI_SHADOW),
             StrokeKind::Inside,
         );
     }
 }
 
 fn draw_jei_arrow(painter: &Painter, rect: Rect) {
-    let ink = Color32::from_rgb(0x5A, 0x5A, 0x62);
+    let ink = EMI_SLOT;
     let pixel = rect.size() / vec2(12., 9.);
     for (row, (start, width)) in [
         (7., 1.),
@@ -490,17 +489,55 @@ impl RecipeView {
         });
     }
 
-    fn slots(&mut self, ui: &mut Ui, t: &Text) {
+    fn slots(&mut self, ui: &mut Ui, t: &Text, active_tab: Rect) {
         let kind = self.draft.kind;
         let width = ui.available_width();
-        let tile = ((width - 146.) / 4.2).floor().clamp(28., 64.);
+        let tile = ((width - 170.) / 4.2).floor().clamp(28., 64.);
         let output_size = (tile * 1.2).round();
         let gap = if kind == Kind::Smithing { 6. } else { 0. };
         let grid_size = 3. * tile + 2. * gap;
-        let (board, _) = ui.allocate_exact_size(vec2(width, grid_size + 100.), Sense::hover());
+        let multi = matches!(kind, Kind::Shaped | Kind::Shapeless | Kind::Smithing);
+        let input_width = if multi { grid_size } else { tile };
+        let separation = 82.;
+        let layout_width = input_width + separation + output_size + 28.;
+        let content_height = match kind {
+            Kind::Shaped | Kind::Shapeless => grid_size,
+            kind if kind.cooking() => 2. * tile + 28.,
+            _ => output_size + 14.,
+        };
+        let card_height = content_height + 50.;
+        let station = if kind == Kind::Shapeless {
+            Kind::Shaped
+        } else {
+            kind
+        };
+        let catalyst = self
+            .textures
+            .get(category_item(station))
+            .and_then(Option::as_ref);
+        let bottom = if catalyst.is_some() { 48. } else { 14. };
+        let (board, _) =
+            ui.allocate_exact_size(vec2(width, 40. + card_height + bottom), Sense::hover());
         let painter = ui.painter().clone();
-        let ink = Color32::from_gray(236);
         draw_jei_panel(ui, board);
+        join_station_tab(&painter, active_tab, board);
+        let card = Rect::from_center_size(
+            pos2(board.center().x, board.top() + 40. + card_height * 0.5),
+            vec2((layout_width + 36.).min(width - 16.), card_height),
+        );
+        draw_jei_panel(ui, card);
+        if let Some(texture) = catalyst {
+            let rect = Rect::from_min_size(board.left_bottom() + vec2(8., -40.), Vec2::splat(32.));
+            draw_jei_panel(ui, rect);
+            painter.image(
+                texture.id(),
+                rect.shrink(5.),
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+            ui.interact(rect, ui.id().with("recipe_station_icon"), Sense::hover())
+                .on_hover_text(label(t, kind));
+        }
         if kind == Kind::Shapeless {
             draw_shapeless_icon(&painter, board.right_top() + vec2(-39., 17.));
         }
@@ -509,15 +546,11 @@ impl RecipeView {
             Align2::LEFT_TOP,
             label(t, kind),
             FontId::monospace(16.),
-            ink,
+            EMI_INK,
         );
 
-        let multi = matches!(kind, Kind::Shaped | Kind::Shapeless | Kind::Smithing);
-        let input_width = if multi { grid_size } else { tile };
-        let separation = 82.;
-        let layout_width = input_width + separation + output_size + 28.;
-        let first = board.left_top() + vec2(((width - layout_width) * 0.5).max(10.), 56.);
-        let y = first.y + grid_size * 0.5;
+        let y = card.top() + 15. + content_height * 0.5;
+        let first = pos2(card.center().x - layout_width * 0.5, y - grid_size * 0.5);
         let result = Rect::from_min_size(
             pos2(first.x + input_width + separation, y - output_size * 0.5),
             Vec2::splat(output_size),
@@ -565,7 +598,7 @@ impl RecipeView {
                     Align2::CENTER_TOP,
                     role,
                     FontId::proportional(11.),
-                    ink,
+                    EMI_INK,
                 );
             }
         } else {
@@ -617,11 +650,17 @@ impl RecipeView {
         );
         let plus =
             Rect::from_center_size(result.right_bottom() + vec2(16., -12.), Vec2::splat(22.));
-        if ui
-            .put(plus, Button::new("+"))
-            .on_hover_text(t.recipe_count)
-            .clicked()
-        {
+        draw_jei_panel(ui, plus);
+        painter.text(
+            plus.center(),
+            Align2::CENTER_CENTER,
+            "+",
+            FontId::monospace(14.),
+            EMI_INK,
+        );
+        let add = ui.interact(plus, ui.id().with("recipe_add_result"), Sense::click());
+        add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, t.recipe_count));
+        if add.on_hover_text(t.recipe_count).clicked() {
             self.draft.count = (self.draft.count + 1).min(64);
         }
         painter.text(
@@ -629,7 +668,7 @@ impl RecipeView {
             Align2::CENTER_TOP,
             t.recipe_output,
             FontId::proportional(12.),
-            ink,
+            EMI_INK,
         );
     }
 
@@ -775,8 +814,11 @@ impl RecipeView {
                             .range(0.0..=1000.)
                             .speed(0.05),
                     );
-                    ui.label(t.recipe_ticks);
-                    ui.add(DragValue::new(&mut self.draft.ticks).range(1..=1_000_000));
+                    ui.horizontal(|ui| {
+                        ui.label(t.recipe_ticks);
+                        ui.add(DragValue::new(&mut self.draft.ticks).range(1..=1_000_000));
+                        ui.weak(ticks_in_seconds(t, f64::from(self.draft.ticks)));
+                    });
                 }
             });
         }
@@ -1114,30 +1156,37 @@ impl RecipeView {
                             continue;
                         };
                         ui.push_id(&param.pointer, |ui| {
-                            let label = param_label(t, &param.key);
-                            ui.label(
-                                RichText::new(label)
-                                    .size(12.)
-                                    .color(ui.visuals().weak_text_color()),
-                            )
-                            .on_hover_text(&param.key);
-                            if let Some(mut amount) = number.as_i64() {
-                                if ui.add(DragValue::new(&mut amount)).changed() {
-                                    *number = amount.into();
+                            ui.horizontal_wrapped(|ui| {
+                                let label = param_label(t, &param.key);
+                                ui.label(
+                                    RichText::new(label)
+                                        .size(12.)
+                                        .color(ui.visuals().weak_text_color()),
+                                )
+                                .on_hover_text(&param.key);
+                                if let Some(mut amount) = number.as_i64() {
+                                    if ui.add(DragValue::new(&mut amount)).changed() {
+                                        *number = amount.into();
+                                        changed = true;
+                                    }
+                                } else if let Some(mut amount) = number.as_u64() {
+                                    if ui.add(DragValue::new(&mut amount)).changed() {
+                                        *number = amount.into();
+                                        changed = true;
+                                    }
+                                } else if let Some(mut amount) = number.as_f64()
+                                    && ui.add(DragValue::new(&mut amount).speed(0.05)).changed()
+                                    && let Some(next) = serde_json::Number::from_f64(amount)
+                                {
+                                    *number = next;
                                     changed = true;
                                 }
-                            } else if let Some(mut amount) = number.as_u64() {
-                                if ui.add(DragValue::new(&mut amount)).changed() {
-                                    *number = amount.into();
-                                    changed = true;
+                                if is_tick_param(&param.key)
+                                    && let Some(ticks) = number.as_f64()
+                                {
+                                    ui.weak(ticks_in_seconds(t, ticks));
                                 }
-                            } else if let Some(mut amount) = number.as_f64()
-                                && ui.add(DragValue::new(&mut amount).speed(0.05)).changed()
-                                && let Some(next) = serde_json::Number::from_f64(amount)
-                            {
-                                *number = next;
-                                changed = true;
-                            }
+                            })
                         });
                     }
                 }
@@ -1241,6 +1290,89 @@ impl RecipeView {
         }
     }
 
+    fn station_tabs(&mut self, ui: &mut Ui, t: &Text) -> Rect {
+        let count = Kind::ALL.len() as f32;
+        let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
+        let width = strip.width() / count;
+        let mut active_tab = Rect::NOTHING;
+        for (index, kind) in Kind::ALL.into_iter().enumerate() {
+            let rect = Rect::from_min_max(
+                pos2(strip.left() + (width * index as f32).round(), strip.top()),
+                pos2(
+                    (strip.left() + (width * (index + 1) as f32).round() - 2.).min(strip.right()),
+                    strip.bottom(),
+                ),
+            );
+            let title = label(t, kind);
+            let response = ui.interact(rect, ui.id().with(("station", index)), Sense::click());
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::SelectableLabel,
+                    true,
+                    self.draft.kind == kind,
+                    title,
+                )
+            });
+            if response.clicked() {
+                self.set_kind(kind);
+            }
+            let active = self.draft.kind == kind;
+            draw_jei_panel(ui, rect);
+            let painter = ui.painter();
+            if !active && !response.hovered() {
+                painter.rect_filled(
+                    rect.shrink(4.),
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(20),
+                );
+            }
+            let icon = self
+                .textures
+                .get(category_item(kind))
+                .and_then(Option::as_ref);
+            let font = FontId::proportional(12.);
+            let text = painter.layout_no_wrap(title.to_owned(), font.clone(), EMI_INK);
+            let icon_width = if icon.is_some() { 22. } else { 0. };
+            if text.size().x + icon_width + 10. <= rect.width() {
+                let center = rect.center();
+                if let Some(texture) = icon {
+                    let icon_center = center - vec2((text.size().x + 4.) * 0.5, 0.);
+                    painter.image(
+                        texture.id(),
+                        Rect::from_center_size(icon_center, Vec2::splat(18.)),
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                }
+                let position = center + vec2(icon_width * 0.5, 0.) - text.size() * 0.5;
+                painter.galley(position, text, EMI_INK);
+            } else if let Some(texture) = icon {
+                painter.image(
+                    texture.id(),
+                    Rect::from_center_size(rect.center(), Vec2::splat(24.)),
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+            } else {
+                let short: String = title.chars().take(2).collect();
+                painter.text(rect.center(), Align2::CENTER_CENTER, short, font, EMI_INK);
+            }
+            if response.has_focus() {
+                painter.rect_stroke(
+                    rect.shrink(4.),
+                    CornerRadius::ZERO,
+                    Stroke::new(1_f32, EMI_INK),
+                    StrokeKind::Inside,
+                );
+            }
+            if active {
+                active_tab = rect;
+            }
+            response.on_hover_text(title);
+        }
+        active_tab
+    }
+
     pub fn show_header(
         &mut self,
         ui: &mut Ui,
@@ -1273,70 +1405,7 @@ impl RecipeView {
             }
         });
         ui.add_space(12.);
-        let search_width = if ui.available_width() >= 1000. {
-            365.
-        } else {
-            0.
-        };
-        let tabs_width =
-            ui.available_width() - search_width - if search_width > 0. { 16. } else { 0. };
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(tabs_width, 44.), Layout::top_down(Align::Min), |ui| {
-                ui.set_width(tabs_width);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().button_padding.x = 14.;
-                    for kind in Kind::ALL {
-                        let active = self.draft.kind == kind;
-                        let text = RichText::new(label(t, kind)).size(14.).color(if active {
-                            crate::design::ACCENT
-                        } else {
-                            Color32::from_gray(200)
-                        });
-                        let button =
-                            if let Some(Some(texture)) = self.textures.get(category_item(kind)) {
-                                Button::image_and_text(
-                                    Image::new(texture).fit_to_exact_size(vec2(16., 16.)),
-                                    text,
-                                )
-                            } else {
-                                Button::new(text)
-                            };
-                        if ui
-                            .add(
-                                button
-                                    .min_size(vec2(0., 38.))
-                                    .corner_radius(6)
-                                    .fill(Color32::from_gray(if active { 40 } else { 28 }))
-                                    .stroke(Stroke::new(
-                                        1_f32,
-                                        if active {
-                                            crate::design::ACCENT.gamma_multiply(0.3)
-                                        } else {
-                                            Color32::from_gray(48)
-                                        },
-                                    )),
-                            )
-                            .clicked()
-                        {
-                            self.set_kind(kind);
-                        }
-                    }
-                });
-            });
-            if search_width > 0. {
-                ui.add_space(8.);
-                ui.allocate_ui_with_layout(
-                    vec2(search_width, 38.),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        self.recipe_search(ui, t, registry, assets);
-                    },
-                );
-            }
-        });
-        if search_width == 0. {
-            self.recipe_search(ui, t, registry, assets);
-        }
+        self.recipe_search(ui, t, registry, assets);
         if self.draft.kind == Kind::Custom
             && (!self.choose_machine || !self.draft.custom.is_empty())
             && ui.button(t.recipe_machine_choose).clicked()
@@ -1430,21 +1499,50 @@ impl RecipeView {
         let mut action = None;
         let mut left = |this: &mut Self, ui: &mut Ui| {
             let top = ui.cursor().top();
-            if this.draft.kind == Kind::Custom {
-                if this.draft.custom.trim().is_empty() {
-                    ui.weak(t.recipe_pick_machine_or_existing);
-                }
-                let (build, items) =
-                    this.machine_template(ui, t, registry, files, assets, availability.busy);
-                visible.extend(items);
-                if build {
-                    action = Some(Action::Build);
-                }
-            } else {
-                this.slots(ui, t);
-            }
-            ui.add_space(12.);
-            this.fields(ui, t);
+            ui.vertical(|ui| {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    let active_tab = this.station_tabs(ui, t);
+                    if this.draft.kind == Kind::Custom {
+                        let response = Frame::new()
+                            .fill(EMI_SURFACE)
+                            .stroke(Stroke::new(2_f32, Color32::BLACK))
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                *ui.visuals_mut() = crate::design::visuals(true);
+                                ui.spacing_mut().item_spacing.y = 5.;
+                                if this.draft.custom.trim().is_empty() {
+                                    ui.weak(t.recipe_pick_machine_or_existing);
+                                }
+                                this.machine_template(
+                                    ui,
+                                    t,
+                                    registry,
+                                    files,
+                                    assets,
+                                    availability.busy,
+                                )
+                            });
+                        draw_jei_bevel(
+                            ui.painter(),
+                            response.response.rect.shrink(2.),
+                            Color32::WHITE,
+                            EMI_SHADOW,
+                        );
+                        join_station_tab(ui.painter(), active_tab, response.response.rect);
+                        let (build, items) = response.inner;
+                        visible.extend(items);
+                        if build {
+                            action = Some(Action::Build);
+                        }
+                    } else {
+                        this.slots(ui, t, active_tab);
+                    }
+                });
+                ui.add_space(12.);
+                this.fields(ui, t);
+            });
             ui.add_space(16.);
             let remaining = (width >= 850.).then(|| height - (ui.cursor().top() - top));
             if let Some(next) = this.script_panel(ui, t, &availability, minecraft, remaining) {
@@ -1737,11 +1835,111 @@ impl RecipeView {
 }
 
 fn param_label<'a>(t: &'a Text, key: &'a str) -> &'a str {
-    match key {
-        "processing_time" | "processingTime" | "ticks" | "cookingtime" | "duration" | "time" => {
-            t.recipe_ticks
+    if is_tick_param(key) {
+        t.recipe_ticks
+    } else if key == "experience" {
+        t.recipe_experience
+    } else {
+        key
+    }
+}
+
+fn is_tick_param(key: &str) -> bool {
+    matches!(
+        key,
+        "processing_time" | "processingTime" | "ticks" | "cookingtime" | "duration" | "time"
+    ) || key.ends_with("_ticks")
+        || key.ends_with("Ticks")
+}
+
+fn ticks_in_seconds(t: &Text, ticks: f64) -> String {
+    let seconds = format!("{:.2}", ticks / 20.);
+    let seconds = seconds.trim_end_matches('0').trim_end_matches('.');
+    format!("({seconds} {})", t.recipe_seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale::Language;
+
+    #[test]
+    fn cooking_parameters_stay_below_the_station_and_display_current_seconds() {
+        let context = Context::default();
+        let assets = Source {
+            game: Default::default(),
+            client: None,
+            asset_sources: Default::default(),
+        };
+        let mut view = RecipeView::default();
+        for language in [Language::Russian, Language::English] {
+            let t = language.text();
+            for kind in [
+                Kind::Smelting,
+                Kind::Blasting,
+                Kind::Smoking,
+                Kind::Campfire,
+            ] {
+                view.set_kind(kind);
+                for ticks in [kind.default_ticks(), 201] {
+                    view.draft.ticks = ticks;
+                    let output = context.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 840.))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().show(ctx, |ui| {
+                                view.show(
+                                    ui,
+                                    t,
+                                    None,
+                                    &[],
+                                    &assets,
+                                    Availability {
+                                        kubejs: true,
+                                        writable: true,
+                                        busy: false,
+                                    },
+                                    None,
+                                );
+                            });
+                        },
+                    );
+                    let board_bottom = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            Shape::Rect(rect)
+                                if rect.fill == EMI_SURFACE
+                                    && rect.rect.width() > 500.
+                                    && rect.rect.height() > 100. =>
+                            {
+                                Some(rect.rect.bottom())
+                            }
+                            _ => None,
+                        })
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    assert!(board_bottom.is_finite(), "station has a full panel");
+                    let text_y = |value| {
+                        output.shapes.iter().find_map(|shape| match &shape.shape {
+                            Shape::Text(text) if text.galley.text() == value => Some(text.pos.y),
+                            _ => None,
+                        })
+                    };
+                    let params_top = text_y(t.recipe_ticks).expect("time control visible");
+                    assert!(
+                        params_top >= board_bottom + 12.,
+                        "parameters must clear the full station"
+                    );
+                    let suffix = if ticks == 201 {
+                        format!("(10.05 {})", t.recipe_seconds)
+                    } else {
+                        format!("({} {})", ticks / 20, t.recipe_seconds)
+                    };
+                    assert!(text_y(&suffix).is_some(), "updated seconds must be visible");
+                }
+            }
         }
-        "experience" => t.recipe_experience,
-        _ => key,
     }
 }
