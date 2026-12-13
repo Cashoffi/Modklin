@@ -6,7 +6,10 @@ use crate::{
     recipe_assets::{Icon, Source},
     recipe_view::item_pick_row,
     registry::{self, Entry, Kind as ResourceKind, Registry},
-    worldgen::{self, CustomOre, CustomSpawn, Dimension, ScannedOre, WorldgenConfig, WorldgenScan},
+    worldgen::{
+        self, CustomOre, CustomSpawn, Dimension, Distribution, FrequencyMode, ScannedOre,
+        WorldgenConfig, WorldgenScan,
+    },
 };
 use eframe::egui::*;
 use std::collections::{HashMap, HashSet};
@@ -511,8 +514,11 @@ impl WorldgenView {
                         "{} {}, {} {}, Y {}..{}",
                         ore.vein_size,
                         t.wg_vein_size,
-                        ore.count_per_chunk.round() as i64,
-                        t.wg_per_chunk,
+                        ore.count,
+                        match ore.frequency {
+                            FrequencyMode::PerChunk => t.wg_per_chunk,
+                            FrequencyMode::Rarity => t.wg_freq_rarity,
+                        },
                         ore.min_y,
                         ore.max_y
                     );
@@ -531,9 +537,11 @@ impl WorldgenView {
                 block_id: ore.block_id,
                 dimension: ore.dimension,
                 vein_size: ore.vein_size,
-                count_per_chunk: (ore.count_per_chunk.round() as i64).max(1),
+                frequency: ore.frequency,
+                count_per_chunk: ore.count.max(1),
                 min_y: ore.min_y,
                 max_y: ore.max_y,
+                distribution: ore.distribution,
                 replaces_feature: Some(ore.feature_id),
             });
             self.active_ore_idx = Some(self.config.custom_ores.len() - 1);
@@ -627,11 +635,22 @@ impl WorldgenView {
                                             e.display_name(t.russian)
                                         })
                                 };
+                                if let Some(tex) = (!ore.block_id.is_empty())
+                                    .then(|| {
+                                        self.textures.get(&ore.block_id).and_then(Option::as_ref)
+                                    })
+                                    .flatten()
+                                {
+                                    ui.add(Image::new((tex.id(), vec2(26., 26.))));
+                                }
                                 if ui
                                     .selectable_label(active, RichText::new(title).strong())
                                     .clicked()
                                 {
                                     self.active_ore_idx = Some(idx);
+                                }
+                                if !ore.block_id.is_empty() {
+                                    ui.weak(&ore.block_id);
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
@@ -646,6 +665,113 @@ impl WorldgenView {
                             ui.add_space(6.);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.;
+                                ui.vertical(|ui| {
+                                    ui.weak(t.wg_vein_size);
+                                    if let Some(v) = int_field(
+                                        ui,
+                                        drafts,
+                                        Id::new(("wg_vein", idx)),
+                                        ore.vein_size,
+                                        1..=64,
+                                        54.,
+                                    ) {
+                                        ore.vein_size = v;
+                                        changed = true;
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.weak(t.wg_freq_label);
+                                    ComboBox::from_id_salt(("wg_ore_freq", idx))
+                                        .selected_text(match ore.frequency {
+                                            FrequencyMode::PerChunk => t.wg_freq_per_chunk,
+                                            FrequencyMode::Rarity => t.wg_freq_rarity,
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for (mode, label) in [
+                                                (FrequencyMode::PerChunk, t.wg_freq_per_chunk),
+                                                (FrequencyMode::Rarity, t.wg_freq_rarity),
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut ore.frequency,
+                                                        mode,
+                                                        label,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                });
+                                ui.vertical(|ui| {
+                                    ui.weak(t.wg_veins);
+                                    if let Some(v) = int_field(
+                                        ui,
+                                        drafts,
+                                        Id::new(("wg_chunk", idx)),
+                                        ore.count_per_chunk,
+                                        1..=256,
+                                        54.,
+                                    ) {
+                                        ore.count_per_chunk = v;
+                                        changed = true;
+                                    }
+                                });
+                                ui.vertical(|ui| {
+                                    ui.weak(t.wg_height_y);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.;
+                                        if let Some(v) = int_field(
+                                            ui,
+                                            drafts,
+                                            Id::new(("wg_miny", idx)),
+                                            ore.min_y,
+                                            -64..=320,
+                                            54.,
+                                        ) {
+                                            ore.min_y = v;
+                                            changed = true;
+                                        }
+                                        ui.weak("–");
+                                        if let Some(v) = int_field(
+                                            ui,
+                                            drafts,
+                                            Id::new(("wg_maxy", idx)),
+                                            ore.max_y,
+                                            -64..=320,
+                                            54.,
+                                        ) {
+                                            ore.max_y = v;
+                                            changed = true;
+                                        }
+                                    });
+                                });
+                                ui.vertical(|ui| {
+                                    ui.weak(t.wg_dist_label);
+                                    ComboBox::from_id_salt(("wg_ore_dist", idx))
+                                        .selected_text(match ore.distribution {
+                                            Distribution::Uniform => t.wg_dist_uniform,
+                                            Distribution::Triangle => t.wg_dist_triangle,
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            for (dist, label) in [
+                                                (Distribution::Uniform, t.wg_dist_uniform),
+                                                (Distribution::Triangle, t.wg_dist_triangle),
+                                            ] {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut ore.distribution,
+                                                        dist,
+                                                        label,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                });
                                 ui.vertical(|ui| {
                                     ui.weak(t.wg_dimension);
                                     ComboBox::from_id_salt(("wg_ore_dim", idx))
@@ -664,62 +790,6 @@ impl WorldgenView {
                                                 }
                                             }
                                         });
-                                });
-                                ui.vertical(|ui| {
-                                    ui.weak(t.wg_vein_size);
-                                    if let Some(v) = int_field(
-                                        ui,
-                                        drafts,
-                                        Id::new(("wg_vein", idx)),
-                                        ore.vein_size,
-                                        1..=64,
-                                        56.,
-                                    ) {
-                                        ore.vein_size = v;
-                                        changed = true;
-                                    }
-                                });
-                                ui.vertical(|ui| {
-                                    ui.weak(t.wg_per_chunk);
-                                    if let Some(v) = int_field(
-                                        ui,
-                                        drafts,
-                                        Id::new(("wg_chunk", idx)),
-                                        ore.count_per_chunk,
-                                        1..=128,
-                                        56.,
-                                    ) {
-                                        ore.count_per_chunk = v;
-                                        changed = true;
-                                    }
-                                });
-                                ui.vertical(|ui| {
-                                    ui.weak(t.wg_min_y);
-                                    if let Some(v) = int_field(
-                                        ui,
-                                        drafts,
-                                        Id::new(("wg_miny", idx)),
-                                        ore.min_y,
-                                        -64..=320,
-                                        60.,
-                                    ) {
-                                        ore.min_y = v;
-                                        changed = true;
-                                    }
-                                });
-                                ui.vertical(|ui| {
-                                    ui.weak(t.wg_max_y);
-                                    if let Some(v) = int_field(
-                                        ui,
-                                        drafts,
-                                        Id::new(("wg_maxy", idx)),
-                                        ore.max_y,
-                                        -64..=320,
-                                        60.,
-                                    ) {
-                                        ore.max_y = v;
-                                        changed = true;
-                                    }
                                 });
                             });
                         });
@@ -906,17 +976,40 @@ impl WorldgenView {
             return;
         };
         let name = entity_display_name(registry, &entity_id, t.russian);
-        ui.strong(RichText::new(name).size(15.));
-        ui.weak(&entity_id);
-        ui.add_space(6.);
-
-        let mut removed = self.config.removed_spawns.contains(&entity_id);
-        if ui.checkbox(&mut removed, t.wg_remove_spawn).changed() {
+        let removed = self.config.removed_spawns.contains(&entity_id);
+        let mut add_spawn_clicked = false;
+        let mut toggle_remove_clicked = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.strong(RichText::new(name).size(15.));
+                ui.weak(&entity_id);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .selectable_label(removed, t.wg_remove_everywhere)
+                    .clicked()
+                {
+                    toggle_remove_clicked = true;
+                }
+                if ui.button(t.wg_add_spawn).clicked() {
+                    add_spawn_clicked = true;
+                }
+            });
+        });
+        if toggle_remove_clicked {
             if removed {
-                self.config.removed_spawns.insert(entity_id.clone());
-            } else {
                 self.config.removed_spawns.remove(&entity_id);
+            } else {
+                self.config.removed_spawns.insert(entity_id.clone());
             }
+            self.dirty = true;
+            self.saved_notice = false;
+        }
+        if add_spawn_clicked {
+            self.config.custom_spawns.push(CustomSpawn {
+                entity_id: entity_id.clone(),
+                ..CustomSpawn::default()
+            });
             self.dirty = true;
             self.saved_notice = false;
         }
@@ -999,7 +1092,15 @@ impl WorldgenView {
                 if let Some(mob) = self.scan.mobs.iter().find(|m| m.entity_id == entity_id) {
                     ui.add_space(6.);
                     for biome in &mob.biomes {
-                        ui.weak(biome);
+                        ui.horizontal(|ui| {
+                            ui.label(&biome.biome);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.weak(format!("{}-{}", biome.min_count, biome.max_count));
+                                ui.add_space(8.);
+                                ui.weak(format!("{} {}", t.wg_spawn_weight, biome.weight));
+                            });
+                        });
+                        ui.separator();
                     }
                 }
             });

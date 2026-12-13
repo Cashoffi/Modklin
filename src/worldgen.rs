@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-const MAX_JAR_ENTRIES: usize = 8_000;
+const MAX_JAR_ENTRIES: usize = 120_000;
 const MAX_JSON_BYTES: u64 = 512 * 1024;
 const STATE_REL_SUFFIX: &str = "data/modklin/modklin_worldgen.json";
 
@@ -28,10 +28,9 @@ impl Dimension {
 
     pub fn biome_tag(self) -> &'static str {
         match self {
-            Self::Overworld => "#minecraft:is_overworld",
+            Self::Overworld | Self::Other => "#minecraft:is_overworld",
             Self::Nether => "#minecraft:is_nether",
             Self::End => "#minecraft:is_end",
-            Self::Other => "#minecraft:is_overworld",
         }
     }
 
@@ -44,21 +43,47 @@ impl Dimension {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrequencyMode {
+    #[default]
+    PerChunk,
+    Rarity,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Distribution {
+    #[default]
+    Uniform,
+    Triangle,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScannedOre {
     pub feature_id: String,
     pub block_id: String,
     pub dimension: Dimension,
     pub vein_size: i64,
-    pub count_per_chunk: f64,
+    pub frequency: FrequencyMode,
+    pub count: i64,
     pub min_y: i64,
     pub max_y: i64,
+    pub distribution: Distribution,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MobBiomeSpawn {
+    pub biome: String,
+    pub weight: i64,
+    pub min_count: i64,
+    pub max_count: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScannedMob {
     pub entity_id: String,
-    pub biomes: Vec<String>,
+    pub biomes: Vec<MobBiomeSpawn>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,9 +97,13 @@ pub struct CustomOre {
     pub block_id: String,
     pub dimension: Dimension,
     pub vein_size: i64,
+    #[serde(default)]
+    pub frequency: FrequencyMode,
     pub count_per_chunk: i64,
     pub min_y: i64,
     pub max_y: i64,
+    #[serde(default)]
+    pub distribution: Distribution,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces_feature: Option<String>,
 }
@@ -85,9 +114,11 @@ impl Default for CustomOre {
             block_id: String::new(),
             dimension: Dimension::Overworld,
             vein_size: 8,
+            frequency: FrequencyMode::PerChunk,
             count_per_chunk: 8,
             min_y: -64,
             max_y: 64,
+            distribution: Distribution::Uniform,
             replaces_feature: None,
         }
     }
@@ -135,10 +166,16 @@ impl WorldgenConfig {
     }
 }
 
+struct ConfiguredOreInfo {
+    block_id: String,
+    dimension: Dimension,
+    vein_size: i64,
+}
+
 pub fn scan_sources(assets: &Source, jar_paths: &[String]) -> WorldgenScan {
-    let mut configured: BTreeMap<String, (String, Dimension)> = BTreeMap::new();
+    let mut configured: BTreeMap<String, ConfiguredOreInfo> = BTreeMap::new();
     let mut placed: BTreeMap<String, Value> = BTreeMap::new();
-    let mut mobs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut mobs: BTreeMap<String, BTreeMap<String, MobBiomeSpawn>> = BTreeMap::new();
 
     let mut archives = Vec::new();
     if let Some(client) = &assets.client {
@@ -192,20 +229,33 @@ pub fn scan_sources(assets: &Source, jar_paths: &[String]) -> WorldgenScan {
             } else if let Some(biome_name) = rest
                 .strip_prefix("worldgen/biome/")
                 .and_then(|s| s.strip_suffix(".json"))
+            {
+                if let Some(val) = read_zip_json(&mut entry) {
+                    let biome_id = format!("{ns}:{biome_name}");
+                    collect_biome_spawns(&val, &biome_id, &mut mobs);
+                }
+            } else if (rest.starts_with("neoforge/biome_modifier/")
+                || rest.starts_with("forge/biome_modifier/"))
                 && let Some(val) = read_zip_json(&mut entry)
             {
-                let biome_id = format!("{ns}:{biome_name}");
-                collect_biome_spawns(&val, &biome_id, &mut mobs);
+                collect_modifier_spawns(&val, &mut mobs);
             }
         }
     }
 
     let mut ores = Vec::new();
     for (feature_id, val) in placed {
-        let Some(cfg_id) = val.get("feature").and_then(Value::as_str) else {
-            continue;
+        let info = if let Some(cfg_id) = val.get("feature").and_then(Value::as_str) {
+            configured
+                .get(cfg_id)
+                .map(|c| (c.block_id.clone(), c.dimension, c.vein_size))
+        } else if let Some(inline) = val.get("feature").filter(|v| v.is_object()) {
+            extract_configured_ore(inline, &feature_id)
+                .map(|c| (c.block_id, c.dimension, c.vein_size))
+        } else {
+            None
         };
-        let Some((block_id, mut dim)) = configured.get(cfg_id).cloned() else {
+        let Some((block_id, mut dim, vein_size)) = info else {
             continue;
         };
         if dim == Dimension::Overworld {
@@ -215,16 +265,17 @@ pub fn scan_sources(assets: &Source, jar_paths: &[String]) -> WorldgenScan {
                 dim = Dimension::End;
             }
         }
-        let vein_size = configured_vein_size_hint(&feature_id).unwrap_or(8);
-        let (count_per_chunk, min_y, max_y) = extract_placement(&val);
+        let (frequency, count, min_y, max_y, distribution) = extract_placement(&val);
         ores.push(ScannedOre {
             feature_id,
             block_id,
             dimension: dim,
             vein_size,
-            count_per_chunk,
+            frequency,
+            count,
             min_y,
             max_y,
+            distribution,
         });
     }
     ores.sort_by(|a, b| {
@@ -235,9 +286,9 @@ pub fn scan_sources(assets: &Source, jar_paths: &[String]) -> WorldgenScan {
 
     let mut mob_list: Vec<ScannedMob> = mobs
         .into_iter()
-        .map(|(entity_id, biomes)| ScannedMob {
+        .map(|(entity_id, biome_map)| ScannedMob {
             entity_id,
-            biomes: biomes.into_iter().collect(),
+            biomes: biome_map.into_values().collect(),
         })
         .collect();
     mob_list.sort_by(|a, b| {
@@ -262,12 +313,9 @@ fn read_zip_json(entry: &mut zip::read::ZipFile<'_, File>) -> Option<Value> {
     serde_json::from_slice(&buf).ok()
 }
 
-fn extract_configured_ore(val: &Value, feat_name: &str) -> Option<(String, Dimension)> {
+fn extract_configured_ore(val: &Value, feat_name: &str) -> Option<ConfiguredOreInfo> {
     let kind = val.get("type").and_then(Value::as_str)?;
-    if !matches!(
-        kind,
-        "minecraft:ore" | "minecraft:scattered_ore" | "minecraft:simple_block"
-    ) {
+    if !matches!(kind, "minecraft:ore" | "minecraft:scattered_ore") {
         return None;
     }
     let targets = val.pointer("/config/targets").and_then(Value::as_array)?;
@@ -276,6 +324,11 @@ fn extract_configured_ore(val: &Value, feat_name: &str) -> Option<(String, Dimen
         .pointer("/state/Name")
         .and_then(Value::as_str)?
         .to_owned();
+    let vein_size = val
+        .pointer("/config/size")
+        .and_then(Value::as_i64)
+        .unwrap_or(8)
+        .clamp(1, 64);
     let target_str = first
         .pointer("/target/tag")
         .or_else(|| first.pointer("/target/block"))
@@ -292,37 +345,44 @@ fn extract_configured_ore(val: &Value, feat_name: &str) -> Option<(String, Dimen
     } else {
         Dimension::Overworld
     };
-    Some((block_id, dim))
+    Some(ConfiguredOreInfo {
+        block_id,
+        dimension: dim,
+        vein_size,
+    })
 }
 
-fn configured_vein_size_hint(feature_id: &str) -> Option<i64> {
-    if feature_id.contains("small") {
-        Some(4)
-    } else if feature_id.contains("large") {
-        Some(12)
-    } else {
-        None
-    }
-}
-
-fn extract_placement(val: &Value) -> (f64, i64, i64) {
-    let mut count = 1.0;
-    let mut min_y = -64;
-    let mut max_y = 64;
+fn extract_placement(val: &Value) -> (FrequencyMode, i64, i64, i64, Distribution) {
+    let mut frequency = FrequencyMode::PerChunk;
+    let mut count = 1i64;
+    let mut min_y = -64i64;
+    let mut max_y = 64i64;
+    let mut distribution = Distribution::Uniform;
     if let Some(arr) = val.get("placement").and_then(Value::as_array) {
         for item in arr {
             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
             if kind == "minecraft:count" {
-                if let Some(c) = item.get("count").and_then(Value::as_f64) {
-                    count = c;
+                frequency = FrequencyMode::PerChunk;
+                if let Some(c) = item.get("count").and_then(Value::as_i64) {
+                    count = c.max(1);
+                } else if let Some(max_c) = item
+                    .pointer("/count/value/max_inclusive")
+                    .or_else(|| item.pointer("/count/max_inclusive"))
+                    .and_then(Value::as_i64)
+                {
+                    count = max_c.max(1);
                 }
             } else if kind == "minecraft:rarity_filter" {
-                if let Some(chance) = item.get("chance").and_then(Value::as_f64)
-                    && chance > 0.0
-                {
-                    count = 1.0 / chance;
+                frequency = FrequencyMode::Rarity;
+                if let Some(chance) = item.get("chance").and_then(Value::as_i64) {
+                    count = chance.max(1);
                 }
             } else if kind == "minecraft:height_range" {
+                if let Some(ht) = item.pointer("/height/type").and_then(Value::as_str)
+                    && ht.contains("trapezoid")
+                {
+                    distribution = Distribution::Triangle;
+                }
                 if let Some(min) = item
                     .pointer("/height/min_inclusive/absolute")
                     .and_then(Value::as_i64)
@@ -348,27 +408,84 @@ fn extract_placement(val: &Value) -> (f64, i64, i64) {
             }
         }
     }
-    (count, min_y, max_y)
+    (frequency, count, min_y, max_y, distribution)
 }
 
-fn collect_biome_spawns(val: &Value, biome_id: &str, out: &mut BTreeMap<String, BTreeSet<String>>) {
+fn collect_biome_spawns(
+    val: &Value,
+    biome_id: &str,
+    out: &mut BTreeMap<String, BTreeMap<String, MobBiomeSpawn>>,
+) {
     let Some(spawners) = val.get("spawners").and_then(Value::as_object) else {
         return;
     };
+    let short_biome = biome_id.split_once(':').map_or(biome_id, |(_, b)| b);
     for entries in spawners.values() {
         let Some(arr) = entries.as_array() else {
             continue;
         };
         for item in arr {
-            if let Some(entity) = item.get("type").and_then(Value::as_str)
-                && valid_id(entity)
-            {
-                out.entry(entity.to_owned())
-                    .or_default()
-                    .insert(biome_id.to_owned());
-            }
+            push_spawner_entry(item, short_biome, out);
         }
     }
+}
+
+fn collect_modifier_spawns(
+    val: &Value,
+    out: &mut BTreeMap<String, BTreeMap<String, MobBiomeSpawn>>,
+) {
+    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+    if !kind.ends_with("add_spawns") {
+        return;
+    }
+    let biome_label = match val.get("biomes") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or("custom")
+            .to_owned(),
+        _ => "custom".to_owned(),
+    };
+    if let Some(spawners) = val.get("spawners") {
+        match spawners {
+            Value::Array(arr) => {
+                for item in arr {
+                    push_spawner_entry(item, &biome_label, out);
+                }
+            }
+            Value::Object(_) => push_spawner_entry(spawners, &biome_label, out),
+            _ => {}
+        }
+    }
+}
+
+fn push_spawner_entry(
+    item: &Value,
+    biome: &str,
+    out: &mut BTreeMap<String, BTreeMap<String, MobBiomeSpawn>>,
+) {
+    let Some(entity) = item.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    if !valid_id(entity) {
+        return;
+    }
+    let weight = item.get("weight").and_then(Value::as_i64).unwrap_or(10);
+    let min_count = item.get("minCount").and_then(Value::as_i64).unwrap_or(1);
+    let max_count = item
+        .get("maxCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(min_count);
+    out.entry(entity.to_owned()).or_default().insert(
+        biome.to_owned(),
+        MobBiomeSpawn {
+            biome: biome.to_owned(),
+            weight,
+            min_count,
+            max_count,
+        },
+    );
 }
 
 fn mode_prefix(mode: SaveMode) -> &'static str {
@@ -403,6 +520,9 @@ pub fn save_config(
     let state_rel = format!("{prefix}/{STATE_REL_SUFFIX}");
     let remove_ores_rel = format!("{prefix}/data/modklin/neoforge/biome_modifier/remove_ores.json");
     let add_ores_rel = format!("{prefix}/data/modklin/neoforge/biome_modifier/add_ores.json");
+    let add_nether_rel =
+        format!("{prefix}/data/modklin/neoforge/biome_modifier/add_ores_nether.json");
+    let add_end_rel = format!("{prefix}/data/modklin/neoforge/biome_modifier/add_ores_end.json");
     let remove_spawns_rel =
         format!("{prefix}/data/modklin/neoforge/biome_modifier/remove_spawns.json");
     let add_spawns_rel = format!("{prefix}/data/modklin/neoforge/biome_modifier/add_spawns.json");
@@ -412,6 +532,8 @@ pub fn save_config(
             &state_rel,
             &remove_ores_rel,
             &add_ores_rel,
+            &add_nether_rel,
+            &add_end_rel,
             &remove_spawns_rel,
             &add_spawns_rel,
         ] {
@@ -491,18 +613,32 @@ pub fn save_config(
         )?;
         let min_y = ore.min_y.min(ore.max_y);
         let max_y = ore.max_y.max(ore.min_y);
+        let count_placement = match ore.frequency {
+            FrequencyMode::PerChunk => json!({
+                "type": "minecraft:count",
+                "count": ore.count_per_chunk.clamp(1, 128)
+            }),
+            FrequencyMode::Rarity => json!({
+                "type": "minecraft:rarity_filter",
+                "chance": ore.count_per_chunk.clamp(1, 256)
+            }),
+        };
+        let dist_type = match ore.distribution {
+            Distribution::Uniform => "minecraft:uniform",
+            Distribution::Triangle => "minecraft:trapezoid",
+        };
         write_json(
             root,
             &plc_rel,
             &json!({
                 "feature": format!("modklin:{name}"),
                 "placement": [
-                    { "type": "minecraft:count", "count": ore.count_per_chunk.clamp(1, 128) },
+                    count_placement,
                     { "type": "minecraft:in_square" },
                     {
                         "type": "minecraft:height_range",
                         "height": {
-                            "type": "minecraft:uniform",
+                            "type": dist_type,
                             "min_inclusive": { "absolute": min_y },
                             "max_inclusive": { "absolute": max_y }
                         }
@@ -516,9 +652,6 @@ pub fn save_config(
             .or_default()
             .push(format!("modklin:{name}"));
     }
-    let add_nether_rel =
-        format!("{prefix}/data/modklin/neoforge/biome_modifier/add_ores_nether.json");
-    let add_end_rel = format!("{prefix}/data/modklin/neoforge/biome_modifier/add_ores_end.json");
     for (tag, rel) in [
         ("#minecraft:is_overworld", &add_ores_rel),
         ("#minecraft:is_nether", &add_nether_rel),
@@ -674,14 +807,16 @@ mod tests {
             opts,
         )?;
         zip.write_all(
-            br#"{"type":"minecraft:ore","config":{"targets":[{"state":{"Name":"create:zinc_ore"},"target":{"tag":"minecraft:stone_ore_replaceables"}}]}}"#,
+            br#"{"type":"minecraft:ore","config":{"size":12,"targets":[{"state":{"Name":"create:zinc_ore"},"target":{"tag":"minecraft:stone_ore_replaceables"}}]}}"#,
         )?;
         zip.start_file("data/create/worldgen/placed_feature/zinc_ore.json", opts)?;
         zip.write_all(
             br#"{"feature":"create:zinc_ore","placement":[{"type":"minecraft:count","count":8},{"type":"minecraft:height_range","height":{"min_inclusive":{"absolute":-63},"max_inclusive":{"absolute":70}}}]}"#,
         )?;
         zip.start_file("data/minecraft/worldgen/biome/plains.json", opts)?;
-        zip.write_all(br#"{"spawners":{"creature":[{"type":"minecraft:cow"}]}}"#)?;
+        zip.write_all(
+            br#"{"spawners":{"creature":[{"type":"minecraft:cow","weight":8,"minCount":4,"maxCount":4}]}}"#,
+        )?;
         zip.finish()?;
 
         let project = crate::project::open(root.into())?;
@@ -694,9 +829,11 @@ mod tests {
         let scan = scan_sources(&assets, &["mods/ores-test.jar".into()]);
         assert_eq!(scan.ores.len(), 1);
         assert_eq!(scan.ores[0].block_id, "create:zinc_ore");
+        assert_eq!(scan.ores[0].vein_size, 12);
         assert_eq!(scan.ores[0].min_y, -63);
         assert_eq!(scan.mobs.len(), 1);
         assert_eq!(scan.mobs[0].entity_id, "minecraft:cow");
+        assert_eq!(scan.mobs[0].biomes[0].weight, 8);
 
         let mut cfg = WorldgenConfig::default();
         cfg.removed_ores.insert("create:zinc_ore".into());
@@ -704,9 +841,11 @@ mod tests {
             block_id: "minecraft:diamond_ore".into(),
             dimension: Dimension::Overworld,
             vein_size: 10,
+            frequency: FrequencyMode::PerChunk,
             count_per_chunk: 4,
             min_y: -64,
             max_y: 16,
+            distribution: Distribution::Triangle,
             replaces_feature: None,
         });
         cfg.removed_spawns.insert("minecraft:cow".into());
