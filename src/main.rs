@@ -112,6 +112,7 @@ enum Page {
     Projects,
     Files,
     Configs,
+    Tools,
     Gameplay,
     Diagnostics,
     Settings,
@@ -121,7 +122,7 @@ impl Page {
     fn is_workspace(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Configs | Self::Gameplay | Self::Diagnostics
+            Self::Files | Self::Configs | Self::Tools | Self::Gameplay | Self::Diagnostics
         )
     }
 }
@@ -400,6 +401,7 @@ impl Modklin {
                     ui.add_space(5.0);
                     design::navigation(ui, &mut self.page, Page::Files, text.files);
                     design::navigation(ui, &mut self.page, Page::Configs, text.configs);
+                    design::navigation(ui, &mut self.page, Page::Tools, text.recipe_tools);
                     design::navigation(ui, &mut self.page, Page::Gameplay, text.gameplay);
                     let issues = project
                         .diagnostics
@@ -510,6 +512,11 @@ impl eframe::App for Modklin {
                     Page::Configs => {
                         if let Some(project) = &self.project {
                             self.configs.show(ui, text, project);
+                        }
+                    }
+                    Page::Tools => {
+                        if let Some(project) = &self.project {
+                            self.configs.show_tools(ui, text, project);
                         }
                     }
                     Page::Gameplay => {

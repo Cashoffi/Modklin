@@ -1461,7 +1461,7 @@ impl RecipeView {
         if ui.available_width() >= 520. {
             ui.horizontal(|ui| {
                 ui.strong(
-                    RichText::new(format!("{} › {}", t.gameplay, t.recipe_builder)).size(16.),
+                    RichText::new(format!("{} › {}", t.recipe_tools, t.recipe_builder)).size(16.),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(t.config_close).clicked() {
@@ -1472,7 +1472,7 @@ impl RecipeView {
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(
-                    RichText::new(format!("{} › {}", t.gameplay, t.recipe_builder)).size(16.),
+                    RichText::new(format!("{} › {}", t.recipe_tools, t.recipe_builder)).size(16.),
                 );
                 if ui.button(t.config_close).clicked() {
                     action = Some(Action::Close);

@@ -627,12 +627,6 @@ impl ConfigEditor {
                 self.reload = true;
                 ui.ctx().request_repaint();
             }
-            ui.menu_button(t.recipe_tools, |ui| {
-                if ui.button(t.recipe_builder).clicked() {
-                    self.recipe_visible = true;
-                    ui.close();
-                }
-            });
             ui.toggle_value(&mut self.mods_visible, t.config_jars);
             if busy {
                 ui.spinner();
@@ -890,8 +884,63 @@ impl ConfigEditor {
             ui.separator();
             ui.vertical(|ui| self.show_tabs(ui, t, writable, busy, root));
         });
+        if rebuild_registry {
+            self.build_registry(ui.ctx(), project, root);
+        } else if let Some(action) = mod_action {
+            match action {
+                ModAction::List(path) => {
+                    let root = root.clone();
+                    self.spawn(ui.ctx(), move || {
+                        let listing = files::mod_listing(&root, &path)?;
+                        Ok(Update::ModTree(path, listing))
+                    });
+                }
+                ModAction::Open(path, entry) => {
+                    let caption = format!("{path}!/{entry}");
+                    if let Some(index) = self.tabs.iter().position(|tab| tab.path == caption) {
+                        self.active = index;
+                    } else if self.tabs.len() >= MAX_TABS {
+                        self.tab_limit = true;
+                    } else {
+                        let root = root.clone();
+                        self.spawn(ui.ctx(), move || {
+                            let doc = files::read_mod_entry(&root, &path, &entry)?;
+                            Ok(Update::Archive(caption, doc))
+                        });
+                    }
+                }
+            }
+        } else if let Some((path, line)) = open {
+            self.open_document(ui.ctx(), root, path, line);
+        } else if search {
+            let root = root.clone();
+            let query = self.search_query.trim().to_owned();
+            let case = self.case_sensitive;
+            self.spawn(ui.ctx(), move || {
+                Ok(Update::Search(files::search(&root, &query, case)?))
+            });
+        }
+    }
+
+    pub fn show_tools(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
+        ui.heading(RichText::new(t.recipe_tools).size(27.));
+        ui.weak(&project.name);
+        ui.add_space(8.);
+        let Some(root) = project
+            .prism_game
+            .as_ref()
+            .or_else(|| project.snapshot.as_ref().map(|_| &project.source))
+        else {
+            ui.label(t.config_unavailable);
+            return;
+        };
+        let writable = project.prism_game.is_some() && cfg!(windows);
+        if ui.button(t.recipe_builder).clicked() {
+            self.recipe_visible = true;
+        }
+
         if self.recipe_visible {
-            if self.registry.index.is_none() && !busy && !self.recipe_registry_requested {
+            if self.registry.index.is_none() && !self.busy() && !self.recipe_registry_requested {
                 self.recipe_registry_requested = true;
                 self.build_registry(ui.ctx(), project, root);
             }
@@ -979,42 +1028,6 @@ impl ConfigEditor {
                 }
                 None => {}
             }
-        }
-        if rebuild_registry {
-            self.build_registry(ui.ctx(), project, root);
-        } else if let Some(action) = mod_action {
-            match action {
-                ModAction::List(path) => {
-                    let root = root.clone();
-                    self.spawn(ui.ctx(), move || {
-                        let listing = files::mod_listing(&root, &path)?;
-                        Ok(Update::ModTree(path, listing))
-                    });
-                }
-                ModAction::Open(path, entry) => {
-                    let caption = format!("{path}!/{entry}");
-                    if let Some(index) = self.tabs.iter().position(|tab| tab.path == caption) {
-                        self.active = index;
-                    } else if self.tabs.len() >= MAX_TABS {
-                        self.tab_limit = true;
-                    } else {
-                        let root = root.clone();
-                        self.spawn(ui.ctx(), move || {
-                            let doc = files::read_mod_entry(&root, &path, &entry)?;
-                            Ok(Update::Archive(caption, doc))
-                        });
-                    }
-                }
-            }
-        } else if let Some((path, line)) = open {
-            self.open_document(ui.ctx(), root, path, line);
-        } else if search {
-            let root = root.clone();
-            let query = self.search_query.trim().to_owned();
-            let case = self.case_sensitive;
-            self.spawn(ui.ctx(), move || {
-                Ok(Update::Search(files::search(&root, &query, case)?))
-            });
         }
     }
 
@@ -1309,7 +1322,8 @@ mod tests {
                             ..Default::default()
                         },
                         |ctx| {
-                            CentralPanel::default().show(ctx, |ui| editor.show(ui, text, &project));
+                            CentralPanel::default()
+                                .show(ctx, |ui| editor.show_tools(ui, text, &project));
                         },
                     )
                 };
@@ -1345,10 +1359,8 @@ mod tests {
                     }
                 };
 
-                frame(&mut editor, vec![]);
-                finish_job(&mut editor);
-
-                editor.recipe_visible = true;
+                let output = frame(&mut editor, vec![]);
+                click(&mut editor, position(&output, text.recipe_builder).unwrap());
                 frame(&mut editor, vec![]);
                 finish_job(&mut editor);
                 let output = frame(&mut editor, vec![]);
