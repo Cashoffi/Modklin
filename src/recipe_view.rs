@@ -1,16 +1,15 @@
 use crate::{
-    item_picker::{ItemPickerWidget, source_label},
+    item_picker::{ContextAction, ItemPickerWidget, source_label},
     locale::Text,
     project::ProjectFile,
     recipe_assets::{Icon, Machines, RecipeRef, Source},
     recipes::{
         self, CustomRecipeEntry, CustomRecipeKind, Draft, Error, Kind, MachineSlot,
-        MachineTemplate, RecipePayload,
+        MachineTemplate, RecipePayload, RemoveFilter,
     },
     registry::{Entry, Kind as ResourceKind, Registry},
 };
 use eframe::egui::*;
-use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -29,6 +28,24 @@ pub struct Availability {
     pub kubejs: bool,
     pub writable: bool,
     pub busy: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RemoveMode {
+    #[default]
+    Output,
+    Input,
+    Mod,
+    Type,
+    Id,
+}
+
+#[derive(Default)]
+struct RemoveBuilder {
+    open: bool,
+    mode: RemoveMode,
+    value: String,
+    station_type: String,
 }
 
 pub struct RecipeView {
@@ -56,6 +73,8 @@ pub struct RecipeView {
     my_recipes_query: String,
     editing_entry_id: Option<String>,
     loaded_game: Option<PathBuf>,
+    pending_context: Option<ContextAction>,
+    remove_builder: RemoveBuilder,
 }
 
 impl Default for RecipeView {
@@ -85,6 +104,8 @@ impl Default for RecipeView {
             my_recipes_query: String::new(),
             editing_entry_id: None,
             loaded_game: None,
+            pending_context: None,
+            remove_builder: RemoveBuilder::default(),
         }
     }
 }
@@ -436,14 +457,7 @@ impl RecipeView {
             match receiver.try_recv() {
                 Ok(Ok((id, raw, replace))) => {
                     self.importing = None;
-                    self.draft.kind = Kind::Custom;
-                    self.template_origin = Some(id.clone());
-                    self.choose_machine = false;
-                    self.show_json = false;
-                    self.reset_scroll = true;
-                    self.draft.id = if replace { id } else { String::new() };
-                    self.draft.replaces = replace;
-                    self.draft.custom = raw;
+                    self.apply_imported_recipe(id, raw, replace);
                 }
                 Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
                     self.importing = None;
@@ -451,6 +465,33 @@ impl RecipeView {
                 }
                 Err(TryRecvError::Empty) => {}
             }
+        }
+    }
+
+    fn apply_imported_recipe(&mut self, id: String, raw: String, replace: bool) {
+        self.show_json = false;
+        self.reset_scroll = true;
+        if let Some(parsed) = recipes::parse_standard_recipe(&raw) {
+            self.draft = Draft {
+                kind: parsed.kind,
+                ingredients: parsed.ingredients,
+                output: Some(parsed.output),
+                count: parsed.count,
+                experience: parsed.experience,
+                ticks: parsed.ticks,
+                id: if replace { id } else { String::new() },
+                replaces: replace,
+                custom: String::new(),
+            };
+            self.template_origin = None;
+            self.choose_machine = false;
+        } else {
+            self.draft.kind = Kind::Custom;
+            self.template_origin = Some(id.clone());
+            self.choose_machine = false;
+            self.draft.id = if replace { id } else { String::new() };
+            self.draft.replaces = replace;
+            self.draft.custom = raw;
         }
     }
 
@@ -766,7 +807,7 @@ impl RecipeView {
             enabled: true,
             selected: self.held.as_deref(),
         }
-        .show(ui, t);
+        .show_with_actions(ui, t, true);
         if result.page_changed {
             self.icons = None;
         }
@@ -775,8 +816,13 @@ impl RecipeView {
             .into_iter()
             .map(|entry| entry.id.clone())
             .collect();
-        if let Some(entry) = result.picked {
-            self.held = Some(entry.id.clone());
+        let picked_id = result.picked.map(|entry| entry.id.clone());
+        let context = result.context;
+        if let Some(id) = picked_id {
+            self.held = Some(id);
+        }
+        if context.is_some() {
+            self.pending_context = context;
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
@@ -1599,7 +1645,7 @@ impl RecipeView {
     ) -> Option<Action> {
         self.ensure_my_recipes(&assets.game);
         if self.show_my_recipes {
-            return self.show_my_recipes_tab(ui, t, registry, assets, availability);
+            return self.show_my_recipes_tab(ui, t, registry, files, assets, availability);
         }
         let width = ui.available_width();
         let height = ui.available_height().max(80.);
@@ -1735,6 +1781,29 @@ impl RecipeView {
         };
         if build && action.is_none() {
             action = Some(Action::Build);
+        }
+        if let Some(ctx_action) = self.pending_context.take() {
+            match ctx_action {
+                ContextAction::RemoveByOutput(item_id) => {
+                    let filter = RemoveFilter {
+                        output: Some(item_id.clone()),
+                        ..Default::default()
+                    };
+                    action = Some(self.add_remove_filter(t, filter, Some(item_id)));
+                }
+                ContextAction::RemoveByInput(item_id) => {
+                    let filter = RemoveFilter {
+                        input: Some(item_id.clone()),
+                        ..Default::default()
+                    };
+                    action = Some(self.add_remove_filter(t, filter, Some(item_id)));
+                }
+                ContextAction::ShowRecipes(item_id) => {
+                    self.recipe_query = item_id;
+                    self.recipe_page = 0;
+                    self.show_my_recipes = false;
+                }
+            }
         }
         visible.extend(items);
         if let Some(registry) = registry {
@@ -1995,6 +2064,7 @@ impl RecipeView {
                 &self.draft,
                 self.template_origin.clone(),
             )),
+            remove_filter: None,
             kubejs_fragment: fragment,
         };
 
@@ -2013,18 +2083,36 @@ impl RecipeView {
     }
 
     fn remove_game_recipe(&mut self, t: &Text, target_id: String) -> Action {
+        let filter = RemoveFilter {
+            recipe_id: Some(target_id),
+            ..Default::default()
+        };
+        self.add_remove_filter(t, filter, self.draft.output.clone())
+    }
+
+    fn add_remove_filter(
+        &mut self,
+        t: &Text,
+        filter: RemoveFilter,
+        result_item: Option<String>,
+    ) -> Action {
         let target_file = self.filename.trim().to_owned();
-        let entry_id = format!("remove:{target_id}");
+        let summary = filter.summary();
+        let entry_id = format!("remove:{summary}");
+        let kubejs_fragment = filter
+            .to_kubejs_fragment()
+            .unwrap_or_else(|| "  // empty remove filter".to_string());
         let entry = CustomRecipeEntry {
             id: entry_id.clone(),
             kind: CustomRecipeKind::Remove,
             enabled: true,
             station: t.recipe_station_remove.to_string(),
-            result_item: self.draft.output.clone(),
-            title: target_id.clone(),
+            result_item,
+            title: summary,
             target_file: target_file.clone(),
             payload: None,
-            kubejs_fragment: format!("  event.remove({{ id: {} }})", json!(target_id)),
+            remove_filter: Some(filter),
+            kubejs_fragment,
         };
 
         let mut affected = vec![target_file];
@@ -2045,20 +2133,222 @@ impl RecipeView {
         ui: &mut Ui,
         t: &Text,
         registry: Option<&Registry>,
+        files: &[ProjectFile],
         assets: &Source,
         availability: Availability,
     ) -> Option<Action> {
         let mut action = None;
         let mut icons_needed = Vec::new();
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.my_recipes_query)
                     .hint_text(t.recipe_my_search)
-                    .desired_width((ui.available_width() - 12.).min(340.)),
+                    .desired_width((ui.available_width() - 240.).clamp(140., 340.)),
             );
+            let toggle_btn = if self.remove_builder.open {
+                Button::new(
+                    RichText::new(t.recipe_rm_panel)
+                        .strong()
+                        .color(Color32::from_gray(20)),
+                )
+                .fill(crate::design::ACCENT)
+            } else {
+                Button::new(t.recipe_rm_panel)
+            };
+            if ui.add(toggle_btn).clicked() {
+                self.remove_builder.open = !self.remove_builder.open;
+            }
         });
         ui.add_space(6.);
+
+        if self.remove_builder.open {
+            Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(6)
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mode_label = |m: RemoveMode| match m {
+                        RemoveMode::Output => t.recipe_rm_mode_output,
+                        RemoveMode::Input => t.recipe_rm_mode_input,
+                        RemoveMode::Mod => t.recipe_rm_mode_mod,
+                        RemoveMode::Type => t.recipe_rm_mode_type,
+                        RemoveMode::Id => t.recipe_rm_mode_id,
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ComboBox::from_id_salt("recipe_rm_mode")
+                            .width(190.)
+                            .selected_text(mode_label(self.remove_builder.mode))
+                            .show_ui(ui, |ui| {
+                                for m in [
+                                    RemoveMode::Output,
+                                    RemoveMode::Input,
+                                    RemoveMode::Mod,
+                                    RemoveMode::Type,
+                                    RemoveMode::Id,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.remove_builder.mode,
+                                            m,
+                                            mode_label(m),
+                                        )
+                                        .changed()
+                                    {
+                                        self.remove_builder.value.clear();
+                                    }
+                                }
+                            });
+
+                        match self.remove_builder.mode {
+                            RemoveMode::Mod => {
+                                let mut mods: Vec<String> = files
+                                    .iter()
+                                    .filter(|f| f.enabled == Some(true))
+                                    .flat_map(|f| f.mods.iter().map(|m| m.id.clone()))
+                                    .collect();
+                                if let Some(reg) = registry {
+                                    for entry in &reg.entries {
+                                        if let Some((ns, _)) = entry.id.split_once(':')
+                                            && ns != "minecraft"
+                                        {
+                                            mods.push(ns.to_string());
+                                        }
+                                    }
+                                }
+                                mods.sort();
+                                mods.dedup();
+                                if self.remove_builder.value.is_empty()
+                                    && let Some(first) = mods.first()
+                                {
+                                    self.remove_builder.value = first.clone();
+                                }
+                                ComboBox::from_id_salt("recipe_rm_mod_select")
+                                    .width(200.)
+                                    .selected_text(&self.remove_builder.value)
+                                    .show_ui(ui, |ui| {
+                                        for m in &mods {
+                                            ui.selectable_value(
+                                                &mut self.remove_builder.value,
+                                                m.clone(),
+                                                m,
+                                            );
+                                        }
+                                    });
+                            }
+                            RemoveMode::Output | RemoveMode::Input => {
+                                ui.add(
+                                    TextEdit::singleline(&mut self.remove_builder.value)
+                                        .hint_text("minecraft:iron_ingot / #tag")
+                                        .desired_width(210.),
+                                );
+                                if let Some(held) = &self.held
+                                    && ui.button(t.recipe_rm_take_hand).clicked()
+                                {
+                                    self.remove_builder.value = held.clone();
+                                }
+                                ui.label(t.recipe_rm_station_filter);
+                                let station_options: [(&str, &str); 9] = [
+                                    ("", t.recipe_rm_any_station),
+                                    ("minecraft:crafting_shaped", t.recipe_shaped),
+                                    ("minecraft:crafting_shapeless", t.recipe_shapeless),
+                                    ("minecraft:smelting", t.recipe_smelting),
+                                    ("minecraft:blasting", t.recipe_blasting),
+                                    ("minecraft:smoking", t.recipe_smoking),
+                                    ("minecraft:campfire_cooking", t.recipe_campfire),
+                                    ("minecraft:stonecutting", t.recipe_stonecutting),
+                                    ("minecraft:smithing_transform", t.recipe_smithing),
+                                ];
+                                let cur_station = station_options
+                                    .iter()
+                                    .find(|(id, _)| *id == self.remove_builder.station_type)
+                                    .map(|(_, l)| *l)
+                                    .unwrap_or(self.remove_builder.station_type.as_str());
+                                ComboBox::from_id_salt("recipe_rm_station")
+                                    .width(170.)
+                                    .selected_text(cur_station)
+                                    .show_ui(ui, |ui| {
+                                        for (id, label) in station_options {
+                                            ui.selectable_value(
+                                                &mut self.remove_builder.station_type,
+                                                id.to_string(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                            }
+                            RemoveMode::Type => {
+                                ui.add(
+                                    TextEdit::singleline(&mut self.remove_builder.value)
+                                        .hint_text("minecraft:smelting")
+                                        .desired_width(220.),
+                                );
+                            }
+                            RemoveMode::Id => {
+                                ui.add(
+                                    TextEdit::singleline(&mut self.remove_builder.value)
+                                        .hint_text("minecraft:stick")
+                                        .desired_width(220.),
+                                );
+                            }
+                        }
+
+                        let val = self.remove_builder.value.trim().to_string();
+                        let can_add =
+                            !val.is_empty() && availability.writable && !availability.busy;
+                        if ui
+                            .add_enabled(can_add, Button::new(t.recipe_rm_add_rule))
+                            .clicked()
+                        {
+                            let st = self.remove_builder.station_type.trim();
+                            let st_opt = (!st.is_empty()).then(|| st.to_string());
+                            let (filter, result_item) = match self.remove_builder.mode {
+                                RemoveMode::Output => (
+                                    RemoveFilter {
+                                        output: Some(val.clone()),
+                                        recipe_type: st_opt,
+                                        ..Default::default()
+                                    },
+                                    Some(val),
+                                ),
+                                RemoveMode::Input => (
+                                    RemoveFilter {
+                                        input: Some(val),
+                                        recipe_type: st_opt,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                ),
+                                RemoveMode::Mod => (
+                                    RemoveFilter {
+                                        mod_id: Some(val),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                ),
+                                RemoveMode::Type => (
+                                    RemoveFilter {
+                                        recipe_type: Some(val),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                ),
+                                RemoveMode::Id => (
+                                    RemoveFilter {
+                                        recipe_id: Some(val),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                ),
+                            };
+                            action = Some(self.add_remove_filter(t, filter, result_item));
+                            self.remove_builder.value.clear();
+                        }
+                    });
+                });
+            ui.add_space(6.);
+        }
 
         let q = self.my_recipes_query.trim().to_lowercase();
         let indices: Vec<usize> = self
@@ -2295,6 +2585,7 @@ fn ticks_in_seconds(t: &Text, ticks: f64) -> String {
 mod tests {
     use super::*;
     use crate::locale::Language;
+    use serde_json::json;
 
     #[test]
     fn taller_window_grows_the_machine_panel_and_keeps_code_preview_compact() {
@@ -2502,6 +2793,61 @@ mod tests {
                 );
             });
         });
+        Ok(())
+    }
+
+    #[test]
+    fn imports_standard_recipes_to_emi_tabs_and_builds_remove_filters() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut view = RecipeView::default();
+        let t = Language::Russian.text();
+
+        // Standard shaped recipe switches to Kind::Shaped
+        view.apply_imported_recipe(
+            "minecraft:cherry_boat".into(),
+            json!({
+                "type": "minecraft:crafting_shaped",
+                "pattern": ["# #", "###"],
+                "key": { "#": { "tag": "minecraft:planks" } },
+                "result": { "id": "minecraft:cherry_boat", "count": 1 }
+            })
+            .to_string(),
+            true,
+        );
+        assert_eq!(view.draft.kind, Kind::Shaped);
+        assert_eq!(view.draft.output.as_deref(), Some("minecraft:cherry_boat"));
+        assert_eq!(
+            view.draft.ingredients[0].as_deref(),
+            Some("#minecraft:planks")
+        );
+        assert!(view.draft.replaces);
+
+        // Modded recipe switches to Kind::Custom
+        view.apply_imported_recipe(
+            "create:mixing/brass".into(),
+            r#"{"type": "create:mixing", "ingredients": [], "results": []}"#.into(),
+            false,
+        );
+        assert_eq!(view.draft.kind, Kind::Custom);
+
+        // Add combined remove filter
+        let Action::Sync(entries, affected) = view.add_remove_filter(
+            t,
+            RemoveFilter {
+                output: Some("minecraft:iron_ingot".into()),
+                recipe_type: Some("minecraft:smelting".into()),
+                ..Default::default()
+            },
+            Some("minecraft:iron_ingot".into()),
+        ) else {
+            panic!("expected Sync");
+        };
+        recipes::sync_scripts(root, &entries, &affected)?;
+        let js = std::fs::read_to_string(root.join("kubejs/server_scripts/modklin-recipes.js"))?;
+        assert!(js.contains(
+            r#"event.remove({ output: "minecraft:iron_ingot", type: "minecraft:smelting" })"#
+        ));
         Ok(())
     }
 }

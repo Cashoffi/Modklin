@@ -830,6 +830,115 @@ impl RecipePayload {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveFilter {
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub input: Option<String>,
+    #[serde(default)]
+    pub mod_id: Option<String>,
+    #[serde(default)]
+    pub recipe_type: Option<String>,
+    #[serde(default)]
+    pub recipe_id: Option<String>,
+}
+
+impl RemoveFilter {
+    pub fn to_kubejs_fragment(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(v) = self
+            .output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("output: {}", json!(v)));
+        }
+        if let Some(v) = self
+            .input
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("input: {}", json!(v)));
+        }
+        if let Some(v) = self
+            .mod_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("mod: {}", json!(v)));
+        }
+        if let Some(v) = self
+            .recipe_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("type: {}", json!(v)));
+        }
+        if let Some(v) = self
+            .recipe_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("id: {}", json!(v)));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(format!("  event.remove({{ {} }})", parts.join(", ")))
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = self
+            .output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("output: {v}"));
+        }
+        if let Some(v) = self
+            .input
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("input: {v}"));
+        }
+        if let Some(v) = self
+            .mod_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("mod: {v}"));
+        }
+        if let Some(v) = self
+            .recipe_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("type: {v}"));
+        }
+        if let Some(v) = self
+            .recipe_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("id: {v}"));
+        }
+        parts.join(", ")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CustomRecipeEntry {
     pub id: String,
@@ -842,6 +951,8 @@ pub struct CustomRecipeEntry {
     pub target_file: String,
     #[serde(default)]
     pub payload: Option<RecipePayload>,
+    #[serde(default)]
+    pub remove_filter: Option<RemoveFilter>,
     pub kubejs_fragment: String,
 }
 
@@ -882,7 +993,7 @@ pub fn sync_scripts(
 ) -> io::Result<Option<(String, crate::config_files::Document)>> {
     save_custom_recipes(game, entries)?;
 
-    let mut by_file: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in affected_files {
         let trimmed = f.trim();
         if valid_script_filename(trimmed) {
@@ -899,7 +1010,15 @@ pub fn sync_scripts(
         }
         let list = by_file.entry(file.to_string()).or_default();
         if entry.enabled {
-            list.push(entry.kubejs_fragment.as_str());
+            let frag = if entry.kind == CustomRecipeKind::Remove
+                && let Some(filter) = &entry.remove_filter
+                && let Some(generated) = filter.to_kubejs_fragment()
+            {
+                generated
+            } else {
+                entry.kubejs_fragment.clone()
+            };
+            list.push(frag);
         }
     }
 
@@ -928,6 +1047,216 @@ pub fn sync_scripts(
     }
 
     Ok(last_doc)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedStandardRecipe {
+    pub kind: Kind,
+    pub ingredients: [Option<String>; 9],
+    pub normalized_pattern: Vec<String>,
+    pub sorted_ingredients: Vec<String>,
+    pub output: String,
+    pub count: u8,
+    pub experience: f32,
+    pub ticks: u32,
+}
+
+fn parse_ingredient_spec(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Array(arr) => arr.first().and_then(parse_ingredient_spec),
+        Value::Object(map) => {
+            if let Some(tag) = map.get("tag").and_then(Value::as_str) {
+                let t = tag.trim();
+                if t.is_empty() {
+                    None
+                } else if t.starts_with('#') {
+                    Some(t.to_string())
+                } else {
+                    Some(format!("#{t}"))
+                }
+            } else if let Some(item) = map
+                .get("item")
+                .or_else(|| map.get("id"))
+                .and_then(Value::as_str)
+            {
+                let i = item.trim();
+                (!i.is_empty()).then(|| i.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_result_spec(val: &Value) -> Option<(String, u8)> {
+    match val {
+        Value::String(s) => {
+            let id = s.trim();
+            (!id.is_empty()).then(|| (id.to_string(), 1))
+        }
+        Value::Object(map) => {
+            let id = map
+                .get("id")
+                .or_else(|| map.get("item"))
+                .and_then(Value::as_str)?
+                .trim();
+            if id.is_empty() {
+                return None;
+            }
+            let count = map
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 64) as u8;
+            Some((id.to_string(), count))
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_standard_recipe(raw_json: &str) -> Option<ParsedStandardRecipe> {
+    let val: Value = serde_json::from_str(raw_json).ok()?;
+    let obj = val.as_object()?;
+    let rtype = obj.get("type").and_then(Value::as_str)?;
+    let short = rtype.strip_prefix("minecraft:").unwrap_or(rtype);
+
+    let mut ingredients: [Option<String>; 9] = Default::default();
+    match short {
+        "crafting_shaped" => {
+            let pattern = obj.get("pattern")?.as_array()?;
+            let key = obj.get("key")?.as_object()?;
+            if pattern.len() > 3 {
+                return None;
+            }
+            for (r, row_val) in pattern.iter().enumerate() {
+                let row = row_val.as_str()?;
+                for (c, ch) in row.chars().take(3).enumerate() {
+                    if ch == ' ' {
+                        continue;
+                    }
+                    let key_str = ch.to_string();
+                    if let Some(spec) = key.get(&key_str) {
+                        ingredients[r * 3 + c] = parse_ingredient_spec(spec);
+                    }
+                }
+            }
+            if ingredients.iter().all(Option::is_none) {
+                return None;
+            }
+            let (output, count) = parse_result_spec(obj.get("result")?)?;
+            let (normalized_pattern, _) = shaped(&ingredients);
+            Some(ParsedStandardRecipe {
+                kind: Kind::Shaped,
+                ingredients,
+                normalized_pattern,
+                sorted_ingredients: Vec::new(),
+                output,
+                count,
+                experience: 0.1,
+                ticks: 200,
+            })
+        }
+        "crafting_shapeless" => {
+            let list = obj.get("ingredients")?.as_array()?;
+            if list.is_empty() || list.len() > 9 {
+                return None;
+            }
+            let mut sorted_ingredients = Vec::new();
+            for (idx, item) in list.iter().enumerate() {
+                let parsed = parse_ingredient_spec(item)?;
+                ingredients[idx] = Some(parsed.clone());
+                sorted_ingredients.push(parsed);
+            }
+            sorted_ingredients.sort();
+            let (output, count) = parse_result_spec(obj.get("result")?)?;
+            Some(ParsedStandardRecipe {
+                kind: Kind::Shapeless,
+                ingredients,
+                normalized_pattern: Vec::new(),
+                sorted_ingredients,
+                output,
+                count,
+                experience: 0.1,
+                ticks: 200,
+            })
+        }
+        "smelting" | "blasting" | "smoking" | "campfire_cooking" => {
+            let kind = match short {
+                "blasting" => Kind::Blasting,
+                "smoking" => Kind::Smoking,
+                "campfire_cooking" => Kind::Campfire,
+                _ => Kind::Smelting,
+            };
+            let ing = parse_ingredient_spec(obj.get("ingredient")?)?;
+            ingredients[0] = Some(ing.clone());
+            let (output, count) = parse_result_spec(obj.get("result")?)?;
+            let experience = obj
+                .get("experience")
+                .and_then(Value::as_f64)
+                .map(|e| e as f32)
+                .unwrap_or(0.1);
+            let ticks = obj
+                .get("cookingtime")
+                .and_then(Value::as_u64)
+                .map(|t| t as u32)
+                .unwrap_or_else(|| kind.default_ticks());
+            Some(ParsedStandardRecipe {
+                kind,
+                ingredients,
+                normalized_pattern: Vec::new(),
+                sorted_ingredients: vec![ing],
+                output,
+                count,
+                experience,
+                ticks,
+            })
+        }
+        "stonecutting" => {
+            let ing = parse_ingredient_spec(obj.get("ingredient")?)?;
+            ingredients[0] = Some(ing.clone());
+            let (output, count) = parse_result_spec(obj.get("result")?)?;
+            Some(ParsedStandardRecipe {
+                kind: Kind::Stonecutting,
+                ingredients,
+                normalized_pattern: Vec::new(),
+                sorted_ingredients: vec![ing],
+                output,
+                count,
+                experience: 0.0,
+                ticks: 200,
+            })
+        }
+        "smithing_transform" | "smithing_trim" => {
+            ingredients[0] = obj.get("template").and_then(parse_ingredient_spec);
+            ingredients[1] = obj.get("base").and_then(parse_ingredient_spec);
+            ingredients[2] = obj.get("addition").and_then(parse_ingredient_spec);
+            let (output, count) = obj
+                .get("result")
+                .and_then(parse_result_spec)
+                .or_else(|| ingredients[1].clone().map(|b| (b, 1)))?;
+            let sorted_ingredients = ingredients.iter().filter_map(|s| s.clone()).collect();
+            Some(ParsedStandardRecipe {
+                kind: Kind::Smithing,
+                ingredients,
+                normalized_pattern: Vec::new(),
+                sorted_ingredients,
+                output,
+                count,
+                experience: 0.0,
+                ticks: 200,
+            })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1085,6 +1414,7 @@ fn custom_recipes_round_trip_and_sync_scripts() -> io::Result<()> {
         title: "minecraft:diamond".into(),
         target_file: "modklin-recipes.js".into(),
         payload: Some(RecipePayload::from_draft(&draft, None)),
+        remove_filter: None,
         kubejs_fragment: draft.fragment().unwrap(),
     };
     let remove_entry = CustomRecipeEntry {
@@ -1096,8 +1426,22 @@ fn custom_recipes_round_trip_and_sync_scripts() -> io::Result<()> {
         title: "minecraft:stick".into(),
         target_file: "modklin-recipes.js".into(),
         payload: None,
+        remove_filter: Some(RemoveFilter {
+            recipe_id: Some("minecraft:stick".into()),
+            ..Default::default()
+        }),
         kubejs_fragment: r#"  event.remove({ id: "minecraft:stick" })"#.into(),
     };
+
+    let combo_filter = RemoveFilter {
+        output: Some("minecraft:iron_ingot".into()),
+        recipe_type: Some("minecraft:smelting".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        combo_filter.to_kubejs_fragment().as_deref(),
+        Some(r#"  event.remove({ output: "minecraft:iron_ingot", type: "minecraft:smelting" })"#)
+    );
 
     let mut entries = vec![add_entry, remove_entry];
     sync_scripts(root, &entries, &[])?;
@@ -1115,4 +1459,47 @@ fn custom_recipes_round_trip_and_sync_scripts() -> io::Result<()> {
     let loaded = load_custom_recipes(root)?;
     assert_eq!(loaded, entries);
     Ok(())
+}
+
+#[test]
+fn parses_standard_minecraft_recipes_into_structured_forms() {
+    let shaped_json = json!({
+        "type": "minecraft:crafting_shaped",
+        "pattern": ["# #", "###"],
+        "key": { "#": { "tag": "minecraft:planks" } },
+        "result": { "id": "minecraft:cherry_boat", "count": 1 }
+    })
+    .to_string();
+    let parsed = parse_standard_recipe(&shaped_json).unwrap();
+    assert_eq!(parsed.kind, Kind::Shaped);
+    assert_eq!(parsed.output, "minecraft:cherry_boat");
+    assert_eq!(parsed.normalized_pattern, vec!["A A", "AAA"]);
+    assert_eq!(parsed.ingredients[0].as_deref(), Some("#minecraft:planks"));
+
+    let shapeless_json = r#"{
+        "type": "minecraft:crafting_shapeless",
+        "ingredients": [{"item": "minecraft:sugar"}, {"item": "minecraft:egg"}],
+        "result": {"id": "minecraft:cake", "count": 1}
+    }"#;
+    let shapeless = parse_standard_recipe(shapeless_json).unwrap();
+    assert_eq!(shapeless.kind, Kind::Shapeless);
+    assert_eq!(
+        shapeless.sorted_ingredients,
+        vec!["minecraft:egg", "minecraft:sugar"]
+    );
+
+    let smelting_json = r#"{
+        "type": "minecraft:blasting",
+        "ingredient": {"item": "minecraft:raw_iron"},
+        "result": {"id": "minecraft:iron_ingot"},
+        "experience": 0.7,
+        "cookingtime": 100
+    }"#;
+    let blast = parse_standard_recipe(smelting_json).unwrap();
+    assert_eq!(blast.kind, Kind::Blasting);
+    assert_eq!(blast.ticks, 100);
+    assert!((blast.experience - 0.7).abs() < 1e-5);
+
+    let create_json = r#"{"type": "create:mixing", "ingredients": [], "results": []}"#;
+    assert!(parse_standard_recipe(create_json).is_none());
 }

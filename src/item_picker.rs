@@ -38,14 +38,26 @@ pub(crate) struct ItemPickerWidget<'a> {
     pub selected: Option<&'a str>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContextAction {
+    RemoveByOutput(String),
+    RemoveByInput(String),
+    ShowRecipes(String),
+}
+
 pub(crate) struct Selection<'a> {
     pub picked: Option<&'a Entry>,
     pub visible: Vec<&'a Entry>,
     pub page_changed: bool,
+    pub context: Option<ContextAction>,
 }
 
 impl<'a> ItemPickerWidget<'a> {
     pub fn show(self, ui: &mut Ui, t: &Text) -> Selection<'a> {
+        self.show_with_actions(ui, t, false)
+    }
+
+    pub fn show_with_actions(self, ui: &mut Ui, t: &Text, recipe_actions: bool) -> Selection<'a> {
         let state_id = ui.make_persistent_id(self.id);
         let favorites_id = Id::new("recipe_item_favorites");
         let mut state =
@@ -180,6 +192,7 @@ impl<'a> ItemPickerWidget<'a> {
         let start = state.page * page_size;
         let visible = matches[start..(start + page_size).min(matches.len())].to_vec();
         let mut picked = None;
+        let mut context = None;
         let mut favorites_changed = false;
         if visible.is_empty() {
             ui.weak(t.no_matches);
@@ -267,6 +280,21 @@ impl<'a> ItemPickerWidget<'a> {
                                 favorites_changed = true;
                                 ui.close();
                             }
+                            if recipe_actions && entry.kind != Kind::Recipe {
+                                ui.separator();
+                                if ui.button(t.picker_ctx_remove_output).clicked() {
+                                    context = Some(ContextAction::RemoveByOutput(entry.id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button(t.picker_ctx_remove_input).clicked() {
+                                    context = Some(ContextAction::RemoveByInput(entry.id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button(t.picker_ctx_show_recipes).clicked() {
+                                    context = Some(ContextAction::ShowRecipes(entry.id.clone()));
+                                    ui.close();
+                                }
+                            }
                         });
                         response.on_hover_ui(|ui| {
                             ui.strong(entry.display_name(t.russian));
@@ -304,6 +332,7 @@ impl<'a> ItemPickerWidget<'a> {
             picked,
             visible,
             page_changed,
+            context,
         }
     }
 }
