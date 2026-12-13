@@ -2,6 +2,7 @@ use crate::{
     custom_content_view::{self, CustomContentView},
     design,
     gameplay::{self, Feature, Requirement, ScanResult, Section},
+    item_properties_view::{self, ItemPropertiesView},
     locale::Text,
     loot_table_view::{self, LootTableView},
     project::Project,
@@ -34,6 +35,8 @@ pub struct GameplayView {
     trades: TradeView,
     custom_open: bool,
     custom: CustomContentView,
+    props_open: bool,
+    props: ItemPropertiesView,
 }
 
 impl GameplayView {
@@ -46,6 +49,7 @@ impl GameplayView {
         self.tooltips.invalidate();
         self.trades.invalidate();
         self.custom.invalidate();
+        self.props.invalidate();
     }
 
     fn poll(&mut self) {
@@ -218,6 +222,19 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.props_open {
+            match self
+                .props
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(item_properties_view::Action::Close) => self.props_open = false,
+                Some(item_properties_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(item_properties_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -350,6 +367,9 @@ impl GameplayView {
                 self.selected = None;
             } else if feature == Feature::CustomContent {
                 self.custom_open = true;
+                self.selected = None;
+            } else if feature == Feature::ItemProperties {
+                self.props_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };

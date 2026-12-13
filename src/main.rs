@@ -14,6 +14,8 @@ mod gameplay;
 mod gameplay_view;
 mod home;
 mod item_names;
+mod item_properties;
+mod item_properties_view;
 mod jar;
 mod locale;
 mod loot_table_view;
