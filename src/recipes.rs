@@ -548,7 +548,7 @@ impl Draft {
 
     pub fn fragment(&self) -> Result<String, Error> {
         let id = self.id.trim();
-        if (!id.is_empty() || self.replaces) && !valid_id(id) {
+        if (!id.is_empty() || self.replaces) && !crate::recipe_dump::exact_id(id) {
             return Err(Error::Id);
         }
         let args = if self.kind == Kind::Custom {
@@ -827,6 +827,8 @@ impl RecipePayload {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveFilter {
     #[serde(default)]
+    pub furnace: bool,
+    #[serde(default)]
     pub output: Option<String>,
     #[serde(default)]
     pub input: Option<String>,
@@ -840,53 +842,21 @@ pub struct RemoveFilter {
 
 impl RemoveFilter {
     pub fn to_kubejs_fragment(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if let Some(v) = self
-            .output
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let id = self.exact_id()?;
+        Some(format!("  event.remove({{ id: {} }})", json!(id)))
+    }
+    pub fn exact_id(&self) -> Option<&str> {
+        if self.output.is_some()
+            || self.input.is_some()
+            || self.mod_id.is_some()
+            || self.recipe_type.is_some()
         {
-            parts.push(format!("output: {}", json!(v)));
-        }
-        if let Some(v) = self
-            .input
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(format!("input: {}", json!(v)));
-        }
-        if let Some(v) = self
-            .mod_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(format!("mod: {}", json!(v)));
-        }
-        if let Some(v) = self
-            .recipe_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(format!("type: {}", json!(v)));
-        }
-        if let Some(v) = self
-            .recipe_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(format!("id: {}", json!(v)));
-        }
-        if parts.is_empty() {
             return None;
         }
-        Some(format!("  event.remove({{ {} }})", parts.join(", ")))
+        self.recipe_id
+            .as_deref()
+            .filter(|id| crate::recipe_dump::exact_id(id))
     }
-
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(v) = self
@@ -1237,11 +1207,7 @@ fn custom_recipes_round_trip_and_sync_scripts() -> io::Result<()> {
         recipe_type: Some("minecraft:smelting".into()),
         ..Default::default()
     };
-    assert_eq!(
-        combo_filter.to_kubejs_fragment().as_deref(),
-        Some(r#"  event.remove({ output: "minecraft:iron_ingot", type: "minecraft:smelting" })"#)
-    );
-
+    assert!(combo_filter.to_kubejs_fragment().is_none());
     let mut entries = vec![add_entry, remove_entry];
     sync_scripts(root, &entries, &[])?;
     let js_path = root.join("kubejs/server_scripts/modklin-recipes.js");

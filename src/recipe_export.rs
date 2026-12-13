@@ -89,8 +89,7 @@ impl RecipeExportBackend {
                 (CustomRecipeKind::Remove, _) => e
                     .remove_filter
                     .as_ref()
-                    .map(RemoveFilter::to_kubejs_fragment)
-                    .unwrap_or_else(|| Some(e.kubejs_fragment.clone())),
+                    .and_then(RemoveFilter::to_kubejs_fragment),
                 (CustomRecipeKind::Add, _) => e
                     .payload
                     .as_ref()
@@ -148,27 +147,14 @@ fn bracket(i: &Ingredient, old: bool) -> Option<String> {
     }
 }
 fn remove(f: &RemoveFilter, old: bool) -> Option<String> {
-    if f.input.is_some()
-        || f.mod_id.is_some()
-        || f.recipe_type.is_some()
-        || f.output.is_some() && f.recipe_id.is_some()
-    {
-        return None;
+    let id = f.exact_id()?;
+    if f.furnace {
+        return (!old).then(|| format!(r#"furnace.removeByName("{id}");"#));
     }
-    if let Some(id) = &f.recipe_id
-        && valid_id(id)
-    {
-        return Some(if old {
-            format!("recipes.removeByRecipeName(\"{id}\");")
-        } else {
-            format!("craftingTable.removeByName(\"{id}\");")
-        });
-    }
-    let out = bracket(&Ingredient::Item(f.output.clone()?, None), old)?;
     Some(if old {
-        format!("recipes.remove({out});")
+        format!("recipes.removeByRecipeName(\"{id}\");")
     } else {
-        format!("craftingTable.remove({out});")
+        format!("craftingTable.removeByName(\"{id}\");")
     })
 }
 fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
@@ -218,6 +204,9 @@ fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
     let table = if old { "recipes" } else { "craftingTable" };
     let mut code = String::new();
     if d.replaces {
+        if !crate::recipe_dump::exact_id(&d.id) {
+            return Err(Error::Unsupported);
+        }
         if ir.recipe_type == "minecraft:smelting" {
             if old {
                 return Err(Error::Unsupported);
@@ -291,6 +280,24 @@ mod tests {
                     .starts_with("ServerEvents.recipes")
             )
         }
+        d.id = "demo:original".into();
+        d.replaces = true;
+        assert!(
+            CraftTweaker
+                .preview(&d, modern, "demo:new")
+                .unwrap()
+                .contains(r#"craftingTable.removeByName("demo:original")"#)
+        );
+        assert!(
+            KubeJsV7
+                .preview(&d, modern, "demo:new")
+                .unwrap()
+                .contains(r#"event.remove({ id: "demo:original" })"#)
+        );
+        d.id = "emi:group".into();
+        assert!(KubeJsV7.preview(&d, modern, "demo:new").is_err());
+        d.id.clear();
+        d.replaces = false;
         d.kind = Kind::Smelting;
         assert!(
             CraftTweaker
@@ -302,7 +309,7 @@ mod tests {
             output: Some("demo:b".into()),
             ..Default::default()
         };
-        assert_eq!(remove(&f, true).unwrap(), "recipes.remove(<demo:b>);");
+        assert!(remove(&f, true).is_none());
     }
     #[test]
     fn profile_choices() {

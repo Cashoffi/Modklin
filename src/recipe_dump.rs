@@ -183,34 +183,48 @@ fn load_at(game: &Path) -> Result<Dump, String> {
         tags,
     })
 }
-// The Create EMI adapter embeds the original namespace in a synthetic path.
+// This candidate is usable only after finding the same ID in the static registry.
 pub fn source_id(id: &str) -> Option<String> {
-    let id = if let Some(path) = id.strip_prefix("toomanyrecipeviewers:/") {
-        let (namespace, path) = path.split_once('/')?;
-        format!("{namespace}:{path}")
+    let (ns, path) = id.split_once(':')?;
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let candidate = if matches!(ns, "emi" | "toomanyrecipeviewers") {
+        let (namespace, rest) = path.split_once('/')?;
+        format!("{namespace}:{rest}")
     } else {
-        id.to_owned()
+        format!("{ns}:{path}")
     };
-    crate::recipes::valid_id(&id).then_some(id)
+    exact_id(&candidate).then_some(candidate)
+}
+pub fn exact_id(id: &str) -> bool {
+    crate::recipes::valid_id(id) && !id.starts_with("emi:")
+}
+pub fn icon(game: &Path, id: &str, fluid: bool) -> Option<crate::recipe_assets::Icon> {
+    if !crate::recipes::valid_id(id) {
+        return None;
+    }
+    let (ns, path) = id.split_once(':')?;
+    png(
+        &game
+            .join(".modklin/dump/icons")
+            .join(if fluid { "fluids" } else { "items" })
+            .join(ns)
+            .join(format!("{path}.png")),
+        256,
+    )
 }
 pub fn background(game: &Path, name: &str) -> Option<crate::recipe_assets::Icon> {
     let file = name.strip_prefix("backgrounds/").unwrap_or(name);
     if !file.ends_with(".png") || file.contains(['/', '\\', ':']) {
         return None;
     }
-    let bytes = read(
-        &game
-            .join(".modklin")
-            .join("dump")
-            .join("backgrounds")
-            .join(file),
-        &mut (8 * 1024 * 1024),
-    )
-    .ok()?;
+    png(&game.join(".modklin/dump/backgrounds").join(file), 4096)
+}
+fn png(file: &Path, max: u32) -> Option<crate::recipe_assets::Icon> {
+    let bytes = read(file, &mut (8 * 1024 * 1024)).ok()?;
     let reader =
         image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
     let (w, h) = reader.into_dimensions().ok()?;
-    if w > 4096 || h > 4096 {
+    if w > max || h > max {
         return None;
     }
     let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
@@ -305,9 +319,97 @@ pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
     draft
 }
 
+// A static registry lacks viewer geometry. Arrange inputs and results in separate grids.
+pub fn static_recipe(
+    categories: &mut std::collections::BTreeMap<String, Category>,
+    ir: &crate::recipe_ir::UniversalRecipe,
+) {
+    use crate::recipe_ir::Ingredient;
+    let category = categories
+        .entry(ir.recipe_type.clone())
+        .or_insert_with(|| Category {
+            id: ir.recipe_type.clone(),
+            title: ir.recipe_type.clone(),
+            width: 126,
+            height: 54,
+            icon_item: None,
+            workstations: vec![],
+            background_png: None,
+            recipes: vec![],
+        });
+    let mut slots = vec![];
+    let mut push = |value: &Ingredient, count, chance, (x, y): (usize, usize), output: bool| {
+        let entries = match value {
+            Ingredient::Alternatives(xs) => xs.iter().map(Ingredient::label).collect(),
+            _ => vec![value.label()],
+        };
+        slots.push(Slot {
+            x: (x * 18 + if output { 72 } else { 0 }) as i32,
+            y: (y * 18) as i32,
+            width: 18,
+            height: 18,
+            role: if output { "output" } else { "input" }.into(),
+            kind: if matches!(value, Ingredient::Fluid(_)) {
+                "fluid"
+            } else {
+                "item"
+            }
+            .into(),
+            entries,
+            count,
+            chance,
+        });
+    };
+    for (i, input) in ir.inputs.iter().enumerate() {
+        push(
+            &input.value,
+            input.count,
+            1.,
+            input.grid_pos.unwrap_or((i % 3, i / 3)),
+            false,
+        );
+    }
+    for (i, out) in ir.outputs.iter().enumerate() {
+        push(&out.value, out.count, out.chance, (i % 3, i / 3), true);
+    }
+    let height = slots.iter().map(|s| s.y + 18).max().unwrap_or(54);
+    category.recipes.push(Recipe {
+        id: ir.id.clone(),
+        category_id: category.id.clone(),
+        width: 126,
+        height,
+        slots,
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separate_item_and_fluid_icons() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        for (name, value) in [("items", 15), ("fluids", 37)] {
+            let path = game
+                .join(".modklin/dump/icons")
+                .join(name)
+                .join("demo/nested");
+            fs::create_dir_all(&path)?;
+            image::RgbaImage::from_pixel(32, 32, image::Rgba([value, 0, 0, 255]))
+                .save(path.join("test.png"))
+                .unwrap();
+            assert_eq!(
+                icon(game, "demo:nested/test", name == "fluids")
+                    .unwrap()
+                    .rgba[0],
+                value
+            );
+        }
+        assert!(icon(game, "demo:../test", false).is_none());
+        assert!(icon(game, "demo:absent", false).is_none());
+        assert!(!exact_id("emi:grouped"));
+        assert!(!exact_id("demo:/grouped"));
+        Ok(())
+    }
     fn fixture(game: &Path) -> std::io::Result<()> {
         let root = game.join(".modklin").join("dump");
         fs::create_dir_all(&root)?;
