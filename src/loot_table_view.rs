@@ -40,6 +40,7 @@ pub struct LootTableView {
     num_drafts: HashMap<Id, String>,
     loading: Option<Receiver<LoadedTable>>,
     saving: Option<Receiver<io::Result<(String, String)>>>,
+    removing: Option<Receiver<io::Result<String>>>,
     error: Option<String>,
     saved_notice: bool,
     item_query: String,
@@ -53,7 +54,13 @@ impl LootTableView {
         self.overrides_scan = None;
     }
 
-    fn poll(&mut self, ctx: &Context) -> Option<Action> {
+    fn poll(
+        &mut self,
+        ctx: &Context,
+        root: Option<PathBuf>,
+        registry: Option<&Registry>,
+        assets: &Source,
+    ) -> Option<Action> {
         let mut action = None;
         if let Some(receiver) = &self.overrides_scan {
             match receiver.try_recv() {
@@ -102,6 +109,41 @@ impl LootTableView {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.saving = None;
+                    self.error = Some(String::new());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(receiver) = &self.removing {
+            match receiver.try_recv() {
+                Ok(Ok(id)) => {
+                    self.removing = None;
+                    self.overrides.remove(&id);
+                    self.dirty = false;
+                    self.num_drafts.clear();
+                    self.saved_notice = false;
+                    self.error = None;
+                    action = Some(Action::Saved);
+                    let orig_source = registry.and_then(|reg| {
+                        reg.entries.iter().find_map(|entry| {
+                            (entry.kind == ResourceKind::LootTable && entry.id == id)
+                                .then(|| entry.source.to_string())
+                        })
+                    });
+                    if let Some(orig) = orig_source {
+                        self.open_table(ctx, root, assets, id, Some(orig));
+                    } else if self.selected_id.as_deref() == Some(id.as_str()) {
+                        self.selected_id = None;
+                        self.selected_source = None;
+                        self.raw_json.clear();
+                    }
+                }
+                Ok(Err(error)) => {
+                    self.removing = None;
+                    self.error = Some(error.to_string());
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.removing = None;
                     self.error = Some(String::new());
                 }
                 Err(TryRecvError::Empty) => {}
@@ -214,15 +256,7 @@ impl LootTableView {
         registry: Option<&Registry>,
         busy_registry: bool,
     ) -> Option<Action> {
-        let mut action = self.poll(ctx);
-        if registry.is_none() && !busy_registry {
-            action = action.or(Some(Action::EnsureRegistry));
-        }
-        let root = project
-            .prism_game
-            .as_ref()
-            .or_else(|| project.snapshot.as_ref().map(|_| &project.source))
-            .cloned();
+        let root = project_root(project);
         if let Some(root_path) = &root {
             self.ensure_overrides(ctx, root_path);
         }
@@ -240,6 +274,10 @@ impl LootTableView {
                 project.minecraft.as_deref(),
             ),
         };
+        let mut action = self.poll(ctx, root.clone(), registry, &assets);
+        if registry.is_none() && !busy_registry {
+            action = action.or(Some(Action::EnsureRegistry));
+        }
         let writable = project.prism_game.is_some() && cfg!(windows);
         let mode = loot_tables::save_mode(project);
 
@@ -259,7 +297,7 @@ impl LootTableView {
                 ui.set_width(width - 32.);
                 ui.horizontal(|ui| {
                     ui.strong(RichText::new(t.gp_loot_tables).size(16.));
-                    if self.loading.is_some() || self.saving.is_some() {
+                    if self.loading.is_some() || self.saving.is_some() || self.removing.is_some() {
                         ui.spinner();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -415,6 +453,7 @@ impl LootTableView {
                     && self.dirty
                     && parsed_ok
                     && self.saving.is_none()
+                    && self.removing.is_none()
                     && self.loading.is_none();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let save_btn = if save_enabled {
@@ -604,17 +643,56 @@ impl LootTableView {
             ui.weak(t.lt_select_table);
             return;
         };
-        let source_name = self
-            .selected_source
-            .as_deref()
-            .map(|src| source_label(&project.files, src))
-            .unwrap_or("Modklin");
+        let override_rel = self.overrides.get(&table_id).cloned();
+        let subtitle = override_rel.clone().unwrap_or_else(|| {
+            self.selected_source
+                .as_deref()
+                .map(|src| source_label(&project.files, src).to_owned())
+                .unwrap_or_else(|| "Modklin".to_owned())
+        });
+        let root = project_root(project);
+        let can_revert = cfg!(windows)
+            && project.prism_game.is_some()
+            && root.is_some()
+            && self.loading.is_none()
+            && self.saving.is_none()
+            && self.removing.is_none();
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.strong(&table_id);
-                ui.weak(source_name);
+            let buttons_w = if override_rel.is_some() { 220. } else { 85. };
+            let info_w = (ui.available_width() - buttons_w - 8.).max(120.);
+            ui.allocate_ui_with_layout(vec2(info_w, 36.), Layout::top_down(Align::Min), |ui| {
+                ui.set_max_width(info_w);
+                ui.add(Label::new(RichText::new(&table_id).strong()).truncate());
+                ui.add(
+                    Label::new(
+                        RichText::new(&subtitle)
+                            .size(12.)
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&subtitle);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(rel_path) = override_rel
+                    && ui
+                        .add_enabled(can_revert, Button::new(t.lt_revert))
+                        .on_hover_text(t.lt_revert_hint)
+                        .clicked()
+                    && let Some(root_path) = root
+                {
+                    let id = table_id.clone();
+                    let ctx = ui.ctx().clone();
+                    let (sender, receiver) = mpsc::channel();
+                    self.removing = Some(receiver);
+                    self.saved_notice = false;
+                    self.error = None;
+                    std::thread::spawn(move || {
+                        let res = loot_tables::remove_override(&root_path, &rel_path).map(|()| id);
+                        let _ = sender.send(res);
+                        ctx.request_repaint();
+                    });
+                }
                 ui.toggle_value(&mut self.show_json, "<> JSON");
             });
         });
@@ -1030,6 +1108,14 @@ impl LootTableView {
             }
         }
     }
+}
+
+fn project_root(project: &Project) -> Option<PathBuf> {
+    project
+        .prism_game
+        .as_ref()
+        .or_else(|| project.snapshot.as_ref().map(|_| &project.source))
+        .cloned()
 }
 
 fn find_resource<'a>(registry: &'a Registry, id: &str) -> Option<&'a Entry> {
@@ -1514,6 +1600,54 @@ mod tests {
                 });
                 click(&mut view, add_pool);
                 assert!(view.dirty);
+
+                if cfg!(windows) && size.x >= 1000. {
+                    let output = frame(&mut view, vec![]);
+                    let save_pos = position(&output, text.lt_save).unwrap();
+                    click(&mut view, save_pos);
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_secs(3) {
+                        let _ = frame(&mut view, vec![]);
+                        if view
+                            .overrides
+                            .contains_key("ecologics:entities/coconut_crab")
+                            && view.saving.is_none()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    let rel = view
+                        .overrides
+                        .get("ecologics:entities/coconut_crab")
+                        .cloned()
+                        .expect("override saved");
+                    assert!(root.join("minecraft").join(&rel).exists());
+
+                    let output = frame(&mut view, vec![]);
+                    let revert_pos = position(&output, text.lt_revert).unwrap();
+                    click(&mut view, revert_pos);
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_secs(3) {
+                        let _ = frame(&mut view, vec![]);
+                        if !view
+                            .overrides
+                            .contains_key("ecologics:entities/coconut_crab")
+                            && view.removing.is_none()
+                            && view.loading.is_none()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    assert!(
+                        !view
+                            .overrides
+                            .contains_key("ecologics:entities/coconut_crab")
+                    );
+                    assert!(!root.join("minecraft").join(&rel).exists());
+                    assert!(view.raw_json.contains(": 7"));
+                }
             }
         }
         Ok(())

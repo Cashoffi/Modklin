@@ -338,6 +338,48 @@ pub fn save_table(
     Ok(relative)
 }
 
+pub fn remove_override(root: &Path, relative: &str) -> io::Result<()> {
+    let base_parts = if relative.starts_with("kubejs/data/") {
+        2usize
+    } else if relative.starts_with("config/paxi/datapacks/") {
+        3
+    } else if relative.starts_with("datapacks/") {
+        1
+    } else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if !relative.ends_with(".json") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut current = root.to_path_buf();
+    let mut parts = Vec::new();
+    for part in relative.split('/') {
+        if part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', ':']) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        current.push(part);
+        let meta = current.symlink_metadata()?;
+        if !regular(&meta) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        parts.push((current.clone(), meta));
+    }
+    let Some((file_path, file_meta)) = parts.pop() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if !file_meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    fs::remove_file(&file_path)?;
+    // Prune empty subdirectories inside the override root without touching root folders.
+    for (dir_path, dir_meta) in parts.into_iter().skip(base_parts).rev() {
+        if dir_meta.is_dir() && fs::remove_dir(dir_path).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn prepare_safe_path(root: &Path, relative: &str) -> io::Result<PathBuf> {
     let mut current = root.to_path_buf();
     let parts: Vec<_> = relative.split('/').collect();
@@ -923,6 +965,13 @@ mod tests {
             Some("mods/example.jar"),
         )?;
         assert!(loaded.contains("minecraft:block"));
+
+        remove_override(root, &saved_kube)?;
+        assert!(!root.join(&saved_kube).exists());
+        assert!(root.join("kubejs/data").is_dir());
+        assert!(!root.join("kubejs/data/ecologics").exists());
+        assert!(remove_override(root, "../escape.json").is_err());
+        assert!(remove_override(root, "mods/example.jar").is_err());
         Ok(())
     }
 }
