@@ -1,4 +1,5 @@
 use crate::{
+    advancements_view::{self, AdvancementsView},
     custom_content_view::{self, CustomContentView},
     design,
     gameplay::{self, Feature, Requirement, ScanResult, Section},
@@ -49,6 +50,8 @@ pub struct GameplayView {
     starter_kit: StarterKitView,
     patchouli_open: bool,
     patchouli: PatchouliView,
+    advancements_open: bool,
+    advancements: AdvancementsView,
 }
 
 impl GameplayView {
@@ -66,6 +69,7 @@ impl GameplayView {
         self.rules.invalidate();
         self.starter_kit.invalidate();
         self.patchouli.invalidate();
+        self.advancements.invalidate();
     }
 
     fn poll(&mut self) {
@@ -297,6 +301,19 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.advancements_open {
+            match self
+                .advancements
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(advancements_view::Action::Close) => self.advancements_open = false,
+                Some(advancements_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(advancements_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -449,6 +466,9 @@ impl GameplayView {
                 self.selected = None;
             } else if feature == Feature::PatchouliBooks {
                 self.patchouli_open = true;
+                self.selected = None;
+            } else if feature == Feature::Advancements {
+                self.advancements_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };

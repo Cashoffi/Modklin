@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod advancements;
+mod advancements_view;
 mod bulk;
 mod config_editor;
 mod config_files;
