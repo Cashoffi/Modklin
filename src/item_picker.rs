@@ -40,8 +40,7 @@ pub(crate) struct ItemPickerWidget<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ContextAction {
-    RemoveByOutput(String),
-    RemoveByInput(String),
+    Uses(String),
     ShowRecipes(String),
 }
 
@@ -67,6 +66,8 @@ impl<'a> ItemPickerWidget<'a> {
                 .unwrap_or_default()
         });
         let mut reset = false;
+        let compact = self.id == "recipe_items";
+        let top = ui.cursor().top();
         let wide = ui.available_width() >= 410.;
         let sort = |ui: &mut Ui, alphabetical: &mut bool| {
             let before = *alphabetical;
@@ -85,7 +86,13 @@ impl<'a> ItemPickerWidget<'a> {
         };
         ui.horizontal(|ui| {
             ui.label("⌕");
-            let reserved = if wide { 160. } else { 34. };
+            let reserved = if compact {
+                34.
+            } else if wide {
+                160.
+            } else {
+                34.
+            };
             let width = (ui.available_width() - reserved).max(40.);
             reset |= ui
                 .add_sized(
@@ -101,29 +108,31 @@ impl<'a> ItemPickerWidget<'a> {
                 state.filter = if state.filter == 4 { 0 } else { 4 };
                 reset = true;
             }
-            if wide {
+            if wide && !compact {
                 reset |= sort(ui, &mut state.alphabetical);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            for (index, label) in [
-                t.recipe_filter_all,
-                t.recipe_filter_blocks,
-                t.registry_item,
-                t.recipe_filter_mods,
-                t.recipe_favorites,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                reset |= ui
-                    .selectable_value(&mut state.filter, index, label)
-                    .changed();
-            }
-            if !wide {
-                reset |= sort(ui, &mut state.alphabetical);
-            }
-        });
+        if !compact {
+            ui.horizontal_wrapped(|ui| {
+                for (index, label) in [
+                    t.recipe_filter_all,
+                    t.recipe_filter_blocks,
+                    t.registry_item,
+                    t.recipe_filter_mods,
+                    t.recipe_favorites,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    reset |= ui
+                        .selectable_value(&mut state.filter, index, label)
+                        .changed();
+                }
+                if !wide {
+                    reset |= sort(ui, &mut state.alphabetical);
+                }
+            });
+        }
         if reset {
             state.page = 0;
         }
@@ -185,7 +194,11 @@ impl<'a> ItemPickerWidget<'a> {
         let gap = 6.;
         let columns = ((width + gap) / (44. + gap)).floor().max(1.) as usize;
         let slot = (width - columns.saturating_sub(1) as f32 * gap) / columns as f32;
-        let rows = ((self.height - 110.) / (slot + gap)).floor().clamp(1., 22.) as usize;
+        let rows = if compact {
+            ((self.height - 72.) / (slot + gap)).floor().max(1.) as usize
+        } else {
+            ((self.height - 110.) / (slot + gap)).floor().clamp(1., 22.) as usize
+        };
         let page_size = columns * rows;
         let pages = matches.len().div_ceil(page_size);
         state.page = state.page.min(pages.saturating_sub(1));
@@ -263,39 +276,34 @@ impl<'a> ItemPickerWidget<'a> {
                                 accent,
                             );
                         }
-                        response.context_menu(|ui| {
-                            if ui
-                                .button(if marked {
-                                    t.recipe_unbookmark
-                                } else {
-                                    t.recipe_bookmark
-                                })
-                                .clicked()
-                            {
-                                if marked {
-                                    favorites.remove(&entry.id);
-                                } else {
-                                    favorites.insert(entry.id.clone());
-                                }
-                                favorites_changed = true;
-                                ui.close();
+                        if recipe_actions {
+                            if response.secondary_clicked() {
+                                context = Some(ContextAction::Uses(entry.id.clone()));
                             }
-                            if recipe_actions && entry.kind != Kind::Recipe {
-                                ui.separator();
-                                if ui.button(t.picker_ctx_remove_output).clicked() {
-                                    context = Some(ContextAction::RemoveByOutput(entry.id.clone()));
-                                    ui.close();
-                                }
-                                if ui.button(t.picker_ctx_remove_input).clicked() {
-                                    context = Some(ContextAction::RemoveByInput(entry.id.clone()));
-                                    ui.close();
-                                }
-                                if ui.button(t.picker_ctx_show_recipes).clicked() {
-                                    context = Some(ContextAction::ShowRecipes(entry.id.clone()));
-                                    ui.close();
-                                }
+                            if response.clicked() {
+                                context = Some(ContextAction::ShowRecipes(entry.id.clone()));
+                                picked = None;
                             }
-                        });
+                        } else {
+                            response.context_menu(|ui| {
+                                if ui
+                                    .button(if marked {
+                                        t.recipe_unbookmark
+                                    } else {
+                                        t.recipe_bookmark
+                                    })
+                                    .clicked()
+                                {
+                                    if marked {
+                                        favorites.remove(&entry.id);
+                                    } else {
+                                        favorites.insert(entry.id.clone());
+                                    }
+                                    favorites_changed = true;
+                                    ui.close();
+                                }
+                            });
+                        }
                         response.on_hover_ui(|ui| {
                             ui.strong(entry.display_name(t.russian));
                             ui.label(&entry.id);
@@ -305,6 +313,9 @@ impl<'a> ItemPickerWidget<'a> {
                 });
             }
         });
+        if compact {
+            ui.add_space((top + self.height - 30. - ui.cursor().top()).max(0.));
+        }
         let before = state.page;
         ui.horizontal(|ui| {
             if ui.add_enabled(state.page > 0, Button::new("‹")).clicked() {

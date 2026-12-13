@@ -1381,11 +1381,25 @@ mod tests {
                 click(&mut editor, position(&output, text.recipe_builder).unwrap());
                 frame(&mut editor, vec![]);
                 finish_job(&mut editor);
+                let mut output = frame(&mut editor, vec![]);
+                for _ in 0..100 {
+                    if position(&output, text.recipe_create_new).is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    output = frame(&mut editor, vec![]);
+                }
+                assert!(position(&output, text.recipe_code).is_none());
+                click(
+                    &mut editor,
+                    position(&output, text.recipe_create_new).unwrap(),
+                );
+                frame(&mut editor, vec![]);
                 let output = frame(&mut editor, vec![]);
                 if size.x >= 1920. {
                     let board = position(&output, text.recipe_output).unwrap();
                     let code = position(&output, text.recipe_code).unwrap();
-                    let catalog = position(&output, text.recipe_filter_all).unwrap();
+                    let catalog = position(&output, text.recipe_search_name).unwrap();
                     let export = position(&output, text.recipe_export_json).unwrap();
                     let copy = position(&output, text.recipe_copy).unwrap();
                     let save = position(&output, text.recipe_save).unwrap();

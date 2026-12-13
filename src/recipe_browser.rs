@@ -8,6 +8,9 @@ pub(super) struct Browser {
     pub error: Option<String>,
     pub data: Option<Arc<Dump>>,
     pub active: bool,
+    pub editing: bool,
+    pub uses: Option<bool>,
+    pub pick: Option<String>,
     pub pages: Vec<(usize, Vec<usize>)>,
     category: usize,
     page: usize,
@@ -20,6 +23,16 @@ pub(super) struct Browser {
     pub query: String,
 }
 impl Browser {
+    pub fn category_id(&self) -> Option<&str> {
+        let (ci, _) = self.pages.get(self.category)?;
+        Some(&self.data.as_ref()?.categories[*ci].id)
+    }
+    pub fn resume(&mut self) {
+        self.current = None;
+        self.editing = false;
+        self.active = self.data.is_some();
+        self.pick = None;
+    }
     pub fn start(&mut self, game: PathBuf) {
         let (tx, rx) = mpsc::channel();
         *self = Self {
@@ -71,10 +84,15 @@ impl Browser {
             }
         }
     }
-    pub fn original(&self, registry: &Registry) -> Option<RecipeRef> {
+    pub fn target(&self, registry: Option<&Registry>) -> Option<String> {
         let (ci, pages) = self.pages.get(self.category)?;
-        let recipe = &self.data.as_ref()?.categories[*ci].recipes[pages[self.page]];
-        let id = recipe_dump::source_id(&recipe.id)?;
+        let raw = &self.data.as_ref()?.categories[*ci].recipes[pages[self.page]].id;
+        if recipe_dump::exact_id(raw) {
+            return Some(raw.clone());
+        }
+        Self::original(registry?, recipe_dump::source_id(raw)?).map(|r| r.id)
+    }
+    pub fn original(registry: &Registry, id: String) -> Option<RecipeRef> {
         let index = registry
             .entries
             .binary_search_by(|entry| {
@@ -87,7 +105,14 @@ impl Browser {
         })
     }
     pub fn filter(&mut self, item: Option<&str>) {
+        self.navigate(item, true);
+    }
+    pub fn navigate(&mut self, item: Option<&str>, uses: bool) {
         let Some(d) = &self.data else { return };
+        self.editing = false;
+        self.uses = item.map(|_| uses);
+        self.query = item.map_or_else(|| self.query.clone(), str::to_owned);
+        self.pick = None;
         self.active = true;
         self.category = 0;
         self.offset = 0;
@@ -103,7 +128,13 @@ impl Browser {
                 .enumerate()
                 .filter(|(_, r)| {
                     if let Some(id) = item {
-                        r.slots.iter().any(|s| s.matches(id, &d.tags))
+                        r.slots.iter().any(|s| {
+                            s.output() != uses
+                                && (s.matches(id, &d.tags)
+                                    || d.tags.get(id).is_some_and(|items| {
+                                        items.iter().any(|entry| s.matches(entry, &d.tags))
+                                    }))
+                        })
                     } else {
                         all || r.id.contains(&q)
                             || r.slots
@@ -205,68 +236,74 @@ impl RecipeView {
             ui.weak(t.no_matches);
             return;
         }
-        let width = ui.available_width().min(610.);
+        let mut nav: Option<(String, bool)> = None;
+        let width = ui.available_width().min(960.);
         let cap = ((width - 62.) / 40.).floor().max(1.) as usize;
         let last = b.pages.len().saturating_sub(cap);
         b.offset = b.offset.min(last);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(2., 0.);
-            if ui
-                .add_enabled(b.offset > 0, Button::new("‹").min_size(vec2(26., 38.)))
-                .clicked()
-            {
-                b.offset = b.offset.saturating_sub(cap)
-            }
-            for i in b.offset..(b.offset + cap).min(b.pages.len()) {
-                let c = &d.categories[b.pages[i].0];
-                let (rect, r) = ui.allocate_exact_size(Vec2::splat(38.), Sense::click());
-                r.widget_info(|| {
-                    WidgetInfo::selected(
-                        WidgetType::SelectableLabel,
-                        true,
-                        b.category == i,
-                        &c.title,
-                    )
-                });
-                if r.clicked() {
-                    b.category = i;
-                    b.page = 0;
+        ui.add_enabled_ui(!b.editing, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(2., 0.);
+                if ui
+                    .add_enabled(b.offset > 0, Button::new("‹").min_size(vec2(26., 38.)))
+                    .clicked()
+                {
+                    b.offset = b.offset.saturating_sub(cap)
                 }
-                draw_jei_panel(ui, rect);
-                if i != b.category && !r.hovered() {
-                    ui.painter()
-                        .rect_filled(rect.shrink(2.), 0., Color32::from_black_alpha(55));
+                for i in b.offset..(b.offset + cap).min(b.pages.len()) {
+                    let c = &d.categories[b.pages[i].0];
+                    let (rect, r) = ui.allocate_exact_size(Vec2::splat(38.), Sense::click());
+                    r.widget_info(|| {
+                        WidgetInfo::selected(
+                            WidgetType::SelectableLabel,
+                            true,
+                            b.category == i,
+                            &c.title,
+                        )
+                    });
+                    if r.clicked() {
+                        b.category = i;
+                        b.page = 0;
+                    }
+                    draw_jei_panel(ui, rect);
+                    if i != b.category && !r.hovered() {
+                        ui.painter().rect_filled(
+                            rect.shrink(2.),
+                            0.,
+                            Color32::from_black_alpha(55),
+                        );
+                    }
+                    if i == b.category {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(rect.min, vec2(38., 3.)),
+                            0.,
+                            crate::design::ACCENT,
+                        );
+                    }
+                    let id = c
+                        .icon_item
+                        .as_ref()
+                        .or(c.workstations.first())
+                        .or_else(|| {
+                            c.recipes
+                                .first()?
+                                .slots
+                                .iter()
+                                .find(|s| s.output())?
+                                .entries
+                                .first()
+                        })
+                        .unwrap_or(&c.id);
+                    paint(ui, rect.shrink(5.), id, &self.textures, visible);
+                    r.on_hover_text(&c.title);
                 }
-                if i == b.category {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(rect.min, vec2(38., 3.)),
-                        0.,
-                        crate::design::ACCENT,
-                    );
+                if ui
+                    .add_enabled(b.offset < last, Button::new("›").min_size(vec2(26., 38.)))
+                    .clicked()
+                {
+                    b.offset = (b.offset + cap).min(last)
                 }
-                let id = c
-                    .icon_item
-                    .as_ref()
-                    .or(c.workstations.first())
-                    .or_else(|| {
-                        c.recipes
-                            .first()?
-                            .slots
-                            .iter()
-                            .find(|s| s.output())?
-                            .entries
-                            .first()
-                    })
-                    .unwrap_or(&c.id);
-                paint(ui, rect.shrink(5.), id, &self.textures, visible);
-                r.on_hover_text(&c.title);
-            }
-            if ui
-                .add_enabled(b.offset < last, Button::new("›").min_size(vec2(26., 38.)))
-                .clicked()
-            {
-                b.offset = (b.offset + cap).min(last)
-            }
+            })
         });
         let panel = Frame::new()
             .fill(EMI_SURFACE)
@@ -276,21 +313,23 @@ impl RecipeView {
                 *ui.visuals_mut() = crate::design::visuals(true);
                 ui.set_width(width - 24.);
                 ui.spacing_mut().item_spacing = vec2(5., 6.);
-                ui.horizontal(|ui| {
-                    let title = &d.categories[b.pages[b.category].0].title;
-                    if step(
-                        ui,
-                        &mut b.category,
-                        b.pages.len(),
-                        title,
-                        (width - 240.).max(60.),
-                    ) {
-                        b.page = 0;
-                        b.offset = (b.category / cap * cap).min(last);
-                    }
-                    let n = b.pages[b.category].1.len();
-                    let page = format!("{} / {}", b.page + 1, n);
-                    step(ui, &mut b.page, n, &page, 90.);
+                ui.add_enabled_ui(!b.editing, |ui| {
+                    ui.horizontal(|ui| {
+                        let title = &d.categories[b.pages[b.category].0].title;
+                        if step(
+                            ui,
+                            &mut b.category,
+                            b.pages.len(),
+                            title,
+                            (width - 240.).max(60.),
+                        ) {
+                            b.page = 0;
+                            b.offset = (b.category / cap * cap).min(last);
+                        }
+                        let n = b.pages[b.category].1.len();
+                        let page = format!("{} / {}", b.page + 1, n);
+                        step(ui, &mut b.page, n, &page, 90.);
+                    })
                 });
                 let (ci, pages) = &b.pages[b.category];
                 let key = (*ci, pages[b.page]);
@@ -310,7 +349,11 @@ impl RecipeView {
                     c.width.max(r.width).clamp(1, 4096) as f32,
                     c.height.max(r.height as u32).clamp(1, 4096) as f32,
                 );
-                let scale = (ui.available_width() / size.x).min(3.);
+                let ppp = ui.ctx().pixels_per_point();
+                let fit = ui.available_width() / size.x;
+                let scale = ((fit.min(if width >= 640. { 4. } else { 3. }) * ppp).floor() / ppp)
+                    .max(1. / ppp)
+                    .min(fit);
                 let bg = c
                     .background_png
                     .as_deref()
@@ -319,7 +362,10 @@ impl RecipeView {
                     vec2(ui.available_width(), size.y * scale),
                     Sense::hover(),
                 );
-                let origin = area.center() - size * scale * 0.5;
+                let origin = ((area.center() - size * scale * 0.5).to_vec2() * ppp)
+                    .round()
+                    .to_pos2()
+                    / ppp;
                 if let Some(tex) = bg {
                     ui.painter().image(
                         tex,
@@ -328,17 +374,36 @@ impl RecipeView {
                         Color32::WHITE,
                     );
                 }
-                if self.draft.kind != Kind::Custom
+                if b.editing
+                    && self.draft.kind != Kind::Custom
                     && let Some(output) = b.slots.iter_mut().find(|s| s.output())
                 {
                     output.count = self.draft.count as u64;
                 }
-                let mut changed = false;
-                for (i, s) in b.slots.iter_mut().enumerate() {
-                    let rect = Rect::from_min_size(
+                // The bridge captures the first recipe's slot frames once per category.
+                let bounds = |s: &Slot| (s.x, s.y, s.width, s.height);
+                let rect_for = |s: &Slot| {
+                    Rect::from_min_size(
                         origin + vec2(s.x as f32, s.y as f32) * scale,
                         vec2(s.width as f32, s.height as f32) * scale,
-                    );
+                    )
+                };
+                let reference = &c.recipes[0].slots;
+                let dynamic =
+                    bg.is_some() && reference.iter().map(bounds).ne(b.slots.iter().map(bounds));
+                if dynamic {
+                    for old in reference {
+                        if old.width == 18
+                            && old.height == 18
+                            && !b.slots.iter().any(|s| bounds(s) == bounds(old))
+                        {
+                            ui.painter().rect_filled(rect_for(old), 0., EMI_SURFACE);
+                        }
+                    }
+                }
+                let mut changed = false;
+                for (i, s) in b.slots.iter_mut().enumerate() {
+                    let rect = rect_for(s);
                     if !rect.is_positive() {
                         continue;
                     }
@@ -350,23 +415,26 @@ impl RecipeView {
                             s.entries.first().map_or(s.role.as_str(), String::as_str),
                         )
                     });
-                    if bg.is_none() {
+                    if bg.is_none()
+                        || dynamic && !reference.iter().any(|old| bounds(old) == bounds(s))
+                    {
                         draw_jei_slot(ui, rect, resp.hovered(), s.output())
                     }
-                    if resp.clicked() || resp.secondary_clicked() {
-                        b.selected = Some(i);
-                        if s.role != "catalyst" {
-                            if resp.secondary_clicked() {
-                                s.entries.clear();
-                                changed = true
-                            } else if let Some(id) = &self.held {
-                                if !s.output() || !id.starts_with('#') {
-                                    s.entries = vec![id.clone()];
-                                    changed = true;
-                                }
-                            } else {
-                                self.held = s.entries.first().cloned();
-                            }
+                    if b.editing && s.role != "catalyst" {
+                        if resp.clicked() || resp.secondary_clicked() {
+                            b.selected = Some(i);
+                        }
+                        if resp.secondary_clicked() {
+                            s.entries.clear();
+                            changed = true;
+                        }
+                        if b.selected == Some(i)
+                            && let Some(id) = b.pick.take()
+                            && (!s.output() || !id.starts_with('#'))
+                        {
+                            s.kind = if id.starts_with('#') { "tag" } else { "item" }.into();
+                            s.entries = vec![id];
+                            changed = true;
                         }
                     }
                     if resp.hovered() || b.selected == Some(i) {
@@ -389,15 +457,21 @@ impl RecipeView {
                         } else {
                             cycle(ui.ctx(), id, &d.tags)
                         };
+                        if !b.editing && (resp.clicked() || resp.secondary_clicked()) {
+                            nav = Some((icon.to_owned(), resp.secondary_clicked()));
+                        }
+                        let key = if s.kind == "fluid" {
+                            format!("fluid/{icon}")
+                        } else {
+                            icon.to_owned()
+                        };
                         paint(
                             ui,
                             Rect::from_center_size(
                                 rect.center(),
-                                Vec2::splat(
-                                    rect.width().min(rect.height()).min(18. * scale) * 0.87,
-                                ),
+                                Vec2::splat(rect.width().min(rect.height()).min(16. * scale)),
                             ),
-                            icon,
+                            &key,
                             &self.textures,
                             visible,
                         );
@@ -452,7 +526,10 @@ impl RecipeView {
                             ui.horizontal_wrapped(|ui| {
                                 for id in &c.workstations {
                                     let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+                                        ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
+                                    if !b.editing && (resp.clicked() || resp.secondary_clicked()) {
+                                        nav = Some((id.clone(), resp.secondary_clicked()));
+                                    }
                                     paint(ui, rect.shrink(2.), id, &self.textures, visible);
                                     resp.on_hover_text(id);
                                 }
@@ -498,6 +575,13 @@ impl RecipeView {
             Color32::WHITE,
             EMI_SHADOW,
         );
+        if let Some((id, uses)) = nav {
+            b.navigate(Some(&id), uses);
+            ui.ctx().request_repaint();
+        }
+        if !b.editing {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.weak(t.recipe_inferred);
             let json = self.draft.recipe_json(minecraft);
@@ -562,6 +646,12 @@ mod tests {
 
         let mut view = RecipeView::default();
         view.browser.data = Some(Arc::new(data));
+        view.browser.navigate(Some("demo:oak"), false);
+        assert!(view.browser.pages.is_empty());
+        view.browser.navigate(Some("demo:result"), false);
+        assert_eq!(view.browser.pages.len(), 2);
+        view.browser.navigate(Some("demo:result"), true);
+        assert!(view.browser.pages.is_empty());
         view.browser.filter(Some("demo:oak"));
         assert_eq!(view.browser.pages, vec![(0, vec![0])]);
         let ctx = Context::default();
@@ -590,7 +680,89 @@ mod tests {
             assert!(view.draft.script().unwrap().contains("demo:wood"));
         }
         let pos = point.unwrap();
-        view.held = Some("demo:stone".into());
+        // Browsing either mouse button must never clear or replace the ingredient.
+        for button in [PointerButton::Secondary, PointerButton::Primary] {
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 650.))),
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            view.dump_card(
+                                ui,
+                                Language::English.text(),
+                                &mut vec![],
+                                Some("1.21.1"),
+                            )
+                        });
+                    },
+                );
+            }
+            assert_eq!(view.browser.uses, Some(button == PointerButton::Secondary));
+            assert!(view.draft.custom.contains("demo:wood"));
+        }
+        view.browser.filter(Some("demo:oak"));
+        let assets = Source {
+            game: game.into(),
+            client: None,
+            asset_sources: Default::default(),
+        };
+        for lang in [Language::Russian, Language::English] {
+            let t = lang.text();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2560., 1440.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        view.show(
+                            ui,
+                            t,
+                            None,
+                            &[],
+                            &assets,
+                            Availability {
+                                kubejs: true,
+                                writable: true,
+                                busy: false,
+                            },
+                            Some("1.21.1"),
+                        );
+                    });
+                },
+            );
+            assert!(crate::item_picker::item_position(&output, t.recipe_edit_exact).is_some());
+            assert!(crate::item_picker::item_position(&output, t.recipe_create_new).is_some());
+            assert!(
+                crate::item_picker::item_position(&output, t.recipe_remove_from_game).is_some()
+            );
+            assert!(!output.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains("ServerEvents.recipes"))));
+        }
+        view.browser.editing = true;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 650.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    view.dump_card(ui, Language::English.text(), &mut vec![], Some("1.21.1"))
+                });
+            },
+        );
+
         for button in [PointerButton::Primary, PointerButton::Secondary] {
             for pressed in [true, false] {
                 let _ = ctx.run(
@@ -615,6 +787,25 @@ mod tests {
                                 &mut vec![],
                                 Some("1.21.1"),
                             );
+                        });
+                    },
+                );
+            }
+            if button == PointerButton::Primary {
+                view.browser.pick = Some("demo:stone".into());
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 650.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            view.dump_card(
+                                ui,
+                                Language::Russian.text(),
+                                &mut vec![],
+                                Some("1.21.1"),
+                            )
                         });
                     },
                 );

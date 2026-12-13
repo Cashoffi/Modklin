@@ -30,8 +30,8 @@ pub struct Machine {
 
 #[derive(Default)]
 pub struct Machines {
+    pub categories: BTreeMap<String, crate::recipe_dump::Category>,
     pub tags: crate::recipe_dump::Tags,
-    pub outputs: HashMap<String, Vec<String>>,
     pub entries: Vec<Machine>,
     pub limited: bool,
 }
@@ -345,7 +345,7 @@ impl Source {
 
     #[cfg(test)]
     pub fn machines(&self, recipes: Vec<RecipeRef>) -> Machines {
-        self.catalog(VersionProfile::default(), recipes)
+        self.catalog(VersionProfile::default(), recipes, true)
     }
     pub fn item_tags(&self, refs: Vec<RecipeRef>) -> crate::recipe_dump::Tags {
         let mut tags = crate::recipe_dump::Tags::new();
@@ -420,7 +420,12 @@ impl Source {
         }
         resolved
     }
-    pub fn catalog(&self, profile: VersionProfile, recipes: Vec<RecipeRef>) -> Machines {
+    pub fn catalog(
+        &self,
+        profile: VersionProfile,
+        recipes: Vec<RecipeRef>,
+        static_view: bool,
+    ) -> Machines {
         let limited = recipes.len() > MAX_CATALOG_FILES;
         let mut groups: BTreeMap<&str, Vec<&RecipeRef>> = BTreeMap::new();
         for recipe in recipes.iter().take(MAX_CATALOG_FILES) {
@@ -457,15 +462,8 @@ impl Source {
                     continue;
                 };
                 let ir = crate::recipe_ir::UniversalRecipe::parse(recipe.id.clone(), raw);
-                for output in ir.outputs {
-                    result
-                        .outputs
-                        .entry(match output.value {
-                            crate::recipe_ir::Ingredient::Item(id, _) => id,
-                            other => other.label(),
-                        })
-                        .or_default()
-                        .push(ir.id.clone())
+                if static_view {
+                    crate::recipe_dump::static_recipe(&mut result.categories, &ir);
                 }
                 let kind = ir.recipe_type;
                 if kind.starts_with("minecraft:") || !valid_id(&kind) {
@@ -996,7 +994,15 @@ fn legacy_and_datapack_outputs() -> io::Result<()> {
             source: e.source,
         })
         .collect();
-    let catalog = source.catalog(VersionProfile::detect(Some("1.12.2"), None), refs);
-    assert_eq!(catalog.outputs["x:b"].len(), 4);
+    let catalog = source.catalog(VersionProfile::detect(Some("1.12.2"), None), refs, true);
+    assert_eq!(
+        catalog
+            .categories
+            .values()
+            .flat_map(|c| &c.recipes)
+            .filter(|r| r.slots.iter().any(|s| s.output() && s.entries == ["x:b"]))
+            .count(),
+        4
+    );
     Ok(())
 }

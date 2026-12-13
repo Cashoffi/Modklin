@@ -38,37 +38,14 @@ pub struct Availability {
     pub busy: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RemoveMode {
-    #[default]
-    Output,
-    Input,
-    Mod,
-    Type,
-    Id,
-}
-
-#[derive(Default)]
-struct RemoveBuilder {
-    open: bool,
-    mode: RemoveMode,
-    value: String,
-    station_type: String,
-}
-
 pub struct RecipeView {
     browser: browser::Browser,
     profile: VersionProfile,
     automatic: Backend,
     manual_backend: Option<Backend>,
     ct: bool,
-    output_query: Option<String>,
-    pending_output: bool,
 
     draft: Draft,
-    recipe_query: String,
-    recipe_page: usize,
-    recipe_match: Option<RecipeRef>,
     held: Option<String>,
     manual: String,
     filename: String,
@@ -90,7 +67,8 @@ pub struct RecipeView {
     editing_entry_id: Option<String>,
     loaded_game: Option<PathBuf>,
     pending_context: Option<ContextAction>,
-    remove_builder: RemoveBuilder,
+    slot_index: Option<usize>,
+    machine_slot: Option<MachineSlot>,
 }
 
 impl Default for RecipeView {
@@ -101,12 +79,7 @@ impl Default for RecipeView {
             automatic: Default::default(),
             manual_backend: None,
             ct: false,
-            output_query: None,
-            pending_output: false,
             draft: Draft::default(),
-            recipe_query: String::new(),
-            recipe_page: 0,
-            recipe_match: None,
             held: None,
             manual: String::new(),
             filename: "modklin-recipes.js".into(),
@@ -128,7 +101,8 @@ impl Default for RecipeView {
             editing_entry_id: None,
             loaded_game: None,
             pending_context: None,
-            remove_builder: RemoveBuilder::default(),
+            slot_index: None,
+            machine_slot: None,
         }
     }
 }
@@ -317,6 +291,7 @@ fn texture_slot(
     rect: Rect,
     slot: &mut Option<String>,
     held: &mut Option<String>,
+    selection: (&mut Option<usize>, usize),
     textures: &HashMap<String, Option<TextureHandle>>,
     role: &str,
     tags: &crate::recipe_dump::Tags,
@@ -332,7 +307,7 @@ fn texture_slot(
     });
     draw_jei_slot(ui, rect, response.hovered(), role == t.recipe_output);
     let painter = ui.painter();
-    if response.has_focus() {
+    if response.has_focus() || *selection.0 == Some(selection.1) {
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
@@ -378,17 +353,17 @@ fn texture_slot(
             Color32::WHITE,
         );
     }
+    if response.clicked() || response.secondary_clicked() {
+        *selection.0 = Some(selection.1);
+    }
     if response.secondary_clicked() {
         *slot = None;
     }
-    if response.clicked() {
-        if let Some(id) = held {
-            if role != t.recipe_output || !id.starts_with('#') {
-                *slot = Some(id.clone());
-            }
-        } else {
-            *held = slot.clone();
-        }
+    if response.clicked()
+        && let Some(id) = held
+        && (role != t.recipe_output || !id.starts_with('#'))
+    {
+        *slot = Some(id.clone());
     }
     response.on_hover_ui(|ui| {
         ui.strong(role);
@@ -451,6 +426,8 @@ fn machine_row(
 
 impl RecipeView {
     pub fn load_dump(&mut self, game: PathBuf) {
+        self.icons = None;
+        self.textures.clear();
         self.browser.start(game);
     }
     pub fn configure(&mut self, profile: VersionProfile, kube: bool, ct: bool) {
@@ -467,9 +444,11 @@ impl RecipeView {
         self.textures.clear();
         self.machines = None;
         self.machine_scan = None;
+        if self.browser.error.is_some() {
+            self.browser.data = None;
+            self.browser.active = false;
+        }
         self.importing = None;
-        self.output_query = None;
-        self.pending_output = false;
     }
 
     fn poll(&mut self, ctx: &Context) {
@@ -521,6 +500,9 @@ impl RecipeView {
     }
 
     fn apply_imported_recipe(&mut self, id: String, raw: String, replace: bool) {
+        self.slot_index = None;
+        self.machine_slot = None;
+        self.held = None;
         self.show_json = false;
         self.reset_scroll = true;
         self.editing_entry_id = None;
@@ -577,19 +559,16 @@ impl RecipeView {
         });
     }
 
-    fn load_icons(&mut self, ctx: &Context, assets: &Source, visible: Vec<&Entry>) {
+    fn load_icons(&mut self, ctx: &Context, assets: &Source, visible: Vec<(String, String)>) {
         if self.icons.is_some() {
             return;
         }
+        let wanted: HashSet<_> = visible.iter().map(|(id, _)| id.clone()).collect();
         let mut seen = HashSet::new();
-        let wanted: HashSet<_> = visible.iter().map(|entry| entry.id.as_str()).collect();
         let requests: Vec<_> = visible
             .into_iter()
-            .filter(|entry| {
-                !self.textures.contains_key(&entry.id) && seen.insert(entry.id.as_str())
-            })
+            .filter(|(id, _)| !self.textures.contains_key(id) && seen.insert(id.clone()))
             .take(160)
-            .map(|entry| (entry.id.clone(), entry.source.to_string()))
             .collect();
         if requests.is_empty() {
             return;
@@ -601,14 +580,43 @@ impl RecipeView {
         let assets = assets.clone();
         let (sender, receiver) = mpsc::channel();
         self.icons = Some(receiver);
+        let game = self
+            .browser
+            .data
+            .as_ref()
+            .map(|d| d.game.clone())
+            .unwrap_or_else(|| assets.game.clone());
         std::thread::spawn(move || {
-            assets.stream_icons(requests, |result| {
-                if sender.send(result).is_err() {
-                    return false;
+            let mut fallback = vec![];
+            for (key, source) in requests {
+                let fluid = key.strip_prefix("fluid/");
+                let id = fluid.unwrap_or(&key);
+                if let Some(icon) = crate::recipe_dump::icon(&game, id, fluid.is_some()) {
+                    if sender.send((key, Some(icon))).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                } else {
+                    fallback.push((key, source));
                 }
-                ctx.request_repaint();
-                true
-            });
+            }
+            let keys: Vec<_> = fallback.iter().map(|(k, _)| k.clone()).collect();
+            let mut keys = keys.into_iter();
+            assets.stream_icons(
+                fallback
+                    .into_iter()
+                    .map(|(key, s)| (key.trim_start_matches("fluid/").to_owned(), s))
+                    .collect(),
+                |(_, icon)| {
+                    let result = (keys.next().unwrap(), icon);
+                    if sender.send(result).is_err() {
+                        return false;
+                    }
+                    ctx.request_repaint();
+                    true
+                },
+            );
+            drop(sender);
             ctx.request_repaint();
         });
     }
@@ -705,6 +713,7 @@ impl RecipeView {
                     Rect::from_min_size(at, Vec2::splat(tile)),
                     slot,
                     &mut self.held,
+                    (&mut self.slot_index, index),
                     &self.textures,
                     t.recipe_ingredient,
                     tags,
@@ -723,6 +732,7 @@ impl RecipeView {
                     rect,
                     &mut self.draft.ingredients[index],
                     &mut self.held,
+                    (&mut self.slot_index, index),
                     &self.textures,
                     role,
                     tags,
@@ -749,6 +759,7 @@ impl RecipeView {
                 rect,
                 &mut self.draft.ingredients[0],
                 &mut self.held,
+                (&mut self.slot_index, 0),
                 &self.textures,
                 t.recipe_ingredient,
                 tags,
@@ -771,6 +782,7 @@ impl RecipeView {
             result,
             &mut self.draft.output,
             &mut self.held,
+            (&mut self.slot_index, 9),
             &self.textures,
             t.recipe_output,
             tags,
@@ -880,12 +892,12 @@ impl RecipeView {
             registry,
             files,
             textures: &self.textures,
-            height: height - 32.,
+            height: height - if self.browser.active { 0. } else { 42. },
             tags: true,
             enabled: true,
             selected: self.held.as_deref(),
         }
-        .show_with_actions(ui, t, true);
+        .show_with_actions(ui, t, self.browser.active && !self.browser.editing);
         if result.page_changed {
             self.icons = None;
         }
@@ -897,10 +909,33 @@ impl RecipeView {
         let picked_id = result.picked.map(|entry| entry.id.clone());
         let context = result.context;
         if let Some(id) = picked_id {
-            self.held = Some(id);
+            if self.browser.active {
+                self.browser.pick = Some(id);
+                ui.ctx().request_repaint();
+            } else if let Some(i) = self.slot_index {
+                if i == 9 {
+                    if !id.starts_with('#') {
+                        self.draft.output = Some(id)
+                    }
+                } else {
+                    self.draft.ingredients[i] = Some(id)
+                }
+            } else if let Some(slot) = &self.machine_slot {
+                if (!slot.is_result || !id.starts_with('#'))
+                    && let Ok(mut json) = serde_json::from_str(&self.draft.custom)
+                    && recipes::set_machine_slot_id(&mut json, slot, &id)
+                {
+                    self.draft.custom = serde_json::to_string_pretty(&json).unwrap();
+                }
+            } else {
+                self.held = Some(id)
+            }
         }
         if context.is_some() {
             self.pending_context = context;
+        }
+        if self.browser.active {
+            return (false, visible);
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
@@ -971,13 +1006,12 @@ impl RecipeView {
                 .x
         };
         let label_width = caption_width(t.recipe_id_optional.to_owned(), FontId::proportional(12.));
-        let checkbox_width = caption_width(
-            t.recipe_replace.to_owned(),
-            TextStyle::Button.resolve(ui.style()),
-        ) + ui.spacing().icon_width
-            + ui.spacing().icon_spacing;
-        let reserved = label_width + checkbox_width + 2. * ui.spacing().item_spacing.x + 8.;
+        let reserved = label_width + ui.spacing().item_spacing.x + 8.;
         let input_width = (width - reserved).clamp(112., 320.);
+        if self.draft.replaces {
+            ui.label(format!("{} · {}", t.recipe_replace, self.draft.id));
+            return;
+        }
         let row = |ui: &mut Ui| {
             ui.label(RichText::new(t.recipe_id_optional).size(12.).weak());
             ui.add(
@@ -985,7 +1019,6 @@ impl RecipeView {
                     .desired_width(input_width)
                     .hint_text("kubejs:custom_recipe"),
             );
-            ui.checkbox(&mut self.draft.replaces, t.recipe_replace);
         };
         if width >= reserved + input_width {
             ui.horizontal(row);
@@ -1095,11 +1128,23 @@ impl RecipeView {
         visible: &mut Vec<String>,
     ) -> bool {
         let mut changed = false;
-        let lookup = slot.id.strip_prefix('#').unwrap_or(&slot.id);
+        let fluid_key;
+        let lookup = if slot.id_key == "fluid" {
+            fluid_key = format!("fluid/{}", slot.id);
+            &fluid_key
+        } else {
+            &slot.id
+        };
         if !lookup.is_empty() && !slot.id.starts_with('#') {
             visible.push(lookup.to_owned());
         }
-        let stroke = if ui.visuals().dark_mode {
+        let stroke = if self
+            .machine_slot
+            .as_ref()
+            .is_some_and(|selected| selected.id_pointer == slot.id_pointer)
+        {
+            crate::design::ACCENT
+        } else if ui.visuals().dark_mode {
             Color32::from_white_alpha(20)
         } else {
             Color32::from_black_alpha(20)
@@ -1189,13 +1234,16 @@ impl RecipeView {
                         ui.painter_at(rect)
                             .galley(pos2(rect.left() + 36., y), galley, color);
                     }
+                    if response.secondary_clicked() {
+                        changed |= recipes::set_machine_slot_id(recipe, slot, "");
+                        self.machine_slot = None;
+                    }
                     if response.clicked() {
-                        if let Some(held) = self.held.as_deref() {
-                            if !slot.is_result || !held.starts_with('#') {
-                                changed |= recipes::set_machine_slot_id(recipe, slot, held);
-                            }
-                        } else if !slot.id.is_empty() {
-                            self.held = Some(slot.id.clone());
+                        self.machine_slot = Some(slot.clone());
+                        if let Some(held) = self.held.as_deref()
+                            && (!slot.is_result || !held.starts_with('#'))
+                        {
+                            changed |= recipes::set_machine_slot_id(recipe, slot, held);
                         }
                     }
                     let hover = if slot.id.is_empty() {
@@ -1327,7 +1375,12 @@ impl RecipeView {
             if let Some((value, count, chance)) = stack {
                 let chance = chance.clamp(0., 1.);
                 let label = value.label();
+                let fluid_key;
                 let id = match value {
+                    crate::recipe_ir::Ingredient::Fluid(id) => {
+                        fluid_key = format!("fluid/{id}");
+                        fluid_key.as_str()
+                    }
                     crate::recipe_ir::Ingredient::Item(id, _) => id.as_str(),
                     _ => label.as_str(),
                 };
@@ -1607,6 +1660,8 @@ impl RecipeView {
 
     fn set_kind(&mut self, kind: Kind) {
         self.browser.active = false;
+        self.slot_index = None;
+        self.machine_slot = None;
         if self.draft.kind != kind {
             self.draft.kind = kind;
             self.draft.ticks = kind.default_ticks();
@@ -1637,7 +1692,7 @@ impl RecipeView {
                     title,
                 )
             });
-            if response.clicked() {
+            if response.clicked() && !self.draft.replaces {
                 self.set_kind(kind);
             }
             let active = self.draft.kind == kind;
@@ -1705,15 +1760,37 @@ impl RecipeView {
         assets: &Source,
     ) -> Option<Action> {
         self.poll(ui.ctx());
+        if self.browser.data.is_none()
+            && self.browser.pending.is_none()
+            && self.browser.error.is_none()
+        {
+            self.load_dump(assets.game.clone());
+        }
         self.browser.poll(ui.ctx());
+        if self.browser.error.is_some()
+            && self.browser.data.is_none()
+            && let Some(m) = &mut self.machines
+        {
+            self.browser.data = Some(std::sync::Arc::new(crate::recipe_dump::Dump {
+                game: assets.game.clone(),
+                viewer: String::new(),
+                notes: vec![],
+                categories: std::mem::take(&mut m.categories).into_values().collect(),
+                tags: Default::default(),
+            }));
+            self.browser.filter(None);
+        }
+
         if let Some(data) = self.browser.data.as_mut().and_then(std::sync::Arc::get_mut)
             && let Some(machines) = &mut self.machines
         {
+            machines.categories.clear();
             for (id, items) in machines.tags.drain() {
                 data.tags.entry(id).or_insert(items);
             }
         }
         if let Some(registry) = registry
+            && self.browser.pending.is_none()
             && self.machines.is_none()
             && self.machine_scan.is_none()
         {
@@ -1741,9 +1818,10 @@ impl RecipeView {
             let profile = self.profile;
             let ctx = ui.ctx().clone();
             let (sender, receiver) = mpsc::channel();
+            let static_view = self.browser.error.is_some();
             self.machine_scan = Some(receiver);
             std::thread::spawn(move || {
-                let mut machines = assets.catalog(profile, recipes);
+                let mut machines = assets.catalog(profile, recipes, static_view);
                 machines.tags = assets.item_tags(tags);
                 let _ = sender.send(machines);
                 ctx.request_repaint();
@@ -1752,7 +1830,6 @@ impl RecipeView {
 
         self.ensure_my_recipes(&assets.game);
         let mut close = false;
-        let mut action = None;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("{} › {}", t.gameplay, t.recipe_builder))
@@ -1766,6 +1843,12 @@ impl RecipeView {
                     1,
                 );
                 let mut info = d.game.join(".modklin").join("dump").display().to_string();
+                let title = if let Some(error) = &self.browser.error {
+                    info = error.clone();
+                    t.recipe_static.to_owned()
+                } else {
+                    title
+                };
                 for note in &d.notes {
                     info.push('\n');
                     info.push_str(note);
@@ -1777,6 +1860,7 @@ impl RecipeView {
                 {
                     self.show_my_recipes = false;
                     self.importing = None;
+                    self.import_failed = false;
                     self.browser.query.clear();
                     self.browser.filter(None);
                 }
@@ -1784,29 +1868,31 @@ impl RecipeView {
             if self.browser.pending.is_some() {
                 ui.spinner();
                 ui.weak(t.recipe_loading_dump);
-            } else if !self.browser.active {
+            } else if self.browser.data.is_none() {
                 let response = ui.weak(t.recipe_static);
                 if let Some(error) = &self.browser.error {
                     response.on_hover_text(format!("{}\n{error}", t.recipe_dump_error));
                 }
             }
-            ComboBox::from_id_salt("recipe_category_select")
-                .selected_text(if self.browser.active {
-                    t.recipe_builder
-                } else {
-                    label(t, self.draft.kind)
-                })
-                .show_ui(ui, |ui| {
-                    for kind in Kind::ALL {
-                        if ui
-                            .selectable_label(kind == self.draft.kind, label(t, kind))
-                            .clicked()
-                        {
-                            self.show_my_recipes = false;
-                            self.set_kind(kind);
+            if !self.browser.active
+                && self.browser.data.is_some()
+                && !self.draft.replaces
+                && self.importing.is_none()
+            {
+                ComboBox::from_id_salt("recipe_category_select")
+                    .selected_text(label(t, self.draft.kind))
+                    .show_ui(ui, |ui| {
+                        for kind in Kind::ALL {
+                            if ui
+                                .selectable_label(kind == self.draft.kind, label(t, kind))
+                                .clicked()
+                            {
+                                self.show_my_recipes = false;
+                                self.set_kind(kind);
+                            }
                         }
-                    }
-                });
+                    });
+            }
             let my_label = format!("{} ({})", t.recipe_my_recipes, self.my_recipes.len());
             let my_btn = if self.show_my_recipes {
                 Button::new(
@@ -1823,11 +1909,45 @@ impl RecipeView {
             }
             if ui.button(t.config_close).clicked() {
                 close = true;
+                self.importing = None;
+                self.browser.resume();
+                self.show_my_recipes = false;
+                self.import_failed = false;
+                self.held = None;
             }
         });
         if !self.show_my_recipes {
             ui.add_space(6.);
-            if self.browser.active {
+            if self.browser.data.is_some() && (!self.browser.active || self.browser.editing) {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(origin) = &self.template_origin
+                        && self.draft.kind == Kind::Custom
+                        && !self.draft.replaces
+                    {
+                        ui.add_sized(
+                            [ui.available_width().min(280.), 24.],
+                            Label::new(origin).truncate(),
+                        )
+                        .on_hover_text(origin);
+                    }
+                    if self.draft.kind == Kind::Custom
+                        && !self.draft.replaces
+                        && !self.browser.active
+                        && ui.button(t.recipe_machine_choose).clicked()
+                    {
+                        self.choose_machine = !self.choose_machine;
+                        self.show_json = false;
+                        self.reset_scroll = true;
+                    }
+                    if ui.button(t.recipe_back).clicked() {
+                        self.importing = None;
+                        self.browser.resume();
+                        self.import_failed = false;
+                        self.held = None;
+                        self.reset_scroll = true;
+                    }
+                });
+            } else if self.browser.active {
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(
@@ -1838,157 +1958,17 @@ impl RecipeView {
                     {
                         self.browser.filter(None);
                     }
-                    if let Some(original) = registry.and_then(|r| self.browser.original(r))
-                        && ui
-                            .button(t.recipe_original)
-                            .on_hover_text(&original.id)
-                            .clicked()
-                    {
-                        self.browser.active = false;
-                        self.recipe_query = original.id.clone();
-                        self.output_query = None;
-                        self.recipe_page = 0;
-                        self.import_recipe(ui.ctx(), assets, original, true);
+                    if let Some(uses) = self.browser.uses {
+                        ui.label(if uses {
+                            t.recipe_uses
+                        } else {
+                            t.recipe_producing
+                        });
                     }
                 });
-            } else if let Some(a) = self.recipe_search(ui, t, registry, assets) {
-                action = Some(a);
             }
         }
-        if close { Some(Action::Close) } else { action }
-    }
-
-    fn recipe_search(
-        &mut self,
-        ui: &mut Ui,
-        t: &Text,
-        registry: Option<&Registry>,
-        assets: &Source,
-    ) -> Option<Action> {
-        let mut action = None;
-        let width = ui.available_width();
-        let can_choose_machine = self.draft.kind == Kind::Custom
-            && (!self.choose_machine || !self.draft.custom.is_empty());
-        let machine_width = if can_choose_machine {
-            ui.painter()
-                .layout_no_wrap(
-                    t.recipe_machine_choose.to_owned(),
-                    TextStyle::Button.resolve(ui.style()),
-                    Color32::WHITE,
-                )
-                .size()
-                .x
-                + 2. * ui.spacing().button_padding.x
-                + 8.
-        } else {
-            0.
-        };
-        let row = |ui: &mut Ui| {
-            let query_width = (width - machine_width - 245.).clamp(115., 240.);
-            if ui
-                .add_sized(
-                    [query_width, 30.],
-                    TextEdit::singleline(&mut self.recipe_query).hint_text(t.recipe_search_recipes),
-                )
-                .changed()
-            {
-                self.recipe_page = 0;
-                self.output_query = None;
-                self.pending_output = false;
-            }
-            let outputs = self
-                .output_query
-                .as_ref()
-                .and_then(|id| self.machines.as_ref()?.outputs.get(id));
-            let needle = crate::item_names::normalize(&self.recipe_query);
-            let matches: Vec<_> = registry
-                .into_iter()
-                .flat_map(|registry| &registry.entries)
-                .filter(|entry| {
-                    entry.kind == ResourceKind::Recipe
-                        && if self.output_query.is_some() {
-                            outputs.is_some_and(|ids| ids.contains(&entry.id))
-                        } else {
-                            entry.search_score(&needle).is_some()
-                        }
-                })
-                .collect();
-            let previous = self.recipe_page;
-            let pages = matches.len();
-            self.recipe_page = self.recipe_page.min(pages.saturating_sub(1));
-            if ui
-                .add_enabled(self.recipe_page > 0, Button::new("‹"))
-                .clicked()
-            {
-                self.recipe_page -= 1;
-            }
-            ui.label(format!(
-                "{} / {pages}",
-                if pages == 0 { 0 } else { self.recipe_page + 1 }
-            ));
-            if ui
-                .add_enabled(self.recipe_page + 1 < pages, Button::new("›"))
-                .clicked()
-            {
-                self.recipe_page += 1;
-            }
-            self.recipe_match = matches.get(self.recipe_page).map(|entry| RecipeRef {
-                id: entry.id.clone(),
-                source: entry.source.clone(),
-            });
-            let auto = self.pending_output && self.machines.is_some();
-            if auto {
-                self.pending_output = false
-            }
-            if let Some(recipe) = self.recipe_match.clone() {
-                let id_width = (width - query_width - machine_width - 145.).clamp(96., 320.);
-                if ui
-                    .add_enabled_ui(self.importing.is_none(), |ui| {
-                        ui.add_sized([id_width, 26.], Button::new(&recipe.id).truncate())
-                    })
-                    .inner
-                    .on_hover_text(format!("{} · {}", t.recipe_existing, recipe.id))
-                    .clicked()
-                    || auto
-                    || previous != self.recipe_page
-                {
-                    self.import_recipe(ui.ctx(), assets, recipe, true);
-                }
-            } else if self.pending_output {
-                ui.spinner();
-            } else if !self.recipe_query.is_empty() {
-                ui.weak(t.no_matches);
-            }
-            let remove_target = if self.draft.replaces && recipes::valid_id(self.draft.id.trim()) {
-                Some(self.draft.id.trim().to_owned())
-            } else {
-                self.recipe_match.as_ref().map(|r| r.id.clone())
-            };
-            if let Some(target_id) = remove_target {
-                let rm_btn = Button::new(
-                    RichText::new(t.recipe_remove_from_game).color(ui.visuals().error_fg_color),
-                );
-                if ui.add(rm_btn).clicked() {
-                    action = Some(self.remove_game_recipe(t, target_id));
-                }
-            }
-            if can_choose_machine && ui.button(t.recipe_machine_choose).clicked() {
-                self.choose_machine = !self.choose_machine;
-                self.show_json = false;
-                self.reset_scroll = true;
-            }
-            if self.importing.is_some() {
-                ui.spinner();
-            } else if self.import_failed {
-                ui.colored_label(ui.visuals().error_fg_color, t.recipe_archive_error);
-            }
-        };
-        if width >= 920. {
-            ui.horizontal(row);
-        } else {
-            ui.horizontal_wrapped(row);
-        }
-        action
+        close.then_some(Action::Close)
     }
     pub fn show(
         &mut self,
@@ -2003,6 +1983,18 @@ impl RecipeView {
         self.ensure_my_recipes(&assets.game);
         if self.show_my_recipes {
             return self.show_my_recipes_tab(ui, t, registry, files, assets, availability);
+        }
+        if self.browser.pending.is_some()
+            || self.browser.error.is_some() && self.browser.data.is_none()
+        {
+            if registry.is_none() && !availability.busy {
+                return ui
+                    .button(t.registry_build)
+                    .clicked()
+                    .then_some(Action::Build);
+            }
+            ui.spinner();
+            return None;
         }
         let width = ui.available_width();
         let height = ui.available_height().max(80.);
@@ -2021,7 +2013,7 @@ impl RecipeView {
                     ui.spacing_mut().item_spacing.y = 0.;
                     if this.browser.active {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        let w = ui.available_width().min(610.);
+                        let w = ui.available_width().min(960.);
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.;
                             ui.add_space((ui.available_width() - w) * 0.5);
@@ -2030,6 +2022,14 @@ impl RecipeView {
                                 this.dump_card(ui, t, &mut visible, minecraft);
                             });
                         });
+                        return;
+                    }
+                    if this.importing.is_some() {
+                        ui.spinner();
+                        return;
+                    }
+                    if this.import_failed {
+                        ui.weak(t.recipe_archive_error);
                         return;
                     }
                     let active_tab = this.station_tabs(ui, t);
@@ -2075,10 +2075,66 @@ impl RecipeView {
             });
             ui.add_space(12.);
             let controls = ui.vertical(|ui| {
-                if this.browser.active && this.browser.pages.is_empty() {
+                if this.browser.pending.is_some() {
+                    return;
+                }
+                if this.browser.active && !this.browser.editing {
+                    let target = this.browser.target(registry);
+                    if target.is_none() && !this.browser.pages.is_empty() {
+                        ui.colored_label(ui.visuals().warn_fg_color, t.recipe_grouped);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(target.is_some(), Button::new(t.recipe_edit_exact))
+                            .clicked()
+                            && let Some(id) = target.clone()
+                        {
+                            this.held = None;
+                            if let Some(original) =
+                                registry.and_then(|reg| browser::Browser::original(reg, id.clone()))
+                            {
+                                this.browser.active = false;
+                                this.draft = Draft::default();
+                                this.import_recipe(ui.ctx(), assets, original, true);
+                            } else {
+                                this.browser.editing = true;
+                                this.draft.id = id;
+                                this.draft.replaces = true;
+                            }
+                        }
+                        if ui
+                            .add_enabled(
+                                target.is_some() && availability.writable && !availability.busy,
+                                Button::new(t.recipe_remove_from_game),
+                            )
+                            .clicked()
+                            && let Some(id) = target
+                        {
+                            action = Some(this.remove_game_recipe(t, id));
+                        }
+                        if ui.button(t.recipe_create_new).clicked() {
+                            this.draft = Draft::default();
+                            this.editing_entry_id = None;
+                            this.template_origin = None;
+                            this.held = None;
+                            this.choose_machine = true;
+                            this.show_json = false;
+                            this.set_kind(Kind::Shaped);
+                        }
+                    });
+                    return;
+                }
+                if this.importing.is_some() || this.import_failed {
                     return;
                 }
                 this.fields(ui, t);
+                if this.draft.kind != Kind::Custom
+                    && let Some(json) = this.draft.recipe_json(minecraft)
+                {
+                    ui.collapsing(t.recipe_json, |ui| {
+                        ui.monospace(json);
+                    });
+                }
                 ui.add_space(6.);
                 if let Some(next) = this.script_panel(ui, t, registry, &availability, minecraft) {
                     action = Some(next);
@@ -2097,7 +2153,7 @@ impl RecipeView {
                 .corner_radius(10)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    this.picker(ui, t, registry, files, availability.busy, height)
+                    this.picker(ui, t, registry, files, availability.busy, height - 34.)
                 })
                 .inner
         };
@@ -2156,37 +2212,14 @@ impl RecipeView {
             action = Some(Action::Build);
         }
         if let Some(ctx_action) = self.pending_context.take() {
-            match ctx_action {
-                ContextAction::RemoveByOutput(item_id) => {
-                    let filter = RemoveFilter {
-                        output: Some(item_id.clone()),
-                        ..Default::default()
-                    };
-                    action = Some(self.add_remove_filter(t, filter, Some(item_id)));
-                }
-                ContextAction::RemoveByInput(item_id) => {
-                    let filter = RemoveFilter {
-                        input: Some(item_id.clone()),
-                        ..Default::default()
-                    };
-                    action = Some(self.add_remove_filter(t, filter, Some(item_id)));
-                }
-                ContextAction::ShowRecipes(item_id) => {
-                    if self.browser.data.is_some() {
-                        self.browser.query = item_id.clone();
-                        self.browser.filter(Some(&item_id));
-                    } else {
-                        self.output_query = Some(item_id.clone());
-                        self.pending_output = true;
-                        self.recipe_query = item_id;
-                    }
-                    self.recipe_page = 0;
-                    self.show_my_recipes = false;
-                }
-            }
+            let uses = matches!(ctx_action, ContextAction::Uses(_));
+            let (ContextAction::Uses(id) | ContextAction::ShowRecipes(id)) = ctx_action;
+            self.browser.navigate(Some(&id), uses);
+            self.reset_scroll = true;
+            ui.ctx().request_repaint();
         }
         visible.extend(items);
-        if let Some(registry) = registry {
+        {
             let selected = self
                 .draft
                 .ingredients
@@ -2197,17 +2230,19 @@ impl RecipeView {
             let wants = selected
                 .chain(Kind::ALL.into_iter().map(category_item))
                 .chain(visible.iter().map(String::as_str))
-                .filter_map(|id| {
+                .map(|id| {
                     let tags = self
                         .browser
                         .data
                         .as_ref()
                         .map(|d| &d.tags)
                         .or_else(|| self.machines.as_ref().map(|m| &m.tags));
-                    resource(
-                        registry,
-                        tags.map_or(id, |tags| browser::cycle(ui.ctx(), id, tags)),
-                    )
+                    let key = tags.map_or(id, |tags| browser::cycle(ui.ctx(), id, tags));
+                    let source = registry
+                        .and_then(|r| resource(r, key.trim_start_matches("fluid/")))
+                        .map(|e| e.source.to_string())
+                        .unwrap_or_default();
+                    (key.to_owned(), source)
                 })
                 .collect();
             self.load_icons(ui.ctx(), assets, wants);
@@ -2332,7 +2367,10 @@ impl RecipeView {
             let export = self.draft.recipe_json(minecraft);
             let controls = |ui: &mut Ui| {
                 if ui
-                    .add(Button::new(t.recipe_clear).min_size(vec2(0., 34.)))
+                    .add_enabled(
+                        !self.draft.replaces,
+                        Button::new(t.recipe_clear).min_size(vec2(0., 34.)),
+                    )
                     .clicked()
                 {
                     let kind = self.draft.kind;
@@ -2517,6 +2555,7 @@ impl RecipeView {
     fn remove_game_recipe(&mut self, t: &Text, target_id: String) -> Action {
         let filter = RemoveFilter {
             recipe_id: Some(target_id),
+            furnace: self.browser.category_id() == Some("minecraft:smelting"),
             ..Default::default()
         };
         self.add_remove_filter(t, filter, self.draft.output.clone())
@@ -2565,7 +2604,7 @@ impl RecipeView {
         ui: &mut Ui,
         t: &Text,
         registry: Option<&Registry>,
-        files: &[ProjectFile],
+        _files: &[ProjectFile],
         assets: &Source,
         availability: Availability,
     ) -> Option<Action> {
@@ -2603,210 +2642,7 @@ impl RecipeView {
                     .hint_text(t.recipe_my_search)
                     .desired_width((ui.available_width() - 240.).clamp(140., 340.)),
             );
-            let toggle_btn = if self.remove_builder.open {
-                Button::new(
-                    RichText::new(t.recipe_rm_panel)
-                        .strong()
-                        .color(Color32::from_gray(20)),
-                )
-                .fill(crate::design::ACCENT)
-            } else {
-                Button::new(t.recipe_rm_panel)
-            };
-            if ui.add(toggle_btn).clicked() {
-                self.remove_builder.open = !self.remove_builder.open;
-            }
         });
-        ui.add_space(6.);
-
-        if self.remove_builder.open {
-            Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .corner_radius(6)
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let mode_label = |m: RemoveMode| match m {
-                        RemoveMode::Output => t.recipe_rm_mode_output,
-                        RemoveMode::Input => t.recipe_rm_mode_input,
-                        RemoveMode::Mod => t.recipe_rm_mode_mod,
-                        RemoveMode::Type => t.recipe_rm_mode_type,
-                        RemoveMode::Id => t.recipe_rm_mode_id,
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ComboBox::from_id_salt("recipe_rm_mode")
-                            .width(190.)
-                            .selected_text(mode_label(self.remove_builder.mode))
-                            .show_ui(ui, |ui| {
-                                for m in [
-                                    RemoveMode::Output,
-                                    RemoveMode::Input,
-                                    RemoveMode::Mod,
-                                    RemoveMode::Type,
-                                    RemoveMode::Id,
-                                ] {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.remove_builder.mode,
-                                            m,
-                                            mode_label(m),
-                                        )
-                                        .changed()
-                                    {
-                                        self.remove_builder.value.clear();
-                                    }
-                                }
-                            });
-
-                        match self.remove_builder.mode {
-                            RemoveMode::Mod => {
-                                let mut mods: Vec<String> = files
-                                    .iter()
-                                    .filter(|f| f.enabled == Some(true))
-                                    .flat_map(|f| f.mods.iter().map(|m| m.id.clone()))
-                                    .collect();
-                                if let Some(reg) = registry {
-                                    for entry in &reg.entries {
-                                        if let Some((ns, _)) = entry.id.split_once(':')
-                                            && ns != "minecraft"
-                                        {
-                                            mods.push(ns.to_string());
-                                        }
-                                    }
-                                }
-                                mods.sort();
-                                mods.dedup();
-                                if self.remove_builder.value.is_empty()
-                                    && let Some(first) = mods.first()
-                                {
-                                    self.remove_builder.value = first.clone();
-                                }
-                                ComboBox::from_id_salt("recipe_rm_mod_select")
-                                    .width(200.)
-                                    .selected_text(&self.remove_builder.value)
-                                    .show_ui(ui, |ui| {
-                                        for m in &mods {
-                                            ui.selectable_value(
-                                                &mut self.remove_builder.value,
-                                                m.clone(),
-                                                m,
-                                            );
-                                        }
-                                    });
-                            }
-                            RemoveMode::Output | RemoveMode::Input => {
-                                ui.add(
-                                    TextEdit::singleline(&mut self.remove_builder.value)
-                                        .hint_text("minecraft:iron_ingot / #tag")
-                                        .desired_width(210.),
-                                );
-                                if let Some(held) = &self.held
-                                    && ui.button(t.recipe_rm_take_hand).clicked()
-                                {
-                                    self.remove_builder.value = held.clone();
-                                }
-                                ui.label(t.recipe_rm_station_filter);
-                                let station_options: [(&str, &str); 9] = [
-                                    ("", t.recipe_rm_any_station),
-                                    ("minecraft:crafting_shaped", t.recipe_shaped),
-                                    ("minecraft:crafting_shapeless", t.recipe_shapeless),
-                                    ("minecraft:smelting", t.recipe_smelting),
-                                    ("minecraft:blasting", t.recipe_blasting),
-                                    ("minecraft:smoking", t.recipe_smoking),
-                                    ("minecraft:campfire_cooking", t.recipe_campfire),
-                                    ("minecraft:stonecutting", t.recipe_stonecutting),
-                                    ("minecraft:smithing_transform", t.recipe_smithing),
-                                ];
-                                let cur_station = station_options
-                                    .iter()
-                                    .find(|(id, _)| *id == self.remove_builder.station_type)
-                                    .map(|(_, l)| *l)
-                                    .unwrap_or(self.remove_builder.station_type.as_str());
-                                ComboBox::from_id_salt("recipe_rm_station")
-                                    .width(170.)
-                                    .selected_text(cur_station)
-                                    .show_ui(ui, |ui| {
-                                        for (id, label) in station_options {
-                                            ui.selectable_value(
-                                                &mut self.remove_builder.station_type,
-                                                id.to_string(),
-                                                label,
-                                            );
-                                        }
-                                    });
-                            }
-                            RemoveMode::Type => {
-                                ui.add(
-                                    TextEdit::singleline(&mut self.remove_builder.value)
-                                        .hint_text("minecraft:smelting")
-                                        .desired_width(220.),
-                                );
-                            }
-                            RemoveMode::Id => {
-                                ui.add(
-                                    TextEdit::singleline(&mut self.remove_builder.value)
-                                        .hint_text("minecraft:stick")
-                                        .desired_width(220.),
-                                );
-                            }
-                        }
-
-                        let val = self.remove_builder.value.trim().to_string();
-                        let can_add =
-                            !val.is_empty() && availability.writable && !availability.busy;
-                        if ui
-                            .add_enabled(can_add, Button::new(t.recipe_rm_add_rule))
-                            .clicked()
-                        {
-                            let st = self.remove_builder.station_type.trim();
-                            let st_opt = (!st.is_empty()).then(|| st.to_string());
-                            let (filter, result_item) = match self.remove_builder.mode {
-                                RemoveMode::Output => (
-                                    RemoveFilter {
-                                        output: Some(val.clone()),
-                                        recipe_type: st_opt,
-                                        ..Default::default()
-                                    },
-                                    Some(val),
-                                ),
-                                RemoveMode::Input => (
-                                    RemoveFilter {
-                                        input: Some(val),
-                                        recipe_type: st_opt,
-                                        ..Default::default()
-                                    },
-                                    None,
-                                ),
-                                RemoveMode::Mod => (
-                                    RemoveFilter {
-                                        mod_id: Some(val),
-                                        ..Default::default()
-                                    },
-                                    None,
-                                ),
-                                RemoveMode::Type => (
-                                    RemoveFilter {
-                                        recipe_type: Some(val),
-                                        ..Default::default()
-                                    },
-                                    None,
-                                ),
-                                RemoveMode::Id => (
-                                    RemoveFilter {
-                                        recipe_id: Some(val),
-                                        ..Default::default()
-                                    },
-                                    None,
-                                ),
-                            };
-                            action = Some(self.add_remove_filter(t, filter, result_item));
-                            self.remove_builder.value.clear();
-                        }
-                    });
-                });
-            ui.add_space(6.);
-        }
-
         let q = self.my_recipes_query.trim().to_lowercase();
         let indices: Vec<usize> = self
             .my_recipes
@@ -2983,9 +2819,16 @@ impl RecipeView {
         if !icons_needed.is_empty()
             && let Some(reg) = registry
         {
-            let wants: Vec<&Entry> = icons_needed
+            let wants = icons_needed
                 .iter()
-                .filter_map(|id| resource(reg, id))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        resource(reg, id)
+                            .map(|e| e.source.to_string())
+                            .unwrap_or_default(),
+                    )
+                })
                 .collect();
             self.load_icons(ui.ctx(), assets, wants);
         }
@@ -2999,6 +2842,12 @@ impl RecipeView {
             let entry = &self.my_recipes[idx];
             if let Some(payload) = &entry.payload {
                 self.browser.active = false;
+                self.browser.editing = false;
+                self.slot_index = None;
+                self.machine_slot = None;
+                self.held = None;
+                self.importing = None;
+                self.import_failed = false;
                 self.draft = payload.to_draft();
                 self.filename = entry.target_file.clone();
                 self.template_origin = payload.template_origin.clone();
@@ -3268,12 +3117,7 @@ mod tests {
 
     #[test]
     fn imports_standard_recipes_to_emi_tabs_and_builds_remove_filters() -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
         let mut view = RecipeView::default();
-        let t = Language::Russian.text();
-
-        // Standard shaped recipe switches to Kind::Shaped
         view.apply_imported_recipe(
             "minecraft:cherry_boat".into(),
             json!({
@@ -3301,23 +3145,11 @@ mod tests {
         );
         assert_eq!(view.draft.kind, Kind::Custom);
 
-        // Add combined remove filter
-        let Action::Sync(entries, affected) = view.add_remove_filter(
-            t,
-            RemoveFilter {
-                output: Some("minecraft:iron_ingot".into()),
-                recipe_type: Some("minecraft:smelting".into()),
-                ..Default::default()
-            },
-            Some("minecraft:iron_ingot".into()),
-        ) else {
-            panic!("expected Sync");
+        let filter = RemoveFilter {
+            output: Some("minecraft:iron_ingot".into()),
+            ..Default::default()
         };
-        recipes::sync_scripts(root, &entries, &affected)?;
-        let js = std::fs::read_to_string(root.join("kubejs/server_scripts/modklin-recipes.js"))?;
-        assert!(js.contains(
-            r#"event.remove({ output: "minecraft:iron_ingot", type: "minecraft:smelting" })"#
-        ));
+        assert!(filter.to_kubejs_fragment().is_none());
         Ok(())
     }
 }
