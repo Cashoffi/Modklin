@@ -43,6 +43,8 @@ pub struct AdvancementsView {
     item_query: String,
     xp_draft: String,
     show_json: bool,
+    pan: Vec2,
+    zoom: f32,
     status: Option<(String, bool)>,
     textures: HashMap<String, Option<TextureHandle>>,
     icons: Option<Receiver<Icons>>,
@@ -116,6 +118,8 @@ impl AdvancementsView {
         self.removed.clear();
         self.selected_id = None;
         self.picker_target = None;
+        self.pan = Vec2::ZERO;
+        self.zoom = 1.0;
         self.status = None;
 
         let jar_paths: Vec<String> = project
@@ -441,6 +445,8 @@ impl AdvancementsView {
                         self.active_tab = Some(tab_id);
                         self.selected_id = None;
                         self.picker_target = None;
+                        self.pan = Vec2::ZERO;
+                        self.zoom = 1.0;
                     }
                 }
             });
@@ -524,114 +530,186 @@ impl AdvancementsView {
             return;
         }
 
-        let cell_x = 84.;
-        let cell_y = 66.;
-        let pad = 32.;
-        let canvas_w = ((layout.max_col + 1) as f32 * cell_x + pad * 2.).max(ui.available_width());
-        let canvas_h = (layout.max_row * cell_y + pad * 2. + 48.).max(max_height);
+        if self.zoom <= 0. {
+            self.zoom = 1.0;
+        }
+        let avail_w = ui.available_width().max(120.);
+        let (rect, canvas_resp) =
+            ui.allocate_exact_size(vec2(avail_w, max_height), Sense::click_and_drag());
+
+        // Mouse-drag panning (left drag on canvas, or middle/right drag anywhere over canvas)
+        if canvas_resp.dragged_by(PointerButton::Primary)
+            || canvas_resp.dragged_by(PointerButton::Middle)
+            || canvas_resp.dragged_by(PointerButton::Secondary)
+        {
+            self.pan += canvas_resp.drag_delta();
+        }
+
+        // Mouse-wheel zoom anchored at pointer position
+        if ui.rect_contains_pointer(rect) {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                let factor = (1.0 + scroll * 0.0018).clamp(0.75, 1.35);
+                let old_zoom = self.zoom;
+                let new_zoom = (old_zoom * factor).clamp(0.35, 2.5);
+                if (new_zoom - old_zoom).abs() > f32::EPSILON {
+                    if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                        let rel = pointer - rect.min - self.pan;
+                        self.pan -= rel * (new_zoom / old_zoom - 1.0);
+                    }
+                    self.zoom = new_zoom;
+                }
+            }
+        }
+
+        let z = self.zoom;
+        let cell_x = 84. * z;
+        let cell_y = 66. * z;
+        let pad = 32. * z;
+        let node_size = 44. * z;
+        let half_node = node_size * 0.5;
+        let icon_size = (30. * z).max(10.);
 
         let mut clicked_id = None;
-        ScrollArea::both()
-            .id_salt(("adv_canvas", &root_id))
-            .max_height(max_height)
-            .show(ui, |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(canvas_w, canvas_h), Sense::hover());
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 8., ui.visuals().extreme_bg_color);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 8., ui.visuals().extreme_bg_color);
 
-                let node_pos = |col: usize, row: f32| -> Pos2 {
-                    rect.min + vec2(pad + col as f32 * cell_x + 22., pad + row * cell_y + 22.)
+        let pan = self.pan;
+        let node_pos = |col: usize, row: f32| -> Pos2 {
+            rect.min
+                + pan
+                + vec2(
+                    pad + col as f32 * cell_x + half_node,
+                    pad + row * cell_y + half_node,
+                )
+        };
+
+        // Draw connector lines
+        for &(ref id, col, row) in &layout.nodes {
+            if let Some(doc) = self.scan.docs.get(id)
+                && !doc.parent.is_empty()
+                && let Some(&(p_col, p_row)) = layout.pos_map.get(&doc.parent)
+            {
+                let p_center = node_pos(p_col, p_row);
+                let c_center = node_pos(col, row);
+                let highlighted = self.selected_id.as_ref() == Some(id)
+                    || self.selected_id.as_ref() == Some(&doc.parent);
+                let stroke = if highlighted {
+                    Stroke::new((2_f32 * z).clamp(1_f32, 3_f32), design::ACCENT)
+                } else {
+                    Stroke::new((1.5_f32 * z).clamp(1_f32, 2.5_f32), Color32::from_gray(75))
                 };
+                let mid_x = (p_center.x + c_center.x) * 0.5;
+                painter.line_segment(
+                    [p_center + vec2(half_node, 0.), pos2(mid_x, p_center.y)],
+                    stroke,
+                );
+                painter.line_segment([pos2(mid_x, p_center.y), pos2(mid_x, c_center.y)], stroke);
+                painter.line_segment(
+                    [pos2(mid_x, c_center.y), c_center - vec2(half_node, 0.)],
+                    stroke,
+                );
+            }
+        }
 
-                // Draw connector lines
-                for &(ref id, col, row) in &layout.nodes {
-                    if let Some(doc) = self.scan.docs.get(id)
-                        && !doc.parent.is_empty()
-                        && let Some(&(p_col, p_row)) = layout.pos_map.get(&doc.parent)
-                    {
-                        let p_center = node_pos(p_col, p_row);
-                        let c_center = node_pos(col, row);
-                        let highlighted = self.selected_id.as_ref() == Some(id)
-                            || self.selected_id.as_ref() == Some(&doc.parent);
-                        let stroke = if highlighted {
-                            Stroke::new(2_f32, design::ACCENT)
-                        } else {
-                            Stroke::new(1.5_f32, Color32::from_gray(75))
-                        };
-                        let mid_x = (p_center.x + c_center.x) * 0.5;
-                        painter.line_segment(
-                            [p_center + vec2(22., 0.), pos2(mid_x, p_center.y)],
-                            stroke,
-                        );
-                        painter.line_segment(
-                            [pos2(mid_x, p_center.y), pos2(mid_x, c_center.y)],
-                            stroke,
-                        );
-                        painter.line_segment(
-                            [pos2(mid_x, c_center.y), c_center - vec2(22., 0.)],
-                            stroke,
-                        );
-                    }
-                }
+        // Draw nodes (clipped to canvas rect)
+        let mut node_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Min)),
+        );
+        node_ui.set_clip_rect(rect);
 
-                // Draw nodes
-                for &(ref id, col, row) in &layout.nodes {
-                    let Some(doc) = self.scan.docs.get(id) else {
-                        continue;
-                    };
-                    visible_items.push((doc.icon_id.clone(), "minecraft".into()));
-                    let center = node_pos(col, row);
-                    let node_rect = Rect::from_center_size(center, vec2(44., 44.));
-                    let resp = ui.interact(node_rect, Id::new(("adv_node", id)), Sense::click());
+        for &(ref id, col, row) in &layout.nodes {
+            let Some(doc) = self.scan.docs.get(id) else {
+                continue;
+            };
+            visible_items.push((doc.icon_id.clone(), "minecraft".into()));
+            let center = node_pos(col, row);
+            let node_rect = Rect::from_center_size(center, vec2(node_size, node_size));
+            if !rect.intersects(node_rect) {
+                continue;
+            }
+            let resp = node_ui.interact(
+                node_rect,
+                Id::new(("adv_node", id)),
+                Sense::click_and_drag(),
+            );
+            if resp.dragged_by(PointerButton::Primary)
+                || resp.dragged_by(PointerButton::Middle)
+                || resp.dragged_by(PointerButton::Secondary)
+            {
+                self.pan += resp.drag_delta();
+            }
 
-                    let selected = self.selected_id.as_ref() == Some(id);
-                    let bg = if doc.disabled {
-                        Color32::from_gray(26)
-                    } else {
-                        ui.visuals().faint_bg_color
-                    };
-                    let border = if selected {
-                        Stroke::new(2_f32, design::ACCENT)
-                    } else if doc.frame == FrameType::Challenge {
-                        Stroke::new(1.5_f32, Color32::from_rgb(175, 110, 235))
-                    } else if doc.frame == FrameType::Goal {
-                        Stroke::new(1.5_f32, Color32::from_rgb(225, 185, 80))
-                    } else if resp.hovered() {
-                        Stroke::new(1.5_f32, Color32::from_gray(140))
-                    } else {
-                        Stroke::new(1_f32, Color32::from_gray(68))
-                    };
-                    let rounding = match doc.frame {
-                        FrameType::Goal => 22.,
-                        _ => 8.,
-                    };
-                    painter.rect(node_rect, rounding, bg, border, StrokeKind::Inside);
+            let selected = self.selected_id.as_ref() == Some(id);
+            let bg = if doc.disabled {
+                Color32::from_gray(26)
+            } else {
+                ui.visuals().faint_bg_color
+            };
+            let border = if selected {
+                Stroke::new(2_f32, design::ACCENT)
+            } else if doc.frame == FrameType::Challenge {
+                Stroke::new(1.5_f32, Color32::from_rgb(175, 110, 235))
+            } else if doc.frame == FrameType::Goal {
+                Stroke::new(1.5_f32, Color32::from_rgb(225, 185, 80))
+            } else if resp.hovered() {
+                Stroke::new(1.5_f32, Color32::from_gray(140))
+            } else {
+                Stroke::new(1_f32, Color32::from_gray(68))
+            };
+            let rounding = match doc.frame {
+                FrameType::Goal => half_node,
+                _ => 8. * z,
+            };
+            painter.rect(node_rect, rounding, bg, border, StrokeKind::Inside);
 
-                    let icon_rect = Rect::from_center_size(center, vec2(30., 30.));
-                    if let Some(Some(tex)) = self.textures.get(&doc.icon_id) {
-                        let tint = if doc.disabled {
-                            Color32::from_white_alpha(110)
-                        } else {
-                            Color32::WHITE
-                        };
-                        painter.image(
-                            tex.id(),
-                            icon_rect,
-                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                            tint,
-                        );
-                    }
+            let icon_rect = Rect::from_center_size(center, vec2(icon_size, icon_size));
+            if let Some(Some(tex)) = self.textures.get(&doc.icon_id) {
+                let tint = if doc.disabled {
+                    Color32::from_white_alpha(110)
+                } else {
+                    Color32::WHITE
+                };
+                painter.image(
+                    tex.id(),
+                    icon_rect,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    tint,
+                );
+            }
 
-                    if resp.clicked() {
-                        clicked_id = Some(id.clone());
-                    }
-                    resp.on_hover_ui(|ui| {
-                        let title = if doc.title.is_empty() { id } else { &doc.title };
-                        ui.strong(title);
-                        ui.weak(id);
-                    });
-                }
+            if resp.clicked() {
+                clicked_id = Some(id.clone());
+            }
+            resp.on_hover_ui(|ui| {
+                let title = if doc.title.is_empty() { id } else { &doc.title };
+                ui.strong(title);
+                ui.weak(id);
             });
+        }
+
+        // Top-right zoom controls overlay
+        let ctrl_rect =
+            Rect::from_min_size(pos2(rect.right() - 122., rect.top() + 8.), vec2(114., 26.));
+        let mut ctrl_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(ctrl_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        ctrl_ui.spacing_mut().item_spacing.x = 4.;
+        if ctrl_ui.small_button("−").clicked() {
+            self.zoom = (self.zoom / 1.2).clamp(0.35, 2.5);
+        }
+        let pct = format!("{}%", (self.zoom * 100.).round() as i32);
+        if ctrl_ui.small_button(pct).clicked() {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+        }
+        if ctrl_ui.small_button("+").clicked() {
+            self.zoom = (self.zoom * 1.2).clamp(0.35, 2.5);
+        }
 
         if let Some(id) = clicked_id {
             self.selected_id = Some(id);
@@ -1197,8 +1275,6 @@ impl AdvancementsView {
 struct TreeLayout {
     nodes: Vec<(String, usize, f32)>,
     pos_map: HashMap<String, (usize, f32)>,
-    max_col: usize,
-    max_row: f32,
 }
 
 fn compute_tree_layout(docs: &HashMap<String, AdvDoc>, root_id: &str) -> TreeLayout {
@@ -1219,9 +1295,7 @@ fn compute_tree_layout(docs: &HashMap<String, AdvDoc>, root_id: &str) -> TreeLay
     let mut pos_map = HashMap::new();
     let mut next_row = 0_f32;
     let mut visited = HashSet::new();
-    let mut max_col = 0usize;
 
-    #[allow(clippy::too_many_arguments)]
     fn place(
         id: &str,
         col: usize,
@@ -1230,28 +1304,17 @@ fn compute_tree_layout(docs: &HashMap<String, AdvDoc>, root_id: &str) -> TreeLay
         next_row: &mut f32,
         nodes: &mut Vec<(String, usize, f32)>,
         pos_map: &mut HashMap<String, (usize, f32)>,
-        max_col: &mut usize,
     ) -> f32 {
         if !visited.insert(id.to_string()) {
             return *next_row;
         }
-        *max_col = (*max_col).max(col);
         let row = if let Some(kids) = children.get(id)
             && !kids.is_empty()
         {
             let mut sum = 0_f32;
             let mut count = 0_f32;
             for k in kids {
-                sum += place(
-                    k,
-                    col + 1,
-                    children,
-                    visited,
-                    next_row,
-                    nodes,
-                    pos_map,
-                    max_col,
-                );
+                sum += place(k, col + 1, children, visited, next_row, nodes, pos_map);
                 count += 1_f32;
             }
             sum / count
@@ -1274,16 +1337,10 @@ fn compute_tree_layout(docs: &HashMap<String, AdvDoc>, root_id: &str) -> TreeLay
             &mut next_row,
             &mut nodes,
             &mut pos_map,
-            &mut max_col,
         );
     }
 
-    TreeLayout {
-        nodes,
-        pos_map,
-        max_col,
-        max_row: next_row.max(1.),
-    }
+    TreeLayout { nodes, pos_map }
 }
 
 fn mini_icon(ui: &mut Ui, tex: Option<&TextureHandle>, size: f32) {
