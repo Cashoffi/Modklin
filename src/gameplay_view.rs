@@ -5,6 +5,7 @@ use crate::{
     loot_table_view::{self, LootTableView},
     project::Project,
     registry::Registry,
+    tooltip_view::{self, TooltipView},
 };
 use eframe::egui::*;
 use std::io;
@@ -25,6 +26,8 @@ pub struct GameplayView {
     selected: Option<Feature>,
     loot_open: bool,
     loot_tables: LootTableView,
+    tooltips_open: bool,
+    tooltips: TooltipView,
 }
 
 impl GameplayView {
@@ -34,6 +37,7 @@ impl GameplayView {
         self.scan = None;
         self.scan_error = None;
         self.loot_tables.invalidate();
+        self.tooltips.invalidate();
     }
 
     fn poll(&mut self) {
@@ -173,6 +177,19 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.tooltips_open {
+            match self
+                .tooltips
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(tooltip_view::Action::Close) => self.tooltips_open = false,
+                Some(tooltip_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(tooltip_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -296,6 +313,9 @@ impl GameplayView {
         if click.clicked() {
             if feature == Feature::LootTables {
                 self.loot_open = true;
+                self.selected = None;
+            } else if feature == Feature::Tooltips {
+                self.tooltips_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };

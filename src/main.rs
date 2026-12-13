@@ -26,6 +26,8 @@ mod recipes;
 mod registry;
 mod registry_view;
 mod report;
+mod tooltip_view;
+mod tooltips;
 mod versions;
 mod workspace;
 
