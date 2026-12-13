@@ -1801,6 +1801,7 @@ impl RecipeView {
                 viewer: String::new(),
                 notes: vec![],
                 categories: std::mem::take(&mut m.categories).into_values().collect(),
+                fluids: Default::default(),
                 tags: Default::default(),
             }));
             self.browser.filter(None);

@@ -871,7 +871,13 @@ impl RecipeView {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
-                            if b.editing && s.role != "catalyst" {
+                            if b.editing
+                                && !b
+                                    .original_json
+                                    .as_ref()
+                                    .is_some_and(crate::recipe_patch::requires_raw)
+                                && s.role != "catalyst"
+                            {
                                 if (resp.middle_clicked() || (middle_clicked && slot_contains))
                                     && let Some(id) = s.entries.first()
                                 {
@@ -884,7 +890,7 @@ impl RecipeView {
                                     if let Some(id) = self.held.as_ref()
                                         && (!s.output() || !id.starts_with('#'))
                                     {
-                                        let kind = if id.starts_with('#') { "tag" } else { "item" };
+                                        let kind = s.replacement_kind(id);
                                         if s.entries.first().map(String::as_str)
                                             != Some(id.as_str())
                                             || s.kind != kind
@@ -910,8 +916,7 @@ impl RecipeView {
                                     && let Some(id) = b.pick.take()
                                     && (!s.output() || !id.starts_with('#'))
                                 {
-                                    s.kind =
-                                        if id.starts_with('#') { "tag" } else { "item" }.into();
+                                    s.kind = s.replacement_kind(&id).into();
                                     s.entries = vec![id];
                                     changed = true;
                                 }
@@ -1126,6 +1131,21 @@ impl RecipeView {
                             });
                         });
                     });
+                if !b.creating()
+                    && let Some(raw) = &r.raw_json
+                {
+                    if let Some(kind) = raw["type"].as_str()
+                        && kind != c.id
+                        && !(recipe_dump::is_crafting_category(&c.id)
+                            && crate::recipe_patch::craft_mode(raw).is_some())
+                    {
+                        ui.small(format!("{} {kind}", t.recipe_source_type))
+                            .on_hover_text(t.recipe_source_effect);
+                    }
+                    if crate::recipe_patch::requires_raw(raw) {
+                        ui.weak(t.recipe_nested_json);
+                    }
+                }
                 if !b.creating() && b.target(registry).is_none() {
                     ui.add_space(4.);
                     ui.colored_label(
@@ -1198,8 +1218,20 @@ impl RecipeView {
         let b = &mut self.browser;
         if let Some(raw) = &b.original_json {
             let original = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
-            if let Some(json) =
-                crate::recipe_patch::patch_original(raw, &original, &b.slots, b.craft_mode)
+            // The brush may hold an item ID. Never write it into a fluid field.
+            let known_fluids = original.iter().zip(&b.slots).all(|(a, b)| {
+                !a.fluid()
+                    || a.entries == b.entries
+                    || b.entries.first().is_some_and(|id| d.fluids.contains(id))
+            });
+            if known_fluids
+                && let Some(json) = crate::recipe_patch::patch_original(
+                    raw,
+                    &original,
+                    &b.slots,
+                    b.craft_mode,
+                    &d.tags,
+                )
             {
                 self.draft.custom = json;
                 self.draft.output = b
@@ -1259,6 +1291,7 @@ mod tests {
             schema_version: 2,
             mods: vec![],
             categories: vec![category],
+            fluids: Default::default(),
             tags: Default::default(),
             notes: vec![],
             viewer: String::new(),

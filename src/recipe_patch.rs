@@ -1,5 +1,5 @@
 use crate::{
-    recipe_dump::Slot,
+    recipe_dump::{Slot, Tags},
     recipes::{Draft, Kind},
 };
 use serde_json::{Value, json};
@@ -42,6 +42,17 @@ pub fn craft_mode(raw: &Value) -> Option<Kind> {
     }
 }
 
+// EMI expands singleton tags into their only item.
+fn matches_id(s: &Slot, id: &str, tags: &Tags) -> bool {
+    s.entries.iter().any(|entry| {
+        entry == id
+            || (!s.fluid()
+                && tags
+                    .get(id)
+                    .is_some_and(|items| items.len() == 1 && &items[0] == entry))
+    })
+}
+
 // Bind each occupied cell to its original ingredient, including shared pattern keys.
 fn patch_grid(
     raw: &mut Value,
@@ -49,6 +60,7 @@ fn patch_grid(
     after: &[Slot],
     from: Kind,
     to: Kind,
+    tags: &Tags,
 ) -> Option<()> {
     let inputs = before
         .iter()
@@ -62,14 +74,23 @@ fn patch_grid(
     {
         return Some(());
     }
-    if inputs.len() != 9 {
+    let compact = inputs.len() != 9;
+    if compact && (from != Kind::Shaped || to != from) {
         return None;
     }
+    let mut occupied = Vec::new();
     let mut keys = raw["key"].as_object().cloned().unwrap_or_default();
     let mut old = Vec::new();
     if from == Kind::Shaped {
-        for row in raw["pattern"].as_array()? {
-            for ch in row.as_str()?.chars().filter(|c| *c != ' ') {
+        for (y, row) in raw["pattern"].as_array()?.iter().enumerate() {
+            for (x, ch) in row.as_str()?.chars().enumerate() {
+                if x >= 3 || y >= 3 {
+                    return None;
+                }
+                if ch == ' ' {
+                    continue;
+                }
+                occupied.push(y * 3 + x);
                 let k = ch.to_string();
                 old.push((Some(k.clone()), keys.get(&k)?.clone()));
             }
@@ -109,11 +130,23 @@ fn patch_grid(
     let mut pattern = [' '; 9];
     let mut ingredients = Vec::new();
     for (i, (a, b)) in inputs.into_iter().enumerate() {
+        let i = if compact { *occupied.get(i)? } else { i };
         let (key, mut value) = if a.entries.is_empty() {
             (None, Value::Null)
         } else {
             old.next()?
         };
+        // Outside a normalized grid we can only use row order if the IDs agree.
+        if compact {
+            let tag = value["tag"].as_str().map(|t| format!("#{t}"));
+            let id = value
+                .as_str()
+                .or_else(|| value["item"].as_str())
+                .or(tag.as_deref())?;
+            if !matches_id(a, id, tags) {
+                return None;
+            }
+        }
         let Some(id) = b.entries.first() else {
             continue;
         };
@@ -190,11 +223,17 @@ fn patch_grid(
             })
             .collect::<Vec<_>>();
         keys.retain(|k, _| pattern.iter().any(|c| c.to_string() == *k));
-        raw.as_object_mut()?.remove("ingredients");
+        if from != to {
+            raw.as_object_mut()?.remove("ingredients");
+        }
         raw["pattern"] = json!(rows);
         raw["key"] = Value::Object(keys);
     }
     Some(())
+}
+
+pub fn requires_raw(raw: &Value) -> bool {
+    raw["sequence"].is_array() || raw["type"] == "create:sequenced_assembly"
 }
 
 pub fn patch_original(
@@ -202,18 +241,29 @@ pub fn patch_original(
     original: &[Slot],
     edited: &[Slot],
     mode: Option<Kind>,
+    tags: &Tags,
 ) -> Option<String> {
     use crate::recipes::{
         parse_machine_template, set_machine_slot_chance, set_machine_slot_count,
         set_machine_slot_id,
     };
     let mut json = raw.clone();
-    if original.len() != edited.len() {
+    if requires_raw(raw) || original.len() != edited.len() {
         return None;
     }
-    let grid = craft_mode(&json);
+    let vanilla = craft_mode(&json);
+    let grid = (json["pattern"].is_array() && json["key"].is_object())
+        .then_some(Kind::Shaped)
+        .or(vanilla);
     if let Some(from) = grid {
-        patch_grid(&mut json, original, edited, from, mode.unwrap_or(from))?;
+        patch_grid(
+            &mut json,
+            original,
+            edited,
+            from,
+            vanilla.and(mode).unwrap_or(from),
+            tags,
+        )?;
     }
     let template = parse_machine_template(&json)?;
 
@@ -239,17 +289,18 @@ pub fn patch_original(
                 continue;
             }
             // Viewer-only auxiliary slots and reordered arrays must never shift an edit.
+            let matches_id = |s: &Slot, id: &str| matches_id(s, id, tags);
             let field = fields
                 .get(index)
-                .filter(|f| before.entries.contains(&f.id))
+                .filter(|f| matches_id(before, &f.id))
                 .or_else(|| {
                     // Named fields (e.g. smithing) need not follow the viewer's order.
-                    let mut matches = fields.iter().filter(|f| before.entries.contains(&f.id));
+                    let mut matches = fields.iter().filter(|f| matches_id(before, &f.id));
                     match (matches.next(), matches.next()) {
                         (Some(field), None)
                             if pairs
                                 .iter()
-                                .filter(|(s, _)| s.entries.contains(&field.id))
+                                .filter(|(s, _)| matches_id(s, &field.id))
                                 .count()
                                 == 1 =>
                         {
@@ -267,13 +318,12 @@ pub fn patch_original(
                     .filter(|f| f.count == Some(before.count) && f.id_key == "tag")
                     .count()
                     == 1;
-            if !before.entries.contains(&field.id) && !fluid_tag {
+            if (!matches_id(before, &field.id) && !fluid_tag) || before.fluid() != after.fluid() {
                 return None;
             }
             if before.entries != after.entries {
                 let id = after.entries.first()?;
-                if (before.fluid()
-                    && (!after.fluid() || id.starts_with('#') != (field.id_key == "tag")))
+                if (before.fluid() && id.starts_with('#') != (field.id_key == "tag"))
                     || (field.id_key == "id" && id.starts_with('#'))
                     || !set_machine_slot_id(&mut json, field, id)
                 {

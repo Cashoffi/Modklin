@@ -75,6 +75,7 @@ pub struct Dump {
     pub viewer: String,
     pub categories: Vec<Category>,
     pub tags: Tags,
+    pub fluids: std::collections::HashSet<String>,
 }
 impl Dump {
     pub fn mod_version(&self, id: &str) -> Option<&str> {
@@ -186,6 +187,7 @@ fn load_at(game: &Path) -> Result<Dump, String> {
         .enumerate()
         .map(|(i, c)| (c.id.clone(), i))
         .collect();
+    let mut fluids = std::collections::HashSet::new();
     for path in paths {
         let bytes = read(&path, &mut budget).map_err(|e| format!("{} — {e}", path.display()))?;
         let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
@@ -201,6 +203,21 @@ fn load_at(game: &Path) -> Result<Dump, String> {
             }
             if let Some(&i) = index.get(&r.category_id) {
                 for s in &mut r.slots {
+                    // Compact crafting layouts share the category's right-aligned result frame.
+                    if is_crafting_category(&r.category_id)
+                        && s.output()
+                        && r.width > 0
+                        && s.x
+                            .checked_add_unsigned(s.width)
+                            .is_some_and(|end| end as u32 == r.width)
+                        && categories[i].width >= s.width
+                        && categories[i].width <= 4096
+                    {
+                        s.x = (categories[i].width - s.width) as i32;
+                    }
+                    if s.fluid() {
+                        fluids.extend(s.entries.iter().cloned());
+                    }
                     if s.fluid()
                         && let Some(amount) =
                             s.extra.get("amount").and_then(serde_json::Value::as_u64)
@@ -236,6 +253,7 @@ fn load_at(game: &Path) -> Result<Dump, String> {
         notes,
         viewer,
         categories,
+        fluids,
         tags,
     })
 }
@@ -294,6 +312,14 @@ fn png(file: &Path, max: u32) -> Option<crate::recipe_assets::Icon> {
     })
 }
 impl Slot {
+    pub fn replacement_kind(&self, id: &str) -> &'static str {
+        match (self.fluid(), id.starts_with('#')) {
+            (true, true) => "fluid_tag",
+            (true, false) => "fluid",
+            (false, true) => "tag",
+            (false, false) => "item",
+        }
+    }
     pub fn fluid(&self) -> bool {
         matches!(self.kind.as_str(), "fluid" | "fluid_tag")
     }
@@ -553,7 +579,9 @@ pub fn static_recipe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe_patch::patch_original;
+    fn patch_original(raw: &Value, a: &[Slot], b: &[Slot], mode: Option<Kind>) -> Option<String> {
+        crate::recipe_patch::patch_original(raw, a, b, mode, &Tags::new())
+    }
     use serde_json::Value;
     #[test]
     fn separate_item_and_fluid_icons() -> std::io::Result<()> {
@@ -640,6 +668,86 @@ mod tests {
                 assert_eq!(serialized[key], *value)
             }
         }
+    }
+
+    #[test]
+    fn compact_crafting_uses_background_result_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path()).unwrap();
+        let root = dir.path().join(".modklin/dump");
+        fs::write(
+            root.join("categories.json"),
+            json!([{"id":"minecraft:crafting","title":"Crafting","width":118,"height":54}])
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("recipes.json"),json!([{"id":"demo:/color","category_id":"minecraft:crafting","width":76,"height":54,"slots":[
+            {"x":0,"y":18,"width":18,"height":18,"role":"input","kind":"item"},
+            {"x":50,"y":14,"width":26,"height":26,"role":"output","kind":"item"}
+        ]}]).to_string()).unwrap();
+        let dump = load(dir.path()).unwrap();
+        let s = &dump.categories[0].recipes[0].slots;
+        assert_eq!((s[0].x, s[0].y, s[1].x, s[1].y), (0, 18, 92, 14));
+    }
+
+    #[test]
+    fn mod_grid_clears_and_splits_shared_tag() {
+        let mut raw = json!({"type":"sophisticatedbackpacks:backpack_upgrade","pattern":["DDD","DBD","DDD"],"key":{"D":{"tag":"c:gems/diamond"},"B":{"item":"demo:bag"}},"neoforge:conditions":[{"type":"demo:enabled"}],"custom":42,"result":{"id":"demo:upgrade"}});
+        let slots:Vec<Slot>=(0..9).map(|i|serde_json::from_value(json!({"x":18*(i%3),"y":18*(i/3),"width":18,"height":18,"role":"input","kind":"item","entries":[if i==4 {"demo:bag"} else {"minecraft:diamond"}]})).unwrap()).collect();
+        let mut edited = slots.clone();
+        edited[4].entries.clear();
+        edited[0].entries = vec!["demo:gem".into()];
+        let result = patch_original(&raw, &slots, &edited, None).unwrap();
+        raw["pattern"] = json!(["ADD", "D D", "DDD"]);
+        raw["key"] = json!({"A":{"item":"demo:gem"},"D":{"tag":"c:gems/diamond"}});
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), raw);
+    }
+
+    #[test]
+    fn single_ingredient_result_preserves_cooking_fields() {
+        let mut raw = json!({"type":"minecraft:smelting","ingredient":{"item":"demo:a"},"result":{"id":"demo:b"},"cookingtime":200,"experience":0.3});
+        let slots: Vec<Slot> = serde_json::from_value(json!([
+            {"role":"input","kind":"item","x":0,"y":0,"width":18,"height":18,"entries":["demo:a"]},
+            {"role":"output","kind":"item","x":72,"y":0,"width":18,"height":18,"entries":["demo:b"]}
+        ]))
+        .unwrap();
+        let mut edited = slots.clone();
+        edited[0].entries = vec!["#demo:ore".into()];
+        edited[1].entries = vec!["demo:metal".into()];
+        let result = patch_original(&raw, &slots, &edited, None).unwrap();
+        raw["ingredient"] = json!({"tag":"demo:ore"});
+        raw["result"]["id"] = json!("demo:metal");
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), raw);
+    }
+
+    #[test]
+    fn create_flat_slots_preserve_machine_data_and_reject_sequence() {
+        let mut raw = json!({"type":"create:mixing","ingredients":[{"tag":"demo:dust"},{"type":"neoforge:single","fluid":"demo:water","amount":250}],"results":[{"id":"demo:x","components":{"demo:data":1}},{"id":"demo:y","chance":0.4}],"heat_requirement":"heated","processing_time":60,"keep_held_item":true});
+        let slots:Vec<Slot>=serde_json::from_value(json!([
+            {"role":"input","kind":"item","x":0,"y":0,"width":18,"height":18,"entries":["demo:a"]},
+            {"role":"input","kind":"fluid","x":18,"y":0,"width":18,"height":18,"entries":["demo:water"],"count":250},
+            {"role":"output","kind":"item","x":72,"y":0,"width":18,"height":18,"entries":["demo:x"]},
+            {"role":"output","kind":"item","x":90,"y":0,"width":18,"height":18,"entries":["demo:y"],"chance":0.4}
+        ])).unwrap();
+        let mut edited = slots.clone();
+        edited[0].entries = vec!["demo:b".into()];
+        edited[1].count = 500;
+        edited[1].entries = vec!["demo:milk".into()];
+        edited[2].count = 2;
+        edited[2].entries = vec!["demo:z".into()];
+        edited[3].chance = 0.7;
+        let tags = Tags::from([("#demo:dust".into(), vec!["demo:a".into()])]);
+        let patch = |v| crate::recipe_patch::patch_original(v, &slots, &edited, None, &tags);
+        let result = patch(&raw).unwrap();
+        raw["ingredients"][0] = json!({"item":"demo:b"});
+        raw["ingredients"][1]["amount"] = json!(500);
+        raw["ingredients"][1]["fluid"] = json!("demo:milk");
+        raw["results"][0]["id"] = json!("demo:z");
+        raw["results"][0]["count"] = json!(2);
+        raw["results"][1]["chance"] = json!(0.7);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), raw);
+        raw["sequence"] = json!([{"type":"create:pressing"}]);
+        assert!(patch_original(&raw, &edited, &slots, None).is_none());
     }
 
     #[test]
