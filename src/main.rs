@@ -74,7 +74,8 @@ fn app_icon() -> &'static egui::IconData {
 }
 
 fn load_logo_texture(context: &egui::Context) -> egui::TextureHandle {
-    let icon = app_icon();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/modklin-logo.png"))
+        .expect("valid embedded Modklin sidebar logo");
     context.load_texture(
         "modklin_sidebar_logo",
         egui::ColorImage::from_rgba_unmultiplied(
@@ -723,25 +724,12 @@ impl Modklin {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     let (emblem_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                    let uv = egui::Rect::from_min_max(
-                        egui::pos2(0.165, 0.165),
-                        egui::pos2(0.835, 0.835),
-                    );
-                    ui.put(
+                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                    ui.painter().image(
+                        self.logo_texture.id(),
                         emblem_rect,
-                        egui::Image::new(&self.logo_texture)
-                            .uv(uv)
-                            .corner_radius(egui::CornerRadius::same(7)),
-                    );
-                    ui.painter().rect_stroke(
-                        emblem_rect,
-                        egui::CornerRadius::same(7),
-                        egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                        ),
-                        egui::StrokeKind::Inside,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
                     );
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new("Modklin").size(20.0).strong());
