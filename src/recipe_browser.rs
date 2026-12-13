@@ -210,7 +210,11 @@ impl Browser {
         self.navigate(item, true);
     }
 
-    pub fn apply_status_filter(&mut self, my_recipes: &[CustomRecipeEntry]) {
+    pub fn apply_status_filter(
+        &mut self,
+        my_recipes: &[CustomRecipeEntry],
+        registry: Option<&Registry>,
+    ) {
         let Some(d) = &self.data else { return };
         let keep_cat = self.category_id().map(str::to_owned);
         let q = self.query.trim().to_lowercase();
@@ -245,8 +249,12 @@ impl Browser {
                     if !query_ok {
                         return false;
                     }
-                    let st = entry_status(&r.id, my_recipes);
-                    if self.hide_removed && st == RecipeStatus::Removed {
+                    let rid = resolved_recipe_id(&r.id, registry);
+                    let st = entry_status(&rid, my_recipes);
+                    if self.status_filter != StatusFilter::Removed
+                        && self.hide_removed
+                        && st == RecipeStatus::Removed
+                    {
                         return false;
                     }
                     match self.status_filter {
@@ -348,17 +356,68 @@ pub(super) fn cycle<'a>(ctx: &Context, id: &'a str, tags: &'a Tags) -> &'a str {
     }
     &items[time as usize % items.len()]
 }
+pub(super) fn resolved_recipe_id(raw: &str, registry: Option<&Registry>) -> String {
+    let trimmed = raw.trim();
+    if recipe_dump::exact_id(trimmed) {
+        return trimmed.to_owned();
+    }
+    if let Some(source) = recipe_dump::source_id(trimmed) {
+        if let Some(reg) = registry
+            && let Some(orig) = Browser::original(reg, source.clone())
+        {
+            return orig.id;
+        }
+        return source;
+    }
+    trimmed.to_owned()
+}
+pub(super) fn matches_removed_recipe(entry: &CustomRecipeEntry, recipe_id: &str) -> bool {
+    if entry.kind != CustomRecipeKind::Remove {
+        return false;
+    }
+    let norm = recipe_id.trim();
+    if norm.is_empty() {
+        return false;
+    }
+    if entry
+        .remove_filter
+        .as_ref()
+        .and_then(|f| f.exact_id())
+        .is_some_and(|id| id.trim() == norm)
+    {
+        return true;
+    }
+    let eid = entry.id.trim();
+    let etitle = entry.title.trim();
+    eid == norm
+        || eid == format!("remove:{norm}")
+        || eid == format!("remove:id: {norm}")
+        || etitle == norm
+        || etitle == format!("id: {norm}")
+}
+pub(super) fn matches_added_recipe(entry: &CustomRecipeEntry, recipe_id: &str) -> bool {
+    if entry.kind != CustomRecipeKind::Add {
+        return false;
+    }
+    let norm = recipe_id.trim();
+    if norm.is_empty() {
+        return false;
+    }
+    entry.id.trim() == norm || entry.payload.as_ref().is_some_and(|p| p.id.trim() == norm)
+}
+pub(super) fn matches_recipe_entry(entry: &CustomRecipeEntry, recipe_id: &str) -> bool {
+    matches_removed_recipe(entry, recipe_id) || matches_added_recipe(entry, recipe_id)
+}
 pub(super) fn entry_status(id: &str, my_recipes: &[CustomRecipeEntry]) -> RecipeStatus {
-    if my_recipes.iter().any(|e| {
-        e.enabled
-            && e.kind == CustomRecipeKind::Remove
-            && (e.title == id || e.id == id || e.id == format!("remove:{id}"))
-    }) {
+    if my_recipes
+        .iter()
+        .any(|e| e.enabled && matches_removed_recipe(e, id))
+    {
         return RecipeStatus::Removed;
     }
     if let Some(add) = my_recipes
         .iter()
-        .find(|e| e.enabled && e.kind == CustomRecipeKind::Add && e.id == id)
+        .find(|e| e.enabled && matches_added_recipe(e, id))
     {
         if add.payload.as_ref().is_some_and(|p| p.replaces) {
             return RecipeStatus::Modified;
@@ -507,7 +566,8 @@ impl RecipeView {
         let key = (*ci, pages[b.page]);
         let c = &d.categories[key.0];
         let r = &c.recipes[key.1];
-        let status = entry_status(&r.id, my_recipes);
+        let resolved_id = resolved_recipe_id(&r.id, registry);
+        let status = entry_status(&resolved_id, my_recipes);
         let dark = ui.visuals().dark_mode;
 
         let card_bg = if dark {
@@ -794,41 +854,75 @@ impl RecipeView {
                                     &self.textures,
                                     visible,
                                 );
-                                let badge = |pos: Pos2, align: Align2, text: String| {
-                                    ui.painter().text(
-                                        pos + vec2(1., 1.),
-                                        align,
-                                        &text,
-                                        FontId::monospace(12.),
-                                        Color32::from_black_alpha(217),
-                                    );
-                                    ui.painter().text(
-                                        pos,
-                                        align,
-                                        text,
-                                        FontId::monospace(12.),
-                                        Color32::WHITE,
-                                    );
-                                };
+                                let badge =
+                                    |pos: Pos2,
+                                     align: Align2,
+                                     font: FontId,
+                                     text: &str,
+                                     pill: bool| {
+                                        if pill {
+                                            let galley = ui.fonts_mut(|f| {
+                                                f.layout_no_wrap(
+                                                    text.to_owned(),
+                                                    font.clone(),
+                                                    Color32::WHITE,
+                                                )
+                                            });
+                                            let tr = align.anchor_size(pos, galley.size());
+                                            ui.painter().rect_filled(
+                                                tr.expand2(vec2(3., 1.)),
+                                                3.,
+                                                Color32::from_black_alpha(150),
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            pos + vec2(1.5, 1.5),
+                                            align,
+                                            text,
+                                            font.clone(),
+                                            Color32::from_black_alpha(230),
+                                        );
+                                        ui.painter().text(
+                                            pos + vec2(0.5, 0.),
+                                            align,
+                                            text,
+                                            font.clone(),
+                                            Color32::WHITE,
+                                        );
+                                        ui.painter().text(pos, align, text, font, Color32::WHITE);
+                                    };
                                 if id.starts_with('#') {
                                     badge(
-                                        rect.left_top() + vec2(3., 2.),
+                                        rect.left_top() + vec2(4., 3.),
                                         Align2::LEFT_TOP,
-                                        "#".into(),
+                                        FontId::monospace(12.),
+                                        "#",
+                                        false,
                                     )
                                 }
                                 if s.count > 1 {
+                                    let slot_side = rect.width().min(rect.height());
+                                    let count_size = (slot_side * 0.33).clamp(14., 18.5);
+                                    let inset = if s.width > 20 || s.height > 20 {
+                                        6.
+                                    } else {
+                                        4.5
+                                    };
                                     badge(
-                                        rect.right_bottom() - vec2(3., 2.),
+                                        rect.right_bottom() - vec2(inset, inset),
                                         Align2::RIGHT_BOTTOM,
-                                        s.count.to_string(),
+                                        FontId::proportional(count_size),
+                                        &s.count.to_string(),
+                                        true,
                                     )
                                 }
                                 if s.chance < 1. {
                                     badge(
-                                        rect.right_top() + vec2(-3., 2.),
+                                        rect.right_top() + vec2(-4., 3.),
                                         Align2::RIGHT_TOP,
-                                        format!("{:.0}%", 100. * s.chance),
+                                        FontId::monospace(12.),
+                                        &format!("{:.0}%", 100. * s.chance),
+                                        false,
                                     )
                                 }
                                 resp.on_hover_ui(|ui| {
@@ -850,7 +944,7 @@ impl RecipeView {
                             ui.painter().rect_filled(
                                 area,
                                 0.,
-                                Color32::from_rgba_unmultiplied(40, 12, 16, 70),
+                                Color32::from_rgba_unmultiplied(85, 16, 22, 95),
                             );
                         }
                         if !c.workstations.is_empty() {
@@ -928,16 +1022,16 @@ impl RecipeView {
                 ui.add_space(8.);
 
                 // Card Footer: ID strip + copy button + grouped warning
-                let caption = if b.creating() { &c.id } else { &r.id };
+                let caption = if b.creating() { &c.id } else { &resolved_id };
                 let strip_bg = if status == RecipeStatus::Removed && !b.creating() {
-                    Color32::from_rgb(44, 24, 28)
+                    Color32::from_rgb(48, 22, 26)
                 } else if dark {
                     Color32::from_rgb(20, 23, 29)
                 } else {
                     Color32::from_gray(236)
                 };
                 let strip_border = if status == RecipeStatus::Removed && !b.creating() {
-                    Stroke::new(1.0_f32, Color32::from_rgb(108, 48, 54))
+                    Stroke::new(1.0_f32, Color32::from_rgb(128, 52, 60))
                 } else {
                     card_border
                 };
@@ -975,6 +1069,7 @@ impl RecipeView {
         b.page = next_page;
         if let Some((id, uses)) = nav {
             b.navigate(Some(&id), uses);
+            b.apply_status_filter(my_recipes, registry);
             ui.ctx().request_repaint();
         }
         if !b.editing {

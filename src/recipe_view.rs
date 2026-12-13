@@ -2520,12 +2520,34 @@ impl RecipeView {
         };
 
         let mut affected = vec![target_file];
-        if let Some(pos) = self.my_recipes.iter().position(|e| e.id == entry_id) {
+        let exact_id = entry
+            .remove_filter
+            .as_ref()
+            .and_then(|f| f.exact_id())
+            .map(str::to_owned);
+        let pos = self.my_recipes.iter().position(|e| {
+            e.id == entry_id
+                || exact_id
+                    .as_deref()
+                    .is_some_and(|id| browser::matches_removed_recipe(e, id))
+        });
+        if let Some(pos) = pos {
             let old_file = self.my_recipes[pos].target_file.clone();
             if !affected.contains(&old_file) {
                 affected.push(old_file);
             }
             self.my_recipes[pos] = entry;
+            if let Some(id) = exact_id.as_deref() {
+                let mut idx = 0;
+                self.my_recipes.retain(|e| {
+                    let keep = idx == pos || !browser::matches_removed_recipe(e, id);
+                    if !keep && !affected.contains(&e.target_file) {
+                        affected.push(e.target_file.clone());
+                    }
+                    idx += 1;
+                    keep
+                });
+            }
         } else {
             self.my_recipes.push(entry);
         }
@@ -2534,8 +2556,9 @@ impl RecipeView {
     }
 
     fn remove_game_recipe(&mut self, t: &Text, target_id: String) -> Action {
+        let norm_id = browser::resolved_recipe_id(&target_id, None);
         let filter = RemoveFilter {
-            recipe_id: Some(target_id),
+            recipe_id: Some(norm_id),
             furnace: self.browser.category_id() == Some("minecraft:smelting"),
             ..Default::default()
         };
@@ -2568,12 +2591,34 @@ impl RecipeView {
         };
 
         let mut affected = vec![target_file];
-        if let Some(pos) = self.my_recipes.iter().position(|e| e.id == entry_id) {
+        let exact_id = entry
+            .remove_filter
+            .as_ref()
+            .and_then(|f| f.exact_id())
+            .map(str::to_owned);
+        let pos = self.my_recipes.iter().position(|e| {
+            e.id == entry_id
+                || exact_id
+                    .as_deref()
+                    .is_some_and(|id| browser::matches_removed_recipe(e, id))
+        });
+        if let Some(pos) = pos {
             let old_file = self.my_recipes[pos].target_file.clone();
             if !affected.contains(&old_file) {
                 affected.push(old_file);
             }
             self.my_recipes[pos] = entry;
+            if let Some(id) = exact_id.as_deref() {
+                let mut idx = 0;
+                self.my_recipes.retain(|e| {
+                    let keep = idx == pos || !browser::matches_removed_recipe(e, id);
+                    if !keep && !affected.contains(&e.target_file) {
+                        affected.push(e.target_file.clone());
+                    }
+                    idx += 1;
+                    keep
+                });
+            }
         } else {
             self.my_recipes.push(entry);
         }
@@ -2851,11 +2896,11 @@ impl RecipeView {
     }
 
     fn restore_game_recipe(&mut self, target_id: &str) -> Action {
+        let norm_id = browser::resolved_recipe_id(target_id, None);
         let mut affected = Vec::new();
-        let remove_key = format!("remove:{target_id}");
         self.my_recipes.retain(|e| {
-            let matches = e.kind == CustomRecipeKind::Remove
-                && (e.title == target_id || e.id == target_id || e.id == remove_key);
+            let matches = browser::matches_removed_recipe(e, &norm_id)
+                || browser::matches_removed_recipe(e, target_id);
             if matches && !affected.contains(&e.target_file) {
                 affected.push(e.target_file.clone());
             }
@@ -2968,6 +3013,7 @@ impl RecipeView {
                                                         },
                                                     ),
                                                 )
+                                                .selectable(false)
                                                 .truncate(),
                                             );
                                         });
@@ -2996,7 +3042,8 @@ impl RecipeView {
                                     });
                                 })
                                 .response
-                                .interact(Sense::click());
+                                .interact(Sense::click())
+                                .on_hover_text(format!("{}\n{}", c.title, c.id));
                             if resp.clicked() {
                                 next_cat = Some(idx);
                             }
@@ -3110,7 +3157,7 @@ impl RecipeView {
                                 let q = this.browser.query.trim().to_owned();
                                 if !q.is_empty() {
                                     this.browser.navigate(Some(&q), true);
-                                    this.browser.apply_status_filter(&this.my_recipes);
+                                    this.browser.apply_status_filter(&this.my_recipes, registry);
                                 }
                             }
                             let craft_btn = Button::new(
@@ -3125,7 +3172,7 @@ impl RecipeView {
                                 let q = this.browser.query.trim().to_owned();
                                 if !q.is_empty() {
                                     this.browser.navigate(Some(&q), false);
-                                    this.browser.apply_status_filter(&this.my_recipes);
+                                    this.browser.apply_status_filter(&this.my_recipes, registry);
                                 }
                             }
                         });
@@ -3167,21 +3214,35 @@ impl RecipeView {
                                 });
                             if ui.add(btn).clicked() {
                                 this.browser.status_filter = st;
+                                if st == browser::StatusFilter::Removed {
+                                    this.browser.hide_removed = false;
+                                }
                                 refilter = true;
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .checkbox(&mut this.browser.hide_removed, t.recipe_hide_removed)
-                                .changed()
-                            {
-                                refilter = true;
-                            }
+                            ui.scope(|ui| {
+                                let stroke_color = if dark {
+                                    Color32::from_rgb(112, 124, 146)
+                                } else {
+                                    Color32::from_gray(140)
+                                };
+                                ui.visuals_mut().widgets.inactive.bg_stroke =
+                                    Stroke::new(1.5_f32, stroke_color);
+                                ui.visuals_mut().widgets.hovered.bg_stroke =
+                                    Stroke::new(1.5_f32, crate::design::ACCENT);
+                                if ui
+                                    .checkbox(&mut this.browser.hide_removed, t.recipe_hide_removed)
+                                    .changed()
+                                {
+                                    refilter = true;
+                                }
+                            });
                         });
                     });
 
                     if refilter {
-                        this.browser.apply_status_filter(&this.my_recipes);
+                        this.browser.apply_status_filter(&this.my_recipes, registry);
                     }
                     ui.add_space(8.);
 
@@ -3227,13 +3288,13 @@ impl RecipeView {
                                     !cur_id.is_empty()
                                         && availability.writable
                                         && !availability.busy,
-                                    Button::new(format!("↺  {}", t.recipe_restore))
-                                        .min_size(vec2(0., 32.)),
+                                    Button::new(t.recipe_restore).min_size(vec2(0., 32.)),
                                 )
                                 .clicked()
                             {
                                 action = Some(this.restore_game_recipe(&cur_id));
-                                this.browser.apply_status_filter(&this.my_recipes);
+                                this.browser.apply_status_filter(&this.my_recipes, registry);
+                                ui.ctx().request_repaint();
                             }
                         } else if ui
                             .add_enabled(
@@ -3244,6 +3305,8 @@ impl RecipeView {
                             && let Some(id) = target.clone()
                         {
                             action = Some(this.remove_game_recipe(t, id));
+                            this.browser.apply_status_filter(&this.my_recipes, registry);
+                            ui.ctx().request_repaint();
                         }
 
                         if ui
@@ -3292,9 +3355,7 @@ impl RecipeView {
                             let preview_entry = this.my_recipes.iter().find(|e| {
                                 e.enabled
                                     && !cur_id.is_empty()
-                                    && (e.id == cur_id
-                                        || e.title == cur_id
-                                        || e.id == format!("remove:{cur_id}"))
+                                    && browser::matches_recipe_entry(e, &cur_id)
                             });
                             if let Some(entry) = preview_entry {
                                 let code = format!(
@@ -3398,7 +3459,7 @@ impl RecipeView {
             let uses = matches!(ctx_action, ContextAction::Uses(_));
             let (ContextAction::Uses(id) | ContextAction::ShowRecipes(id)) = ctx_action;
             self.browser.navigate(Some(&id), uses);
-            self.browser.apply_status_filter(&self.my_recipes);
+            self.browser.apply_status_filter(&self.my_recipes, registry);
             ui.ctx().request_repaint();
         }
         visible.extend(items);
@@ -3704,6 +3765,173 @@ mod tests {
             ..Default::default()
         };
         assert!(filter.to_kubejs_fragment().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn three_column_remove_dedup_preview_and_restore_cycle() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let dump_dir = game.join(".modklin/dump");
+        std::fs::create_dir_all(dump_dir.join("recipes"))?;
+        std::fs::write(dump_dir.join("meta.json"), r#"{"viewer":"emi"}"#)?;
+        std::fs::write(
+            dump_dir.join("categories.json"),
+            r#"[{"id":"minecraft:crafting","title":"Crafting","width":116,"height":54}]"#,
+        )?;
+        let r1 = json!({
+            "id": "minecraft:chest",
+            "category_id": "minecraft:crafting",
+            "slots": [
+                {"x":1,"y":1,"width":18,"height":18,"role":"input","kind":"item","entries":["minecraft:oak_planks"]},
+                {"x":95,"y":19,"width":26,"height":26,"role":"output","kind":"item","entries":["minecraft:chest"],"count":4}
+            ]
+        });
+        let r2 = json!({
+            "id": "minecraft:stick",
+            "category_id": "minecraft:crafting",
+            "slots": [
+                {"x":1,"y":1,"width":18,"height":18,"role":"input","kind":"item","entries":["minecraft:oak_planks"]},
+                {"x":95,"y":19,"width":26,"height":26,"role":"output","kind":"item","entries":["minecraft:stick"],"count":4}
+            ]
+        });
+        std::fs::write(
+            dump_dir.join("recipes/all.json"),
+            json!([r1, r2]).to_string(),
+        )?;
+        let data = crate::recipe_dump::load(game).unwrap();
+
+        let mut view = RecipeView::default();
+        view.browser.data = Some(std::sync::Arc::new(data));
+        view.browser.filter(None);
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::design::apply_theme(&ctx, false);
+        let t = Language::Russian.text();
+        let assets = Source {
+            game: game.to_path_buf(),
+            asset_sources: Default::default(),
+            client: None,
+        };
+
+        let text_pos = |output: &FullOutput, needle: &str| -> Option<Pos2> {
+            fn find(shape: &Shape, needle: &str) -> Option<Pos2> {
+                match shape {
+                    Shape::Text(text) if text.galley.text() == needle => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, needle)),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|c| find(&c.shape, needle))
+        };
+        let has_text_containing = |output: &FullOutput, needle: &str| -> bool {
+            fn find(shape: &Shape, needle: &str) -> bool {
+                match shape {
+                    Shape::Text(text) => text.galley.text().contains(needle),
+                    Shape::Vec(shapes) => shapes.iter().any(|s| find(s, needle)),
+                    _ => false,
+                }
+            }
+            output.shapes.iter().any(|c| find(&c.shape, needle))
+        };
+        let render = |view: &mut RecipeView, events: Vec<Event>| -> FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 900.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let _ = view.show_header(ui, t, None, &assets);
+                        let _ = view.show(
+                            ui,
+                            t,
+                            None,
+                            &[],
+                            &assets,
+                            Availability {
+                                kubejs: true,
+                                writable: true,
+                                busy: false,
+                            },
+                            Some("1.21.1"),
+                        );
+                    });
+                },
+            )
+        };
+        let click_at = |view: &mut RecipeView, pos: Pos2| {
+            for pressed in [true, false] {
+                render(
+                    view,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        // 1. Active state before removal
+        let out = render(&mut view, vec![]);
+        let remove_btn_pos = text_pos(&out, t.recipe_remove_from_game).unwrap();
+        assert!(text_pos(&out, t.recipe_restore).is_none());
+        assert!(text_pos(&out, t.recipe_status_removed).is_none());
+        assert!(has_text_containing(&out, t.recipe_not_modified));
+        assert!(text_pos(&out, "4").is_some());
+
+        // 2. Click Remove from game -> status becomes Removed, no duplicates on repeat
+        click_at(&mut view, remove_btn_pos);
+        assert_eq!(view.my_recipes.len(), 1);
+        assert_eq!(
+            browser::entry_status("minecraft:chest", &view.my_recipes),
+            browser::RecipeStatus::Removed
+        );
+        let _ = view.remove_game_recipe(t, "minecraft:chest".into());
+        assert_eq!(view.my_recipes.len(), 1);
+
+        // 3. Re-render shows REMOVED badge, Restore button, and event.remove preview
+        let out_removed = render(&mut view, vec![]);
+        assert!(text_pos(&out_removed, t.recipe_status_removed).is_some());
+        assert!(text_pos(&out_removed, t.recipe_restore).is_some());
+        assert!(text_pos(&out_removed, t.recipe_remove_from_game).is_none());
+        assert!(has_text_containing(
+            &out_removed,
+            r#"event.remove({ id: "minecraft:chest" })"#
+        ));
+
+        // 4. Filter tab "Removed (1)" shows only the removed recipe
+        let rem_tab_label = format!("{} (1)", t.recipe_tab_removed);
+        let rem_tab_pos = text_pos(&out_removed, &rem_tab_label).unwrap();
+        click_at(&mut view, rem_tab_pos);
+        assert_eq!(view.browser.status_filter, browser::StatusFilter::Removed);
+        assert_eq!(view.browser.pages, vec![(0, vec![0])]);
+
+        // 5. Click Restore -> entry removed, status returns to Normal/Active
+        let out_rem_tab = render(&mut view, vec![]);
+        let restore_btn_pos = text_pos(&out_rem_tab, t.recipe_restore).unwrap();
+        click_at(&mut view, restore_btn_pos);
+        assert!(view.my_recipes.is_empty());
+        assert_eq!(
+            browser::entry_status("minecraft:chest", &view.my_recipes),
+            browser::RecipeStatus::Normal
+        );
+
+        let all_tab_pos = text_pos(&out_rem_tab, t.recipe_tab_all).unwrap();
+        click_at(&mut view, all_tab_pos);
+        let out_restored = render(&mut view, vec![]);
+        assert!(text_pos(&out_restored, t.recipe_remove_from_game).is_some());
+        assert!(text_pos(&out_restored, t.recipe_status_removed).is_none());
+        assert!(has_text_containing(&out_restored, t.recipe_not_modified));
         Ok(())
     }
 }
