@@ -46,6 +46,7 @@ fn one<T: From<u8>>() -> T {
 pub struct Dump {
     pub game: std::path::PathBuf,
     pub notes: Vec<String>,
+    #[allow(dead_code)]
     pub viewer: String,
     pub categories: Vec<Category>,
     pub tags: Tags,
