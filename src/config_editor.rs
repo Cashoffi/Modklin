@@ -1360,9 +1360,24 @@ mod tests {
                     let board = position(&output, text.recipe_output).unwrap();
                     let code = position(&output, text.recipe_code).unwrap();
                     let catalog = position(&output, text.recipe_filter_all).unwrap();
+                    let export = position(&output, text.recipe_export_json).unwrap();
+                    let copy = position(&output, text.recipe_copy).unwrap();
+                    let save = position(&output, text.recipe_save).unwrap();
+                    let hand = position(&output, text.recipe_in_hand).unwrap();
+                    let use_id = position(&output, text.recipe_use_id).unwrap();
                     assert!(board.x < catalog.x && code.x < catalog.x);
                     assert!(board.y < code.y && catalog.y < code.y);
                     assert!(catalog.x > size.x * 0.5 && catalog.x < size.x);
+                    assert!(
+                        export.x < copy.x && copy.x < save.x && save.x < catalog.x,
+                        "{size:?}: export {export:?}, copy {copy:?}, save {save:?}, catalog {catalog:?}"
+                    );
+                    assert!(
+                        (export.y - save.y).abs() < 4.,
+                        "{size:?}: export {export:?}, copy {copy:?}, save {save:?}"
+                    );
+                    assert!(save.y > size.y - 85. && save.y < size.y);
+                    assert!(hand.x < use_id.x && (hand.y - use_id.y).abs() < 10.);
                 }
                 let machine_button = position(&output, text.recipe_machine).unwrap();
                 assert!(machine_button.x > 0. && machine_button.x < size.x);
