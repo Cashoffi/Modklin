@@ -45,7 +45,7 @@ pub(super) struct Browser {
     pub data: Option<Arc<Dump>>,
     pub active: bool,
     pub editing: bool,
-    original_json: Option<String>,
+    pub(super) original_json: Option<String>,
     pub patch_failed: bool,
     creation: Option<Creation>,
     pub uses: Option<bool>,
@@ -54,9 +54,9 @@ pub(super) struct Browser {
     pub category: usize,
     pub page: usize,
     offset: usize,
-    slots: Vec<Slot>,
-    selected: Option<usize>,
-    current: Option<(usize, usize)>,
+    pub(super) slots: Vec<Slot>,
+    pub(super) selected: Option<usize>,
+    pub(super) current: Option<(usize, usize)>,
     backgrounds: HashMap<String, Option<TextureHandle>>,
     loading: Option<Receiver<Icons>>,
     pub query: String,
@@ -100,6 +100,7 @@ impl Browser {
         self.editing = true;
     }
 
+    #[allow(dead_code)]
     pub fn search_templates(&mut self) {
         let current = self.current;
         self.filter(None);
@@ -492,73 +493,6 @@ impl RecipeView {
         b.category = b.category.min(b.pages.len().saturating_sub(1));
         let mut nav: Option<(String, bool)> = None;
         let width = ui.available_width();
-        if b.editing {
-            let tab_w = 34.;
-            let count = ((width - 48.) / tab_w).floor().max(1.) as usize;
-            let len = b.pages.len();
-            b.offset = b.offset.min(len.saturating_sub(count));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                if len > count
-                    && ui
-                        .add_enabled(b.offset > 0, Button::new("‹").min_size(vec2(20., 30.)))
-                        .clicked()
-                {
-                    b.offset = b.offset.saturating_sub(1);
-                }
-                for i in b.offset..(b.offset + count).min(len) {
-                    let cat = &d.categories[b.pages[i].0];
-                    let active = i == b.category;
-                    let sense = if b.creating() {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    };
-                    let (rect, resp) = ui.allocate_exact_size(vec2(30., 30.), sense);
-                    resp.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, b.creating(), &cat.id)
-                    });
-                    if ui.is_rect_visible(rect) {
-                        let fill = if active {
-                            crate::design::BG_CARD
-                        } else if b.creating() && resp.hovered() {
-                            ui.visuals().widgets.hovered.bg_fill
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let stroke = if active {
-                            Stroke::new(1.5_f32, ui.visuals().selection.stroke.color)
-                        } else {
-                            Stroke::new(1.0_f32, crate::design::BORDER_DARK)
-                        };
-                        ui.painter()
-                            .rect(rect, 5., fill, stroke, StrokeKind::Inside);
-                        paint(
-                            ui,
-                            rect.shrink(5.),
-                            category_icon_id(cat),
-                            &self.textures,
-                            visible,
-                        );
-                    }
-                    if resp.on_hover_text(&cat.title).clicked() && b.creating() {
-                        b.category = i;
-                        b.page = 0;
-                    }
-                }
-                if len > count
-                    && ui
-                        .add_enabled(
-                            b.offset + count < len,
-                            Button::new("›").min_size(vec2(20., 30.)),
-                        )
-                        .clicked()
-                {
-                    b.offset += 1;
-                }
-            });
-            ui.add_space(4.);
-        }
         b.category = b.category.min(b.pages.len().saturating_sub(1));
         let (ci, pages) = &b.pages[b.category];
         b.page = b.page.min(pages.len().saturating_sub(1));
@@ -582,6 +516,7 @@ impl RecipeView {
         };
 
         let mut next_page = b.page;
+        let mut clear_requested = false;
         Frame::new()
             .fill(card_bg)
             .stroke(card_border)
@@ -589,7 +524,7 @@ impl RecipeView {
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width((width - 26.).max(160.));
-                // Card Header: Station icon + Title + Status badge | Pagination < 1 / N >
+                // Card Header: Station icon + Title + Mode/Status badge | Pagination or Clear button
                 ui.horizontal(|ui| {
                     let icon_id = category_icon_id(c);
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
@@ -600,8 +535,20 @@ impl RecipeView {
                             .strong()
                             .color(ui.visuals().strong_text_color()),
                     );
-                    if !b.creating() && status != RecipeStatus::Normal {
-                        let (label, bg, fg) = match status {
+                    let badge = if b.creating() {
+                        Some((
+                            t.recipe_badge_new_recipe,
+                            Color32::from_rgb(40, 92, 58),
+                            Color32::from_rgb(190, 245, 205),
+                        ))
+                    } else if b.editing {
+                        Some((
+                            t.recipe_badge_editing,
+                            Color32::from_rgb(56, 74, 130),
+                            Color32::from_rgb(210, 226, 255),
+                        ))
+                    } else if status != RecipeStatus::Normal {
+                        Some(match status {
                             RecipeStatus::Removed => (
                                 t.recipe_status_removed,
                                 Color32::from_rgb(138, 42, 46),
@@ -620,7 +567,11 @@ impl RecipeView {
                             RecipeStatus::Normal => {
                                 ("", Color32::TRANSPARENT, Color32::TRANSPARENT)
                             }
-                        };
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((label, bg, fg)) = badge {
                         Frame::new()
                             .fill(bg)
                             .corner_radius(4)
@@ -630,23 +581,34 @@ impl RecipeView {
                             });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_step = (!b.editing || b.creating()) && page_count > 1;
-                        if ui
-                            .add_enabled(can_step, Button::new("›").min_size(vec2(26., 24.)))
-                            .clicked()
+                        if !b.editing {
+                            let can_step = page_count > 1;
+                            if ui
+                                .add_enabled(can_step, Button::new("›").min_size(vec2(26., 24.)))
+                                .clicked()
+                            {
+                                next_page = (b.page + 1) % page_count;
+                            }
+                            ui.label(
+                                RichText::new(format!("{} / {page_count}", b.page + 1))
+                                    .size(12.)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            if ui
+                                .add_enabled(can_step, Button::new("‹").min_size(vec2(26., 24.)))
+                                .clicked()
+                            {
+                                next_page = (b.page + page_count - 1) % page_count;
+                            }
+                        } else if b.creating()
+                            && ui
+                                .add(
+                                    Button::new(RichText::new(t.recipe_clear).size(12.))
+                                        .min_size(vec2(0., 24.)),
+                                )
+                                .clicked()
                         {
-                            next_page = (b.page + 1) % page_count;
-                        }
-                        ui.label(
-                            RichText::new(format!("{} / {page_count}", b.page + 1))
-                                .size(12.)
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                        if ui
-                            .add_enabled(can_step, Button::new("‹").min_size(vec2(26., 24.)))
-                            .clicked()
-                        {
-                            next_page = (b.page + page_count - 1) % page_count;
+                            clear_requested = true;
                         }
                     });
                 });
@@ -961,32 +923,6 @@ impl RecipeView {
                                 }
                             });
                         }
-                        if let Some(i) = b.selected {
-                            let s = &mut b.slots[i];
-                            if self.draft.kind == Kind::Custom && s.role != "catalyst" {
-                                ui.horizontal(|ui| {
-                                    ui.label(t.recipe_count);
-                                    changed |= ui
-                                        .add(DragValue::new(&mut s.count).range(1..=1000000))
-                                        .changed();
-                                    if s.output() {
-                                        ui.label(t.recipe_chance);
-                                        let mut percent = s.chance * 100.;
-                                        if ui
-                                            .add(
-                                                DragValue::new(&mut percent)
-                                                    .range(0.0..=100.)
-                                                    .suffix("%"),
-                                            )
-                                            .changed()
-                                        {
-                                            s.chance = percent / 100.;
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                            }
-                        }
                         if changed && let Some(raw) = &b.original_json {
                             if let Some(json) = recipe_dump::patch_original(raw, &r.slots, &b.slots)
                             {
@@ -1022,7 +958,13 @@ impl RecipeView {
                 ui.add_space(8.);
 
                 // Card Footer: ID strip + copy button + grouped warning
-                let caption = if b.creating() { &c.id } else { &resolved_id };
+                let caption = if b.creating() {
+                    &c.id
+                } else if b.editing && !self.draft.id.is_empty() {
+                    &self.draft.id
+                } else {
+                    &resolved_id
+                };
                 let strip_bg = if status == RecipeStatus::Removed && !b.creating() {
                     Color32::from_rgb(48, 22, 26)
                 } else if dark {
@@ -1066,50 +1008,79 @@ impl RecipeView {
                 }
             });
 
+        if clear_requested {
+            self.clear_create_grid();
+            ui.ctx().request_repaint();
+            return;
+        }
         b.page = next_page;
         if let Some((id, uses)) = nav {
             b.navigate(Some(&id), uses);
             b.apply_status_filter(my_recipes, registry);
             ui.ctx().request_repaint();
         }
-        if !b.editing {
-            return;
+    }
+
+    pub(super) fn clear_create_grid(&mut self) {
+        if let Some(key) = self.browser.current
+            && let Some(creation) = &mut self.browser.creation
+        {
+            creation.drafts.remove(&key);
         }
-        ui.add_space(6.);
-        ui.horizontal_wrapped(|ui| {
-            if let Some(raw) = &b.original_json {
-                if ui.button(t.config_discard).clicked()
-                    && let Some((ci, ri)) = b.current
-                {
-                    b.slots = d.categories[ci].recipes[ri].slots.clone();
-                    self.draft.custom = raw.clone();
-                    self.draft.output = b
-                        .slots
-                        .iter()
-                        .find(|s| s.output())
-                        .and_then(|s| s.entries.first())
-                        .cloned();
-                    b.patch_failed = false;
-                    b.selected = None;
-                    b.pick = None;
-                }
-            } else if b.creating()
-                || self.template_origin.is_none() && self.draft.kind == Kind::Custom
-            {
-                ui.weak(t.recipe_inferred);
+        self.browser.clear_template();
+        self.editing_entry_id = None;
+        let kind = self.draft.kind;
+        self.draft = Draft {
+            kind,
+            ticks: kind.default_ticks(),
+            ..Draft::default()
+        };
+        self.held = None;
+        self.choose_machine = true;
+        self.template_origin = None;
+        self.show_json = false;
+        self.copied = false;
+    }
+
+    pub(super) fn sync_browser_slots(&mut self) {
+        let Some(d) = self.browser.data.clone() else {
+            return;
+        };
+        let Some((ci, ri)) = self.browser.current else {
+            return;
+        };
+        let c = &d.categories[ci];
+        let r = &c.recipes[ri];
+        let b = &mut self.browser;
+        if let Some(raw) = &b.original_json {
+            if let Some(json) = recipe_dump::patch_original(raw, &r.slots, &b.slots) {
+                self.draft.custom = json;
+                self.draft.output = b
+                    .slots
+                    .iter()
+                    .find(|s| s.output())
+                    .and_then(|s| s.entries.first())
+                    .cloned();
+                b.patch_failed = false;
+            } else {
+                b.patch_failed = true;
             }
-            if self.draft.kind == Kind::Custom {
-                ui.toggle_value(&mut self.show_json, t.recipe_json);
+        } else {
+            let modern = self.profile.format == crate::mc_version_profile::Format::Components;
+            let build = if b.creating() {
+                recipe_dump::new_draft
+            } else {
+                recipe_dump::draft
+            };
+            let mut draft = build(&c.id, &b.slots, modern);
+            draft.id = self.draft.id.clone();
+            draft.replaces = self.draft.replaces;
+            if draft.replaces && self.draft.kind != Kind::Custom {
+                draft.kind = self.draft.kind;
             }
-        });
-        if self.show_json && self.draft.kind == Kind::Custom {
-            ui.weak(t.recipe_json_rebuild);
-            ui.add(
-                TextEdit::multiline(&mut self.draft.custom)
-                    .code_editor()
-                    .desired_rows(6)
-                    .desired_width(ui.available_width()),
-            );
+            draft.ticks = self.draft.ticks;
+            draft.experience = self.draft.experience;
+            self.draft = draft;
         }
     }
 }
