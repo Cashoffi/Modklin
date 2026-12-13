@@ -22,6 +22,8 @@ mod loot_table_view;
 mod loot_tables;
 mod maven;
 mod neoforge;
+mod patchouli;
+mod patchouli_view;
 mod prism;
 mod project;
 mod recipe_assets;

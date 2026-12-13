@@ -5,6 +5,7 @@ use crate::{
     item_properties_view::{self, ItemPropertiesView},
     locale::Text,
     loot_table_view::{self, LootTableView},
+    patchouli_view::{self, PatchouliView},
     project::Project,
     registry::Registry,
     starter_kit_view::{self, StarterKitView},
@@ -46,6 +47,8 @@ pub struct GameplayView {
     rules: WorldRulesView,
     starter_kit_open: bool,
     starter_kit: StarterKitView,
+    patchouli_open: bool,
+    patchouli: PatchouliView,
 }
 
 impl GameplayView {
@@ -62,6 +65,7 @@ impl GameplayView {
         self.worldgen.invalidate();
         self.rules.invalidate();
         self.starter_kit.invalidate();
+        self.patchouli.invalidate();
     }
 
     fn poll(&mut self) {
@@ -280,6 +284,19 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.patchouli_open {
+            match self
+                .patchouli
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(patchouli_view::Action::Close) => self.patchouli_open = false,
+                Some(patchouli_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(patchouli_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -429,6 +446,9 @@ impl GameplayView {
                 self.selected = None;
             } else if feature == Feature::StarterKit {
                 self.starter_kit_open = true;
+                self.selected = None;
+            } else if feature == Feature::PatchouliBooks {
+                self.patchouli_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };
