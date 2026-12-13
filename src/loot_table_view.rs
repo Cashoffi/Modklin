@@ -576,9 +576,9 @@ impl LootTableView {
                         .map(|e| e.display_name(t.russian))
                         .filter(|name| *name != id && *name != display);
                     let title = match loc_name {
-                        Some(name) if edited => format!("● {name}"),
+                        Some(name) if edited => format!("* {name}"),
                         Some(name) => name.to_owned(),
-                        None if edited => format!("● {display}"),
+                        None if edited => format!("* {display}"),
                         None => display.to_owned(),
                     };
                     let subtitle = match entry {

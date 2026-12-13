@@ -352,7 +352,7 @@ impl ConfigEditor {
                     for (index, editor) in self.tabs.iter().enumerate() {
                         let name = editor.path.rsplit('/').next().unwrap_or(&editor.path);
                         let label = if editor.dirty() {
-                            format!("• {name}")
+                            format!("* {name}")
                         } else {
                             name.into()
                         };

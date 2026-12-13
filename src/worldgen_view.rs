@@ -797,7 +797,9 @@ impl WorldgenView {
                 for feat in &self.config.removed_ores {
                     ui.horizontal(|ui| {
                         ui.weak(format!("× {feat}"));
-                        if ui.small_button("↶").clicked() {
+                        if crate::design::small_icon_button(ui, true, crate::design::paint_undo)
+                            .clicked()
+                        {
                             restore_feat = Some(feat.clone());
                         }
                     });
@@ -1246,24 +1248,32 @@ fn ore_list_row(
         ui.id().with(("ore_rm", feature_id)),
         Sense::click(),
     );
-    for (r, glyph, hovered) in [
-        (edit_rect, "✎", edit_resp.hovered()),
-        (rm_rect, if removed { "↶" } else { "×" }, rm_resp.hovered()),
-    ] {
-        if hovered {
-            painter.rect_filled(r, 4, ui.visuals().widgets.hovered.weak_bg_fill);
-        }
-        painter.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            glyph,
-            FontId::proportional(13.),
-            if removed && glyph == "↶" {
+    for (r, paint_fn, hovered, color) in [
+        (
+            edit_rect,
+            crate::design::paint_pencil as fn(&Painter, Rect, Color32),
+            edit_resp.hovered(),
+            ui.visuals().weak_text_color(),
+        ),
+        (
+            rm_rect,
+            if removed {
+                crate::design::paint_undo as fn(&Painter, Rect, Color32)
+            } else {
+                crate::design::paint_clear as fn(&Painter, Rect, Color32)
+            },
+            rm_resp.hovered(),
+            if removed {
                 design::ACCENT
             } else {
                 ui.visuals().weak_text_color()
             },
-        );
+        ),
+    ] {
+        if hovered {
+            painter.rect_filled(r, 4, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        paint_fn(&painter, r.shrink(3.), color);
     }
     (edit_resp.clicked(), rm_resp.clicked())
 }

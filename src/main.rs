@@ -370,6 +370,9 @@ impl Modklin {
                     egui::TextEdit::singleline(&mut self.home_query)
                         .hint_text(text.home_search_projects),
                 );
+                let (search_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
+                design::paint_search(ui.painter(), search_rect, ui.visuals().weak_text_color());
             });
         });
 
@@ -435,64 +438,76 @@ impl Modklin {
                     let mut open_prism = false;
                     let mut open_mrpack = false;
 
-                    let draw_card =
-                        |ui: &mut egui::Ui, icon: &str, title: &str, desc: &str, w: f32| -> bool {
-                            let resp = egui::Frame::new()
-                                .fill(inner_card_bg)
-                                .stroke(border)
-                                .corner_radius(8)
-                                .inner_margin(egui::Margin::symmetric(16, 14))
-                                .show(ui, |ui| {
-                                    ui.set_width((w - 34.0).max(120.0));
-                                    ui.horizontal(|ui| {
-                                        egui::Frame::new()
-                                            .fill(if dark {
-                                                egui::Color32::from_rgb(34, 39, 50)
-                                            } else {
-                                                egui::Color32::from_gray(235)
-                                            })
-                                            .corner_radius(8)
-                                            .inner_margin(egui::Margin::same(10))
-                                            .show(ui, |ui| {
-                                                ui.label(egui::RichText::new(icon).size(18.0));
-                                            });
-                                        ui.add_space(8.0);
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(title)
-                                                    .size(14.0)
-                                                    .strong()
-                                                    .color(ui.visuals().strong_text_color()),
+                    let draw_card = |ui: &mut egui::Ui,
+                                     paint_icon: fn(&egui::Painter, egui::Rect, egui::Color32),
+                                     title: &str,
+                                     desc: &str,
+                                     w: f32|
+                     -> bool {
+                        let resp = egui::Frame::new()
+                            .fill(inner_card_bg)
+                            .stroke(border)
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.set_width((w - 34.0).max(120.0));
+                                ui.horizontal(|ui| {
+                                    egui::Frame::new()
+                                        .fill(if dark {
+                                            egui::Color32::from_rgb(34, 39, 50)
+                                        } else {
+                                            egui::Color32::from_gray(235)
+                                        })
+                                        .corner_radius(8)
+                                        .inner_margin(egui::Margin::same(10))
+                                        .show(ui, |ui| {
+                                            let (icon_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(20., 20.),
+                                                egui::Sense::hover(),
                                             );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(desc)
-                                                        .size(12.0)
-                                                        .color(ui.visuals().weak_text_color()),
-                                                )
-                                                .wrap(),
+                                            paint_icon(
+                                                ui.painter(),
+                                                icon_rect,
+                                                ui.visuals().strong_text_color(),
                                             );
                                         });
+                                    ui.add_space(8.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(title)
+                                                .size(14.0)
+                                                .strong()
+                                                .color(ui.visuals().strong_text_color()),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(desc)
+                                                    .size(12.0)
+                                                    .color(ui.visuals().weak_text_color()),
+                                            )
+                                            .wrap(),
+                                        );
                                     });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_stroke(
-                                    resp.rect,
-                                    8,
-                                    egui::Stroke::new(1.2_f32, design::ACCENT),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            resp.clicked()
-                        };
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_stroke(
+                                resp.rect,
+                                8,
+                                egui::Stroke::new(1.2_f32, design::ACCENT),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        resp.clicked()
+                    };
 
                     if two_cols {
                         ui.horizontal(|ui| {
                             open_prism = draw_card(
                                 ui,
-                                "📁",
+                                design::paint_folder,
                                 text.home_open_prism,
                                 text.home_open_prism_desc,
                                 col_w,
@@ -500,7 +515,7 @@ impl Modklin {
                             ui.add_space(14.0);
                             open_mrpack = draw_card(
                                 ui,
-                                "🍃",
+                                design::paint_archive,
                                 text.home_import_mrpack,
                                 text.home_import_mrpack_desc,
                                 col_w,
@@ -509,7 +524,7 @@ impl Modklin {
                     } else {
                         open_prism = draw_card(
                             ui,
-                            "📁",
+                            design::paint_folder,
                             text.home_open_prism,
                             text.home_open_prism_desc,
                             col_w,
@@ -517,7 +532,7 @@ impl Modklin {
                         ui.add_space(10.0);
                         open_mrpack = draw_card(
                             ui,
-                            "🍃",
+                            design::paint_archive,
                             text.home_import_mrpack,
                             text.home_import_mrpack_desc,
                             col_w,
@@ -568,11 +583,24 @@ impl Modklin {
                     6.0,
                     4.0,
                 ));
-                ui.painter().text(
-                    drop_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("⬆  {}", text.home_drop_hint),
+                let hint_galley = ui.painter().layout_no_wrap(
+                    text.home_drop_hint.to_owned(),
                     egui::FontId::proportional(12.5),
+                    ui.visuals().weak_text_color(),
+                );
+                let total_w = 18.0 + hint_galley.size().x;
+                let start_x = drop_rect.center().x - total_w * 0.5;
+                let upload_rect = egui::Rect::from_center_size(
+                    egui::pos2(start_x + 7.0, drop_rect.center().y),
+                    egui::vec2(14.0, 14.0),
+                );
+                design::paint_upload(ui.painter(), upload_rect, ui.visuals().weak_text_color());
+                ui.painter().galley(
+                    egui::pos2(
+                        start_x + 18.0,
+                        drop_rect.center().y - hint_galley.size().y * 0.5,
+                    ),
+                    hint_galley,
                     ui.visuals().weak_text_color(),
                 );
                 if can_open
@@ -627,8 +655,11 @@ impl Modklin {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let (bolt_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14., 14.), egui::Sense::hover());
+                    design::paint_bolt(ui.painter(), bolt_rect, design::ACCENT);
                     ui.label(
-                        egui::RichText::new(format!("⚡  {}", text.home_banner_note))
+                        egui::RichText::new(text.home_banner_note)
                             .size(12.0)
                             .color(ui.visuals().weak_text_color()),
                     );

@@ -348,20 +348,24 @@ pub fn show_recent(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let trash_btn = egui::Button::new("🗑").min_size(vec2(30., 30.));
-                                    if ui
-                                        .add(trash_btn)
-                                        .on_hover_text(text.home_remove_recent)
-                                        .clicked()
-                                    {
+                                    let trash_resp = design::icon_box(
+                                        ui,
+                                        vec2(30., 30.),
+                                        true,
+                                        false,
+                                        design::paint_trash,
+                                    );
+                                    if trash_resp.on_hover_text(text.home_remove_recent).clicked() {
                                         action = Some(Action::Forget(index));
                                     }
-                                    let folder_btn =
-                                        egui::Button::new("📁").min_size(vec2(30., 30.));
-                                    if ui
-                                        .add(folder_btn)
-                                        .on_hover_text(text.home_open_explorer)
-                                        .clicked()
+                                    let folder_resp = design::icon_box(
+                                        ui,
+                                        vec2(30., 30.),
+                                        true,
+                                        false,
+                                        design::paint_folder,
+                                    );
+                                    if folder_resp.on_hover_text(text.home_open_explorer).clicked()
                                     {
                                         action = Some(Action::Reveal(entry.source.clone()));
                                     }

@@ -172,7 +172,7 @@ fn load_at(game: &Path) -> Result<Dump, String> {
     }
     if !categories.iter().any(|c| !c.recipes.is_empty()) {
         return Err(format!(
-            "{} — recipes ↔ categories.json = 0",
+            "{} — recipes <-> categories.json = 0",
             root.display()
         ));
     }

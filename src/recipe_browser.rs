@@ -621,9 +621,14 @@ impl RecipeView {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if !b.editing {
                             let can_step = page_count > 1;
-                            if ui
-                                .add_enabled(can_step, Button::new("›").min_size(vec2(26., 24.)))
-                                .clicked()
+                            if crate::design::icon_box(
+                                ui,
+                                vec2(26., 24.),
+                                can_step,
+                                false,
+                                |p, r, c| crate::design::paint_chevron(p, r, true, c),
+                            )
+                            .clicked()
                             {
                                 next_page = (b.page + 1) % page_count;
                             }
@@ -632,9 +637,14 @@ impl RecipeView {
                                     .size(12.)
                                     .color(ui.visuals().weak_text_color()),
                             );
-                            if ui
-                                .add_enabled(can_step, Button::new("‹").min_size(vec2(26., 24.)))
-                                .clicked()
+                            if crate::design::icon_box(
+                                ui,
+                                vec2(26., 24.),
+                                can_step,
+                                false,
+                                |p, r, c| crate::design::paint_chevron(p, r, false, c),
+                            )
+                            .clicked()
                             {
                                 next_page = (b.page + page_count - 1) % page_count;
                             }
@@ -1065,7 +1075,14 @@ impl RecipeView {
                                 ui.add(Label::new(rt).truncate()).on_hover_text(caption);
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("📋").on_hover_text(t.recipe_copy).clicked() {
+                                if crate::design::small_icon_button(
+                                    ui,
+                                    true,
+                                    crate::design::paint_copy,
+                                )
+                                .on_hover_text(t.recipe_copy)
+                                .clicked()
+                                {
                                     ui.ctx().copy_text(caption.clone());
                                 }
                             });

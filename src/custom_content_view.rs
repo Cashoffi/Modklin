@@ -712,19 +712,44 @@ impl CustomContentView {
         let mut tex_changed = false;
         let current_size = self.entries[idx].texture.size;
         ui.horizontal(|ui| {
-            for (tool, glyph, tip) in [
-                (DrawTool::Pencil, "✎", t.cc_tool_pencil),
-                (DrawTool::Eraser, "⌫", t.cc_tool_eraser),
-                (DrawTool::Fill, "▨", t.cc_tool_fill),
-                (DrawTool::Eyedropper, "⌖", t.cc_tool_eyedropper),
+            for (tool, paint_fn, tip) in [
+                (
+                    DrawTool::Pencil,
+                    crate::design::paint_pencil as fn(&Painter, Rect, Color32),
+                    t.cc_tool_pencil,
+                ),
+                (
+                    DrawTool::Eraser,
+                    crate::design::paint_eraser as fn(&Painter, Rect, Color32),
+                    t.cc_tool_eraser,
+                ),
+                (
+                    DrawTool::Fill,
+                    crate::design::paint_bucket as fn(&Painter, Rect, Color32),
+                    t.cc_tool_fill,
+                ),
+                (
+                    DrawTool::Eyedropper,
+                    crate::design::paint_pipette as fn(&Painter, Rect, Color32),
+                    t.cc_tool_eyedropper,
+                ),
             ] {
-                ui.selectable_value(&mut self.tool, tool, glyph)
-                    .on_hover_text(tip);
+                if crate::design::icon_box(ui, vec2(26., 24.), true, self.tool == tool, paint_fn)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.tool = tool;
+                }
             }
-            if ui
-                .add_enabled(!self.undo_stack.is_empty(), Button::new("↶"))
-                .on_hover_text(t.cc_tool_undo)
-                .clicked()
+            if crate::design::icon_box(
+                ui,
+                vec2(26., 24.),
+                !self.undo_stack.is_empty(),
+                false,
+                crate::design::paint_undo,
+            )
+            .on_hover_text(t.cc_tool_undo)
+            .clicked()
                 && let Some(prev) = self.undo_stack.pop()
             {
                 self.entries[idx].texture = prev;

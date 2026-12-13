@@ -337,7 +337,8 @@ impl PatchouliView {
     fn show_empty_state(&mut self, ui: &mut Ui, t: &Text) {
         ui.add_space(40.);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("📖").size(24.));
+            let (book_rect, _) = ui.allocate_exact_size(vec2(28., 28.), Sense::hover());
+            crate::design::paint_book(ui.painter(), book_rect, ui.visuals().weak_text_color());
             ui.add_space(6.);
             ui.strong(RichText::new(t.pb_empty_title).size(14.5));
             ui.add_space(4.);
@@ -508,14 +509,13 @@ impl PatchouliView {
             .max_height(tree_h)
             .show(ui, |ui| {
                 let settings_active = self.selection == Selection::BookSettings;
-                let settings_btn =
-                    Button::new(RichText::new(format!("⚙ {}", t.pb_book_settings)).size(12.5))
-                        .fill(if settings_active {
-                            ui.visuals().faint_bg_color
-                        } else {
-                            Color32::TRANSPARENT
-                        })
-                        .min_size(vec2(ui.available_width(), 28.));
+                let settings_btn = Button::new(RichText::new(t.pb_book_settings).size(12.5))
+                    .fill(if settings_active {
+                        ui.visuals().faint_bg_color
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .min_size(vec2(ui.available_width(), 28.));
                 if ui.add(settings_btn).clicked() {
                     self.selection = Selection::BookSettings;
                     self.pick_target = None;
@@ -781,15 +781,20 @@ impl PatchouliView {
             });
         ui.add_space(10.);
 
-        let toggle_txt = if self.show_json {
-            format!("▼ {}", t.pb_full_json)
-        } else {
-            format!("▶ {}", t.pb_full_json)
-        };
-        if ui
-            .add(Button::new(toggle_txt).fill(Color32::TRANSPARENT))
-            .clicked()
-        {
+        let toggle_resp = ui
+            .horizontal(|ui| {
+                let (cr, _) = ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                crate::design::paint_chevron_down(
+                    ui.painter(),
+                    cr,
+                    self.show_json,
+                    ui.visuals().weak_text_color(),
+                );
+                ui.label(RichText::new(t.pb_full_json).size(12.5));
+            })
+            .response
+            .interact(Sense::click());
+        if toggle_resp.clicked() {
             self.show_json = !self.show_json;
         }
         if self.show_json {
@@ -805,9 +810,7 @@ impl PatchouliView {
 
         ui.add_space(10.);
         if ui
-            .button(
-                RichText::new(format!("🗑 {}", t.pb_delete_book)).color(ui.visuals().error_fg_color),
-            )
+            .button(RichText::new(t.pb_delete_book).color(ui.visuals().error_fg_color))
             .clicked()
         {
             delete_book = true;
@@ -889,10 +892,7 @@ impl PatchouliView {
                     add_entry = true;
                 }
                 if ui
-                    .button(
-                        RichText::new(format!("🗑 {}", t.pb_delete_category))
-                            .color(ui.visuals().error_fg_color),
-                    )
+                    .button(RichText::new(t.pb_delete_category).color(ui.visuals().error_fg_color))
                     .clicked()
                 {
                     delete_cat = true;
@@ -1121,10 +1121,7 @@ impl PatchouliView {
 
             ui.add_space(8.);
             if ui
-                .button(
-                    RichText::new(format!("🗑 {}", t.pb_delete_entry))
-                        .color(ui.visuals().error_fg_color),
-                )
+                .button(RichText::new(t.pb_delete_entry).color(ui.visuals().error_fg_color))
                 .clicked()
             {
                 delete_entry = true;

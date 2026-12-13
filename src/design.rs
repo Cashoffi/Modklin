@@ -176,27 +176,8 @@ pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str)
         FontId::proportional(10.5),
         sub_color,
     );
-    // Tiny lock icon on the right
-    let lock_origin = pos2(r.right() - 18., r.center().y - 5.);
-    let lock_stroke = Stroke::new(1.1_f32, sub_color);
-    ui.painter().rect_stroke(
-        Rect::from_min_size(lock_origin + vec2(0., 4.), vec2(8., 6.)),
-        1,
-        lock_stroke,
-        StrokeKind::Inside,
-    );
-    ui.painter().line_segment(
-        [lock_origin + vec2(2., 4.), lock_origin + vec2(2., 1.)],
-        lock_stroke,
-    );
-    ui.painter().line_segment(
-        [lock_origin + vec2(2., 1.), lock_origin + vec2(6., 1.)],
-        lock_stroke,
-    );
-    ui.painter().line_segment(
-        [lock_origin + vec2(6., 1.), lock_origin + vec2(6., 4.)],
-        lock_stroke,
-    );
+    let lock_rect = Rect::from_min_size(pos2(r.right() - 20., r.center().y - 6.), vec2(12., 12.));
+    paint_lock(ui.painter(), lock_rect, sub_color);
 }
 
 fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
@@ -319,4 +300,499 @@ pub fn status_bar(context: &Context, project: Option<&crate::Project>, text: &cr
                 ui.add(Label::new(RichText::new(line).size(11.).weak()).truncate());
             });
         });
+}
+
+fn square_in(rect: Rect) -> (Pos2, f32) {
+    let side = rect.width().min(rect.height());
+    let c = rect.center();
+    (pos2(c.x - side * 0.5, c.y - side * 0.5), side)
+}
+
+pub fn paint_lock(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 12.;
+    let stroke = Stroke::new(1.2_f32, color);
+    p.rect_stroke(
+        Rect::from_min_size(o + vec2(2. * u, 5. * u), vec2(8. * u, 6. * u)),
+        1.5,
+        stroke,
+        StrokeKind::Inside,
+    );
+    p.line_segment(
+        [o + vec2(4. * u, 5. * u), o + vec2(4. * u, 2.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(4. * u, 2.5 * u), o + vec2(8. * u, 2.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(8. * u, 2.5 * u), o + vec2(8. * u, 5. * u)],
+        stroke,
+    );
+}
+
+pub fn paint_search(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.4_f32, color);
+    p.circle_stroke(o + vec2(6.8 * u, 6.8 * u), 4.3 * u, stroke);
+    p.line_segment(
+        [o + vec2(10.0 * u, 10.0 * u), o + vec2(13.8 * u, 13.8 * u)],
+        stroke,
+    );
+}
+
+pub fn paint_clear(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 14.;
+    let stroke = Stroke::new(1.4_f32, color);
+    p.line_segment(
+        [o + vec2(3.5 * u, 3.5 * u), o + vec2(10.5 * u, 10.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(10.5 * u, 3.5 * u), o + vec2(3.5 * u, 10.5 * u)],
+        stroke,
+    );
+}
+
+pub fn paint_chevron(p: &Painter, rect: Rect, right: bool, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 14.;
+    let stroke = Stroke::new(1.5_f32, color);
+    if right {
+        p.line_segment([o + vec2(5. * u, 3. * u), o + vec2(9. * u, 7. * u)], stroke);
+        p.line_segment(
+            [o + vec2(9. * u, 7. * u), o + vec2(5. * u, 11. * u)],
+            stroke,
+        );
+    } else {
+        p.line_segment([o + vec2(9. * u, 3. * u), o + vec2(5. * u, 7. * u)], stroke);
+        p.line_segment(
+            [o + vec2(5. * u, 7. * u), o + vec2(9. * u, 11. * u)],
+            stroke,
+        );
+    }
+}
+
+pub fn paint_chevron_down(p: &Painter, rect: Rect, down: bool, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 14.;
+    let stroke = Stroke::new(1.4_f32, color);
+    if down {
+        p.line_segment([o + vec2(3. * u, 5. * u), o + vec2(7. * u, 9. * u)], stroke);
+        p.line_segment(
+            [o + vec2(7. * u, 9. * u), o + vec2(11. * u, 5. * u)],
+            stroke,
+        );
+    } else {
+        paint_chevron(p, rect, true, color);
+    }
+}
+
+pub fn paint_copy(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.3_f32, color);
+    p.rect_stroke(
+        Rect::from_min_max(o + vec2(5.5 * u, 2.5 * u), o + vec2(13.5 * u, 11.5 * u)),
+        1.5,
+        stroke,
+        StrokeKind::Inside,
+    );
+    p.line_segment(
+        [o + vec2(5.5 * u, 5.5 * u), o + vec2(2.5 * u, 5.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(2.5 * u, 5.5 * u), o + vec2(2.5 * u, 13.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(2.5 * u, 13.5 * u), o + vec2(10.5 * u, 13.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(10.5 * u, 13.5 * u), o + vec2(10.5 * u, 11.5 * u)],
+        stroke,
+    );
+}
+
+pub fn paint_folder(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.4_f32, color);
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(2. * u, 3. * u),
+            o + vec2(6.5 * u, 3. * u),
+            o + vec2(8. * u, 5. * u),
+            o + vec2(14. * u, 5. * u),
+            o + vec2(14. * u, 13. * u),
+            o + vec2(2. * u, 13. * u),
+        ],
+        stroke,
+    ));
+    p.line_segment(
+        [o + vec2(2. * u, 7.5 * u), o + vec2(14. * u, 7.5 * u)],
+        stroke,
+    );
+}
+
+pub fn paint_trash(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.3_f32, color);
+    p.line_segment(
+        [o + vec2(3. * u, 4.5 * u), o + vec2(13. * u, 4.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(6. * u, 4.5 * u), o + vec2(6. * u, 2.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(6. * u, 2.5 * u), o + vec2(10. * u, 2.5 * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(10. * u, 2.5 * u), o + vec2(10. * u, 4.5 * u)],
+        stroke,
+    );
+    p.rect_stroke(
+        Rect::from_min_max(o + vec2(4. * u, 4.5 * u), o + vec2(12. * u, 13.5 * u)),
+        1.5,
+        stroke,
+        StrokeKind::Inside,
+    );
+    p.line_segment(
+        [o + vec2(6.5 * u, 7. * u), o + vec2(6.5 * u, 11. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(9.5 * u, 7. * u), o + vec2(9.5 * u, 11. * u)],
+        stroke,
+    );
+}
+
+pub fn paint_archive(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.4_f32, color);
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(8. * u, 2. * u),
+            o + vec2(13.5 * u, 5. * u),
+            o + vec2(13.5 * u, 11. * u),
+            o + vec2(8. * u, 14. * u),
+            o + vec2(2.5 * u, 11. * u),
+            o + vec2(2.5 * u, 5. * u),
+        ],
+        stroke,
+    ));
+    p.line_segment(
+        [o + vec2(2.5 * u, 5. * u), o + vec2(8. * u, 8. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(13.5 * u, 5. * u), o + vec2(8. * u, 8. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(8. * u, 8. * u), o + vec2(8. * u, 14. * u)],
+        stroke,
+    );
+}
+
+pub fn paint_upload(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.4_f32, color);
+    p.line_segment(
+        [o + vec2(8. * u, 11. * u), o + vec2(8. * u, 3. * u)],
+        stroke,
+    );
+    p.line_segment([o + vec2(5. * u, 6. * u), o + vec2(8. * u, 3. * u)], stroke);
+    p.line_segment(
+        [o + vec2(11. * u, 6. * u), o + vec2(8. * u, 3. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(3. * u, 10.5 * u), o + vec2(3. * u, 13. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(3. * u, 13. * u), o + vec2(13. * u, 13. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(13. * u, 13. * u), o + vec2(13. * u, 10.5 * u)],
+        stroke,
+    );
+}
+
+pub fn paint_bolt(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.3_f32, color);
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(9. * u, 2. * u),
+            o + vec2(4. * u, 9. * u),
+            o + vec2(8. * u, 9. * u),
+            o + vec2(7. * u, 14. * u),
+            o + vec2(12. * u, 7. * u),
+            o + vec2(8. * u, 7. * u),
+        ],
+        stroke,
+    ));
+}
+
+pub fn paint_star(p: &Painter, rect: Rect, filled: bool, color: Color32) {
+    let (o, s) = square_in(rect);
+    let c = o + Vec2::splat(s * 0.5);
+    let r_out = s * 0.42;
+    let r_in = s * 0.18;
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.;
+        let r = if i % 2 == 0 { r_out } else { r_in };
+        pts.push(pos2(c.x + r * angle.cos(), c.y + r * angle.sin()));
+    }
+    if filled {
+        p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+    } else {
+        p.add(Shape::closed_line(pts, Stroke::new(1.3_f32, color)));
+    }
+}
+
+pub fn paint_undo(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.4_f32, color);
+    p.line_segment(
+        [o + vec2(3.5 * u, 6. * u), o + vec2(6.5 * u, 3. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(3.5 * u, 6. * u), o + vec2(6.5 * u, 9. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(3.5 * u, 6. * u), o + vec2(10.5 * u, 6. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(10.5 * u, 6. * u), o + vec2(12.5 * u, 8. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(12.5 * u, 8. * u), o + vec2(12.5 * u, 11. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(12.5 * u, 11. * u), o + vec2(10.5 * u, 13. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(10.5 * u, 13. * u), o + vec2(6. * u, 13. * u)],
+        stroke,
+    );
+}
+
+pub fn paint_pencil(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.3_f32, color);
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(3. * u, 13. * u),
+            o + vec2(3. * u, 10. * u),
+            o + vec2(10.5 * u, 2.5 * u),
+            o + vec2(13.5 * u, 5.5 * u),
+            o + vec2(6. * u, 13. * u),
+        ],
+        stroke,
+    ));
+}
+
+pub fn paint_eraser(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.3_f32, color);
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(2.5 * u, 10.5 * u),
+            o + vec2(8.5 * u, 4. * u),
+            o + vec2(13.5 * u, 8.5 * u),
+            o + vec2(9. * u, 13. * u),
+            o + vec2(4.5 * u, 13. * u),
+        ],
+        stroke,
+    ));
+    p.line_segment(
+        [o + vec2(5.5 * u, 7.5 * u), o + vec2(10.5 * u, 11.5 * u)],
+        stroke,
+    );
+}
+
+pub fn paint_bucket(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.3_f32, color);
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(3. * u, 8. * u),
+            o + vec2(8. * u, 3. * u),
+            o + vec2(12. * u, 7. * u),
+            o + vec2(7. * u, 12. * u),
+        ],
+        stroke,
+    ));
+    p.circle_filled(o + vec2(12.5 * u, 12. * u), 1.4 * u, color);
+}
+
+pub fn paint_pipette(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.3_f32, color);
+    p.line_segment(
+        [o + vec2(3. * u, 13. * u), o + vec2(10. * u, 6. * u)],
+        stroke,
+    );
+    p.line_segment(
+        [o + vec2(8.5 * u, 4.5 * u), o + vec2(11.5 * u, 7.5 * u)],
+        stroke,
+    );
+    p.circle_stroke(o + vec2(12. * u, 4. * u), 1.8 * u, stroke);
+}
+
+pub fn paint_book(p: &Painter, rect: Rect, color: Color32) {
+    let (o, s) = square_in(rect);
+    let u = s / 16.;
+    let stroke = Stroke::new(1.4_f32, color);
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(2. * u, 3.5 * u),
+            o + vec2(8. * u, 5. * u),
+            o + vec2(8. * u, 13.5 * u),
+            o + vec2(2. * u, 12. * u),
+        ],
+        stroke,
+    ));
+    p.add(Shape::closed_line(
+        vec![
+            o + vec2(14. * u, 3.5 * u),
+            o + vec2(8. * u, 5. * u),
+            o + vec2(8. * u, 13.5 * u),
+            o + vec2(14. * u, 12. * u),
+        ],
+        stroke,
+    ));
+}
+
+pub fn paint_diamond(p: &Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.4;
+    p.add(Shape::convex_polygon(
+        vec![
+            pos2(c.x, c.y - r),
+            pos2(c.x + r, c.y),
+            pos2(c.x, c.y + r),
+            pos2(c.x - r, c.y),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+pub fn icon_box(
+    ui: &mut Ui,
+    size: Vec2,
+    enabled: bool,
+    active: bool,
+    paint_fn: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if ui.is_rect_visible(rect) {
+        let dark = ui.visuals().dark_mode;
+        let fill = if active {
+            if dark {
+                BG_CARD
+            } else {
+                ui.visuals().selection.bg_fill.gamma_multiply(0.18)
+            }
+        } else if enabled && resp.hovered() {
+            ui.visuals().widgets.hovered.bg_fill
+        } else if dark {
+            BG_PANEL
+        } else {
+            ui.visuals().faint_bg_color
+        };
+        let stroke = if active {
+            Stroke::new(1.0_f32, ACCENT)
+        } else if enabled && resp.hovered() {
+            ui.visuals().widgets.hovered.bg_stroke
+        } else {
+            Stroke::new(
+                1.0_f32,
+                if dark {
+                    BORDER_DARK
+                } else {
+                    Color32::from_gray(205)
+                },
+            )
+        };
+        ui.painter()
+            .rect(rect, 5., fill, stroke, StrokeKind::Inside);
+        let color = if !enabled {
+            ui.visuals().weak_text_color().gamma_multiply(0.45)
+        } else if active {
+            ACCENT
+        } else if resp.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        paint_fn(ui.painter(), rect.shrink(4.), color);
+    }
+    resp
+}
+
+pub fn small_icon_button(
+    ui: &mut Ui,
+    enabled: bool,
+    paint_fn: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::splat(20.),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if ui.is_rect_visible(rect) {
+        if enabled && resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, 4., ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let color = if !enabled {
+            ui.visuals().weak_text_color().gamma_multiply(0.45)
+        } else if resp.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        paint_fn(ui.painter(), rect.shrink(3.), color);
+    }
+    resp
 }

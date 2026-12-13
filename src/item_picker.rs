@@ -85,7 +85,8 @@ impl<'a> ItemPickerWidget<'a> {
             before != *alphabetical
         };
         ui.horizontal(|ui| {
-            ui.label("⌕");
+            let (search_rect, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+            crate::design::paint_search(ui.painter(), search_rect, ui.visuals().weak_text_color());
             let reserved = if compact {
                 34.
             } else if wide {
@@ -93,17 +94,18 @@ impl<'a> ItemPickerWidget<'a> {
             } else {
                 34.
             };
-            let width = (ui.available_width() - reserved).max(40.);
+            let width = (ui.available_width() - reserved - 20.).max(40.);
             reset |= ui
                 .add_sized(
                     [width, 30.],
                     TextEdit::singleline(&mut state.query).hint_text(t.recipe_search_name),
                 )
                 .changed();
-            if ui
-                .selectable_label(state.filter == 4, "★")
-                .on_hover_text(t.recipe_favorites)
-                .clicked()
+            if crate::design::icon_box(ui, vec2(28., 28.), true, state.filter == 4, |p, r, c| {
+                crate::design::paint_star(p, r, state.filter == 4, c)
+            })
+            .on_hover_text(t.recipe_favorites)
+            .clicked()
             {
                 state.filter = if state.filter == 4 { 0 } else { 4 };
                 reset = true;
@@ -274,11 +276,13 @@ impl<'a> ItemPickerWidget<'a> {
                             picked = Some(entry);
                         }
                         if marked {
-                            ui.painter().text(
-                                rect.right_top() + vec2(-3., 2.),
-                                Align2::RIGHT_TOP,
-                                "★",
-                                FontId::proportional(11.),
+                            crate::design::paint_star(
+                                ui.painter(),
+                                Rect::from_min_size(
+                                    rect.right_top() + vec2(-12., 3.),
+                                    vec2(9., 9.),
+                                ),
+                                true,
                                 accent,
                             );
                         }
@@ -324,16 +328,25 @@ impl<'a> ItemPickerWidget<'a> {
         }
         let before = state.page;
         ui.horizontal(|ui| {
-            if ui.add_enabled(state.page > 0, Button::new("‹")).clicked() {
+            if crate::design::icon_box(ui, vec2(26., 24.), state.page > 0, false, |p, r, c| {
+                crate::design::paint_chevron(p, r, false, c)
+            })
+            .clicked()
+            {
                 state.page -= 1;
             }
             ui.label(format!(
                 "{} / {pages}",
                 if pages == 0 { 0 } else { state.page + 1 }
             ));
-            if ui
-                .add_enabled(state.page + 1 < pages, Button::new("›"))
-                .clicked()
+            if crate::design::icon_box(
+                ui,
+                vec2(26., 24.),
+                state.page + 1 < pages,
+                false,
+                |p, r, c| crate::design::paint_chevron(p, r, true, c),
+            )
+            .clicked()
             {
                 state.page += 1;
             }

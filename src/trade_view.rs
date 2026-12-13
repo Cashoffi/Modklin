@@ -433,7 +433,7 @@ impl TradeView {
                     });
                     let name = trades::profession_display_name(prof_id, t.russian);
                     let caption = if edited {
-                        format!("● {name}")
+                        format!("* {name}")
                     } else {
                         name.to_owned()
                     };
@@ -599,7 +599,14 @@ impl TradeView {
                                             &mut offer.cost_a,
                                             &mut rule_changed,
                                         );
-                                        ui.add(Label::new(RichText::new("›").size(16.)));
+                                        let (cr, _) =
+                                            ui.allocate_exact_size(vec2(14., 18.), Sense::hover());
+                                        crate::design::paint_chevron(
+                                            ui.painter(),
+                                            cr,
+                                            true,
+                                            ui.visuals().weak_text_color(),
+                                        );
                                         let slot_out = ActiveSlot {
                                             profession: prof_id.clone(),
                                             level: level_num,

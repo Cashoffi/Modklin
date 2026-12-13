@@ -1109,7 +1109,7 @@ impl AdvancementsView {
                     }
                     let can_revert =
                         doc.is_custom || doc.is_override || self.modified.contains(&selected_id);
-                    if can_revert && ui.button(format!("↩ {}", t.adv_revert)).clicked() {
+                    if can_revert && ui.button(t.adv_revert).clicked() {
                         revert = true;
                     }
                     ui.horizontal(|ui| {
@@ -1122,15 +1122,20 @@ impl AdvancementsView {
                     });
                     ui.add_space(6.);
 
-                    let toggle_txt = if self.show_json {
-                        format!("▼ {}", t.pb_full_json)
-                    } else {
-                        format!("▶ {}", t.pb_full_json)
-                    };
-                    if ui
-                        .add(Button::new(toggle_txt).fill(Color32::TRANSPARENT))
-                        .clicked()
-                    {
+                    let toggle_resp = ui
+                        .horizontal(|ui| {
+                            let (cr, _) = ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                            crate::design::paint_chevron_down(
+                                ui.painter(),
+                                cr,
+                                self.show_json,
+                                ui.visuals().weak_text_color(),
+                            );
+                            ui.label(RichText::new(t.pb_full_json).size(12.5));
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if toggle_resp.clicked() {
                         self.show_json = !self.show_json;
                     }
                     if self.show_json {

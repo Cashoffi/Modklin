@@ -857,10 +857,13 @@ impl RecipeView {
                         )
                         .on_hover_text(&id);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text(t.clear_selection)
-                                .clicked()
+                            if crate::design::small_icon_button(
+                                ui,
+                                true,
+                                crate::design::paint_clear,
+                            )
+                            .on_hover_text(t.clear_selection)
+                            .clicked()
                             {
                                 self.held = None;
                             }
@@ -1371,11 +1374,9 @@ impl RecipeView {
                 continue;
             }
             if role == Role::Catalyst {
-                ui.painter().text(
-                    slot.left_top(),
-                    Align2::LEFT_TOP,
-                    "◆",
-                    FontId::proportional(12.),
+                crate::design::paint_diamond(
+                    ui.painter(),
+                    Rect::from_min_size(slot.left_top() + vec2(2., 2.), vec2(10., 10.)),
                     Color32::GOLD,
                 );
             }
@@ -1840,16 +1841,16 @@ impl RecipeView {
         ui.horizontal_wrapped(|ui| {
             let breadcrumb = if self.browser.active && self.browser.creating() {
                 format!(
-                    "{} › {} › {}",
+                    "{} > {} > {}",
                     t.gameplay, t.recipe_builder, t.recipe_mode_new_crumb
                 )
             } else if self.browser.active && self.browser.editing {
                 format!(
-                    "{} › {} › {}",
+                    "{} > {} > {}",
                     t.gameplay, t.recipe_builder, t.recipe_mode_editing_crumb
                 )
             } else {
-                format!("{} › {}", t.gameplay, t.recipe_builder)
+                format!("{} > {}", t.gameplay, t.recipe_builder)
             };
             ui.label(
                 RichText::new(breadcrumb)
@@ -2748,11 +2749,9 @@ impl RecipeView {
                                         6.,
                                         Color32::from_rgb(90, 36, 36),
                                     );
-                                    painter.text(
-                                        icon_rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        "🗑",
-                                        FontId::proportional(16.),
+                                    crate::design::paint_trash(
+                                        &painter,
+                                        icon_rect.shrink(6.),
                                         Color32::from_rgb(245, 160, 160),
                                     );
                                 } else if let Some(item_id) = &entry.result_item
@@ -2961,11 +2960,35 @@ impl RecipeView {
                 ui.set_min_height((height - 22.).max(140.));
 
                 if !locked {
-                    ui.add(
-                        TextEdit::singleline(&mut self.browser.station_query)
-                            .hint_text(t.recipe_stations_search)
-                            .desired_width(ui.available_width()),
-                    );
+                    ui.horizontal(|ui| {
+                        let (sr, _) = ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                        crate::design::paint_search(
+                            ui.painter(),
+                            sr,
+                            ui.visuals().weak_text_color(),
+                        );
+                        let clear_w = if self.browser.station_query.is_empty() {
+                            0.
+                        } else {
+                            22.
+                        };
+                        let edit_w = (ui.available_width() - 22. - clear_w).max(60.);
+                        ui.add(
+                            TextEdit::singleline(&mut self.browser.station_query)
+                                .hint_text(t.recipe_stations_search)
+                                .desired_width(edit_w),
+                        );
+                        if !self.browser.station_query.is_empty()
+                            && crate::design::small_icon_button(
+                                ui,
+                                true,
+                                crate::design::paint_clear,
+                            )
+                            .clicked()
+                        {
+                            self.browser.station_query.clear();
+                        }
+                    });
                     ui.add_space(6.);
                 }
 
@@ -3044,11 +3067,7 @@ impl RecipeView {
                                                 },
                                             );
                                         }
-                                        let count_str = if locked && active {
-                                            "🔒".to_owned()
-                                        } else {
-                                            recipes_in_cat.len().to_string()
-                                        };
+                                        let count_str = recipes_in_cat.len().to_string();
                                         let label_w = (ui.available_width() - 48.).max(40.);
                                         ui.allocate_ui(vec2(label_w, 18.), |ui| {
                                             let text_color = if active {
@@ -3071,7 +3090,17 @@ impl RecipeView {
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                if !locked || active {
+                                                if locked && active {
+                                                    let (lr, _) = ui.allocate_exact_size(
+                                                        vec2(14., 14.),
+                                                        Sense::hover(),
+                                                    );
+                                                    crate::design::paint_lock(
+                                                        ui.painter(),
+                                                        lr,
+                                                        ui.visuals().weak_text_color(),
+                                                    );
+                                                } else if !locked {
                                                     Frame::new()
                                                         .fill(if dark {
                                                             Color32::from_rgb(38, 43, 54)
@@ -3168,10 +3197,13 @@ impl RecipeView {
                             .on_hover_text(&id);
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button("×")
-                                .on_hover_text(t.clear_selection)
-                                .clicked()
+                            if crate::design::small_icon_button(
+                                ui,
+                                true,
+                                crate::design::paint_clear,
+                            )
+                            .on_hover_text(t.clear_selection)
+                            .clicked()
                             {
                                 self.held = None;
                             }
@@ -3673,7 +3705,14 @@ impl RecipeView {
                         .show(ui, |ui| {
                             ui.set_width(search_w);
                             ui.horizontal(|ui| {
-                                let edit_w = (search_w - 30.).max(80.);
+                                let (sr, _) =
+                                    ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                                crate::design::paint_search(
+                                    ui.painter(),
+                                    sr,
+                                    ui.visuals().weak_text_color(),
+                                );
+                                let edit_w = (search_w - 50.).max(80.);
                                 if ui
                                     .add(
                                         TextEdit::singleline(&mut this.browser.query)
@@ -3685,7 +3724,13 @@ impl RecipeView {
                                 {
                                     refilter = true;
                                 }
-                                if !this.browser.query.is_empty() && ui.small_button("×").clicked()
+                                if !this.browser.query.is_empty()
+                                    && crate::design::small_icon_button(
+                                        ui,
+                                        true,
+                                        crate::design::paint_clear,
+                                    )
+                                    .clicked()
                                 {
                                     this.browser.query.clear();
                                     this.browser.uses = None;
