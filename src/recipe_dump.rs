@@ -250,10 +250,56 @@ impl Slot {
         })
     }
 }
+pub fn empty_slots(category: &str, source: &[Slot]) -> Vec<Slot> {
+    let mut slots = source.to_vec();
+    for s in &mut slots {
+        if s.role != "catalyst" {
+            s.entries.clear();
+            s.count = 1;
+            s.chance = 1.;
+        }
+    }
+    // Shaped recipes may omit unoccupied squares from the dump.
+    if category == "minecraft:crafting" {
+        for y in [0, 18, 36] {
+            for x in [0, 18, 36] {
+                if !slots.iter().any(|s| s.x == x && s.y == y) {
+                    slots.push(Slot {
+                        x,
+                        y,
+                        width: 18,
+                        height: 18,
+                        role: "input".into(),
+                        kind: "item".into(),
+                        entries: vec![],
+                        count: 1,
+                        chance: 1.,
+                    });
+                }
+            }
+        }
+    }
+    slots
+}
+
+pub fn new_draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
+    let mut recipe = draft(category, slots, modern);
+    if recipe.kind == Kind::Custom
+        && (recipe.output.is_none()
+            || !slots
+                .iter()
+                .any(|s| s.role == "input" && !s.entries.is_empty()))
+    {
+        recipe.custom.clear();
+    }
+    recipe
+}
+
 // Viewer slots describe a display, not a serializer. Keep inferred recipes as new drafts.
 pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
     let kind = match category {
-        "minecraft:crafting" => Kind::Shaped,
+        "minecraft:crafting" | "minecraft:crafting_shaped" => Kind::Shaped,
+        "minecraft:crafting_shapeless" => Kind::Shapeless,
         "minecraft:smelting" => Kind::Smelting,
         "minecraft:smoking" => Kind::Smoking,
         "minecraft:blasting" => Kind::Blasting,

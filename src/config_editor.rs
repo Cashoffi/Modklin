@@ -1396,6 +1396,11 @@ mod tests {
                 );
                 frame(&mut editor, vec![]);
                 let output = frame(&mut editor, vec![]);
+                assert!(crate::item_picker::item_position(&output, "create:crushing").is_some());
+                assert!(position(&output, text.recipe_back).is_some());
+                click(&mut editor, position(&output, text.recipe_classic).unwrap());
+                frame(&mut editor, vec![]);
+                let output = frame(&mut editor, vec![]);
                 if size.x >= 1920. {
                     let board = position(&output, text.recipe_output).unwrap();
                     let code = position(&output, text.recipe_code).unwrap();

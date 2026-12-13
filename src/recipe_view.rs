@@ -1861,6 +1861,7 @@ impl RecipeView {
                     self.show_my_recipes = false;
                     self.importing = None;
                     self.import_failed = false;
+                    self.browser.resume();
                     self.browser.query.clear();
                     self.browser.filter(None);
                 }
@@ -1920,6 +1921,27 @@ impl RecipeView {
             ui.add_space(6.);
             if self.browser.data.is_some() && (!self.browser.active || self.browser.editing) {
                 ui.horizontal_wrapped(|ui| {
+                    if self.browser.active && self.browser.creating() {
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut self.browser.query)
+                                    .hint_text(t.recipe_search_recipes),
+                            )
+                            .changed()
+                        {
+                            self.browser.search_templates();
+                        }
+                        if ui.button(t.recipe_classic).clicked() {
+                            self.browser.resume();
+                            self.draft = Draft::default();
+                            self.editing_entry_id = None;
+                            self.template_origin = None;
+                            self.choose_machine = true;
+                            self.show_json = false;
+                            self.held = None;
+                            self.set_kind(Kind::Shaped);
+                        }
+                    }
                     if let Some(origin) = &self.template_origin
                         && self.draft.kind == Kind::Custom
                         && !self.draft.replaces
@@ -2119,9 +2141,15 @@ impl RecipeView {
                             this.held = None;
                             this.choose_machine = true;
                             this.show_json = false;
-                            this.set_kind(Kind::Shaped);
+                            this.slot_index = None;
+                            this.machine_slot = None;
+                            this.reset_scroll = true;
+                            this.browser.create();
                         }
                     });
+                    return;
+                }
+                if this.browser.creating() && this.browser.pages.is_empty() {
                     return;
                 }
                 if this.importing.is_some() || this.import_failed {
@@ -2373,6 +2401,10 @@ impl RecipeView {
                     )
                     .clicked()
                 {
+                    if self.browser.creating() {
+                        self.browser.clear_template();
+                        self.editing_entry_id = None;
+                    }
                     let kind = self.draft.kind;
                     self.draft = Draft {
                         kind,
@@ -2841,8 +2873,8 @@ impl RecipeView {
         } else if let Some(idx) = edit_idx {
             let entry = &self.my_recipes[idx];
             if let Some(payload) = &entry.payload {
+                self.browser.resume();
                 self.browser.active = false;
-                self.browser.editing = false;
                 self.slot_index = None;
                 self.machine_slot = None;
                 self.held = None;

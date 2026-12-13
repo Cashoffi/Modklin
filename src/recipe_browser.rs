@@ -2,6 +2,24 @@ use super::*;
 use crate::recipe_dump::{self, Dump, Slot, Tags};
 use std::sync::Arc;
 
+type PageKey = (usize, usize);
+
+struct TemplateDraft {
+    slots: Vec<Slot>,
+    draft: Draft,
+    saved_id: Option<String>,
+}
+
+struct Creation {
+    query: String,
+    uses: Option<bool>,
+    category: usize,
+    page: usize,
+    offset: usize,
+    pages: Vec<(usize, Vec<usize>)>,
+    drafts: HashMap<PageKey, TemplateDraft>,
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
     pub pending: Option<Receiver<Result<Dump, String>>>,
@@ -9,6 +27,7 @@ pub(super) struct Browser {
     pub data: Option<Arc<Dump>>,
     pub active: bool,
     pub editing: bool,
+    creation: Option<Creation>,
     pub uses: Option<bool>,
     pub pick: Option<String>,
     pub pages: Vec<(usize, Vec<usize>)>,
@@ -27,7 +46,59 @@ impl Browser {
         let (ci, _) = self.pages.get(self.category)?;
         Some(&self.data.as_ref()?.categories[*ci].id)
     }
+    pub fn creating(&self) -> bool {
+        self.creation.is_some()
+    }
+
+    pub fn create(&mut self) {
+        let key = self.current;
+        let origin = Creation {
+            query: std::mem::take(&mut self.query),
+            uses: self.uses.take(),
+            category: self.category,
+            page: self.page,
+            offset: self.offset,
+            pages: std::mem::take(&mut self.pages),
+            drafts: HashMap::new(),
+        };
+        self.filter(None);
+        if let Some((ci, ri)) = key
+            && let Some(i) = self.pages.iter().position(|(idx, _)| *idx == ci)
+        {
+            self.category = i;
+            self.page = ri;
+            self.offset = if origin.pages.len() == self.pages.len() {
+                origin.offset
+            } else {
+                i
+            };
+        }
+        self.creation = Some(origin);
+        self.editing = true;
+    }
+
+    pub fn search_templates(&mut self) {
+        let current = self.current;
+        self.filter(None);
+        self.current = current;
+        self.editing = true;
+    }
+
+    pub fn clear_template(&mut self) {
+        self.current = None;
+        self.pick = None;
+        self.selected = None;
+    }
+
     pub fn resume(&mut self) {
+        if let Some(origin) = self.creation.take() {
+            self.query = origin.query;
+            self.uses = origin.uses;
+            self.category = origin.category;
+            self.page = origin.page;
+            self.offset = origin.offset;
+            self.pages = origin.pages;
+        }
         self.current = None;
         self.editing = false;
         self.active = self.data.is_some();
@@ -241,7 +312,7 @@ impl RecipeView {
         let cap = ((width - 62.) / 40.).floor().max(1.) as usize;
         let last = b.pages.len().saturating_sub(cap);
         b.offset = b.offset.min(last);
-        ui.add_enabled_ui(!b.editing, |ui| {
+        ui.add_enabled_ui(!b.editing || b.creating(), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(2., 0.);
                 if ui
@@ -261,7 +332,7 @@ impl RecipeView {
                             &c.title,
                         )
                     });
-                    if r.clicked() {
+                    if r.clicked() && b.category != i {
                         b.category = i;
                         b.page = 0;
                     }
@@ -313,7 +384,7 @@ impl RecipeView {
                 *ui.visuals_mut() = crate::design::visuals(true);
                 ui.set_width(width - 24.);
                 ui.spacing_mut().item_spacing = vec2(5., 6.);
-                ui.add_enabled_ui(!b.editing, |ui| {
+                ui.add_enabled_ui(!b.editing || b.creating(), |ui| {
                     ui.horizontal(|ui| {
                         let title = &d.categories[b.pages[b.category].0].title;
                         if step(
@@ -337,12 +408,35 @@ impl RecipeView {
                 let r = &c.recipes[key.1];
                 let modern = self.profile.format == crate::mc_version_profile::Format::Components;
                 if b.current != Some(key) {
+                    if let Some(creation) = &mut b.creation {
+                        if let Some(old) = b.current {
+                            creation.drafts.insert(
+                                old,
+                                TemplateDraft {
+                                    slots: std::mem::take(&mut b.slots),
+                                    draft: std::mem::take(&mut self.draft),
+                                    saved_id: self.editing_entry_id.take(),
+                                },
+                            );
+                        }
+                        if let Some(saved) = creation.drafts.remove(&key) {
+                            b.slots = saved.slots;
+                            self.draft = saved.draft;
+                            self.editing_entry_id = saved.saved_id;
+                        } else {
+                            b.slots = recipe_dump::empty_slots(&c.id, &r.slots);
+                            self.draft = recipe_dump::new_draft(&c.id, &b.slots, modern);
+                            self.editing_entry_id = None;
+                        }
+                    } else {
+                        b.slots = r.slots.clone();
+                        self.draft = recipe_dump::draft(&c.id, &b.slots, modern);
+                        self.editing_entry_id = None;
+                    }
                     b.current = Some(key);
                     b.selected = None;
-                    b.slots = r.slots.clone();
-                    self.draft = recipe_dump::draft(&c.id, &b.slots, modern);
+                    b.pick = None;
                     self.show_json = false;
-                    self.editing_entry_id = None;
                     self.template_origin = None;
                 }
                 let size = vec2(
@@ -402,6 +496,7 @@ impl RecipeView {
                     }
                 }
                 let mut changed = false;
+                let creating = b.creating();
                 for (i, s) in b.slots.iter_mut().enumerate() {
                     let rect = rect_for(s);
                     if !rect.is_positive() {
@@ -415,7 +510,8 @@ impl RecipeView {
                             s.entries.first().map_or(s.role.as_str(), String::as_str),
                         )
                     });
-                    if bg.is_none()
+                    if (creating && s.entries.is_empty())
+                        || bg.is_none()
                         || dynamic && !reference.iter().any(|old| bounds(old) == bounds(s))
                     {
                         draw_jei_slot(ui, rect, resp.hovered(), s.output())
@@ -447,6 +543,21 @@ impl RecipeView {
                             0.,
                             Stroke::new(2_f32, crate::design::ACCENT),
                             StrokeKind::Inside,
+                        );
+                    }
+                    if creating && s.entries.is_empty() {
+                        let role = if s.output() {
+                            t.recipe_output
+                        } else {
+                            t.recipe_ingredient
+                        };
+                        resp.clone().on_hover_text(role);
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "+",
+                            FontId::proportional(14.),
+                            EMI_INK,
                         );
                     }
                     if let Some(id) = s.entries.first() {
@@ -559,15 +670,21 @@ impl RecipeView {
                     }
                 }
                 if changed {
-                    let mut draft = recipe_dump::draft(&c.id, &b.slots, modern);
+                    let build = if creating {
+                        recipe_dump::new_draft
+                    } else {
+                        recipe_dump::draft
+                    };
+                    let mut draft = build(&c.id, &b.slots, modern);
                     draft.id = self.draft.id.clone();
                     draft.replaces = self.draft.replaces;
                     draft.ticks = self.draft.ticks;
                     draft.experience = self.draft.experience;
                     self.draft = draft;
                 }
-                ui.add(Label::new(RichText::new(&r.id).monospace().size(11.)).truncate())
-                    .on_hover_text(&r.id);
+                let caption = if creating { &c.id } else { &r.id };
+                ui.add(Label::new(RichText::new(caption).monospace().size(11.)).truncate())
+                    .on_hover_text(caption);
             });
         draw_jei_bevel(
             ui.painter(),
@@ -584,6 +701,12 @@ impl RecipeView {
         }
         ui.horizontal_wrapped(|ui| {
             ui.weak(t.recipe_inferred);
+            if b.creating() {
+                if self.draft.kind == Kind::Custom {
+                    ui.toggle_value(&mut self.show_json, t.recipe_json);
+                }
+                return;
+            }
             let json = self.draft.recipe_json(minecraft);
             if ui
                 .add_enabled(json.is_some(), Button::new(t.recipe_json))
@@ -597,6 +720,15 @@ impl RecipeView {
                 b.active = false;
             }
         });
+        if b.creating() && self.show_json {
+            ui.weak(t.recipe_json_rebuild);
+            ui.add(
+                TextEdit::multiline(&mut self.draft.custom)
+                    .code_editor()
+                    .desired_rows(6)
+                    .desired_width(ui.available_width()),
+            );
+        }
     }
 }
 #[cfg(test)]
@@ -750,6 +882,54 @@ mod tests {
             );
             assert!(!output.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains("ServerEvents.recipes"))));
         }
+        // A filtered view should open all templates on the same station and restore
+        // both the draft and the original filter when navigating back.
+        view.browser.create();
+        let card = |view: &mut RecipeView| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 650.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        view.dump_card(ui, Language::Russian.text(), &mut vec![], Some("1.21.1"))
+                    });
+                },
+            );
+        };
+        card(&mut view);
+        assert!(view.browser.creating());
+        assert_eq!(view.browser.pages.len(), 2);
+        assert_eq!(view.browser.category_id(), Some("create:deploying"));
+        assert!(
+            view.browser
+                .slots
+                .iter()
+                .all(|slot| slot.entries.is_empty())
+        );
+        assert!(!view.draft.replaces && view.draft.id.is_empty());
+        view.browser.selected = Some(0);
+        view.browser.pick = Some("demo:stone".into());
+        card(&mut view);
+        view.browser.selected = Some(1);
+        view.browser.pick = Some("demo:result".into());
+        card(&mut view);
+        let script = view.draft.script().unwrap();
+        assert!(script.contains("demo:stone") && !script.contains("event.remove"));
+        view.browser.query = "smelting".into();
+        view.browser.search_templates();
+        card(&mut view);
+        assert_eq!(view.browser.category_id(), Some("minecraft:smelting"));
+        view.browser.query.clear();
+        view.browser.search_templates();
+        card(&mut view);
+        assert_eq!(view.draft.script().unwrap(), script);
+        view.browser.resume();
+        card(&mut view);
+        assert_eq!(view.browser.query, "demo:oak");
+        assert_eq!(view.browser.pages.len(), 1);
+        assert!(view.draft.custom.contains("demo:wood"));
         view.browser.editing = true;
         let _ = ctx.run(
             RawInput {
