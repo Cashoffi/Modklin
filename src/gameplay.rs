@@ -271,6 +271,10 @@ fn classify(full_path: &Path, rel: &str) -> Option<Feature> {
     {
         return Some(Feature::LootTables);
     }
+    if (lower.ends_with(".mcfunction") || lower.ends_with(".json")) && lower.contains("starter_kit")
+    {
+        return Some(Feature::StarterKit);
+    }
     if (lower.contains("/advancement/") || lower.contains("/advancements/"))
         && lower.ends_with(".json")
     {

@@ -7,6 +7,7 @@ use crate::{
     loot_table_view::{self, LootTableView},
     project::Project,
     registry::Registry,
+    starter_kit_view::{self, StarterKitView},
     tooltip_view::{self, TooltipView},
     trade_view::{self, TradeView},
     world_rules_view::{self, WorldRulesView},
@@ -43,6 +44,8 @@ pub struct GameplayView {
     worldgen: WorldgenView,
     rules_open: bool,
     rules: WorldRulesView,
+    starter_kit_open: bool,
+    starter_kit: StarterKitView,
 }
 
 impl GameplayView {
@@ -58,6 +61,7 @@ impl GameplayView {
         self.props.invalidate();
         self.worldgen.invalidate();
         self.rules.invalidate();
+        self.starter_kit.invalidate();
     }
 
     fn poll(&mut self) {
@@ -263,6 +267,19 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.starter_kit_open {
+            match self
+                .starter_kit
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(starter_kit_view::Action::Close) => self.starter_kit_open = false,
+                Some(starter_kit_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(starter_kit_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -409,6 +426,9 @@ impl GameplayView {
                 self.selected = None;
             } else if feature == Feature::WorldRules {
                 self.rules_open = true;
+                self.selected = None;
+            } else if feature == Feature::StarterKit {
+                self.starter_kit_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };
@@ -801,6 +821,9 @@ mod tests {
                 if target_feature == Feature::LootTables {
                     assert!(view.loot_open);
                     assert!(position(&output, text.lt_mobs).is_some());
+                } else if target_feature == Feature::StarterKit {
+                    assert!(view.starter_kit_open);
+                    assert!(position(&output, text.sk_title).is_some());
                 } else {
                     assert_eq!(view.selected, Some(target_feature));
                     assert!(position(&output, text.gp_open_in_configs).is_some());

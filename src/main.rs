@@ -30,6 +30,8 @@ mod recipes;
 mod registry;
 mod registry_view;
 mod report;
+mod starter_kit;
+mod starter_kit_view;
 mod tooltip_view;
 mod tooltips;
 mod trade_view;
