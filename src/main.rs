@@ -36,6 +36,8 @@ mod trade_view;
 mod trades;
 mod versions;
 mod workspace;
+mod worldgen;
+mod worldgen_view;
 
 use std::io;
 use std::path::PathBuf;

@@ -9,6 +9,7 @@ use crate::{
     registry::Registry,
     tooltip_view::{self, TooltipView},
     trade_view::{self, TradeView},
+    worldgen_view::{self, Tab as WorldgenTab, WorldgenView},
 };
 use eframe::egui::*;
 use std::io;
@@ -37,6 +38,8 @@ pub struct GameplayView {
     custom: CustomContentView,
     props_open: bool,
     props: ItemPropertiesView,
+    worldgen_open: bool,
+    worldgen: WorldgenView,
 }
 
 impl GameplayView {
@@ -50,6 +53,7 @@ impl GameplayView {
         self.trades.invalidate();
         self.custom.invalidate();
         self.props.invalidate();
+        self.worldgen.invalidate();
     }
 
     fn poll(&mut self) {
@@ -235,6 +239,19 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.worldgen_open {
+            match self
+                .worldgen
+                .show(ui.ctx(), t, project, registry, busy_registry)
+            {
+                Some(worldgen_view::Action::Close) => self.worldgen_open = false,
+                Some(worldgen_view::Action::EnsureRegistry) => {
+                    action = action.or(Some(Action::EnsureRegistry));
+                }
+                Some(worldgen_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -370,6 +387,14 @@ impl GameplayView {
                 self.selected = None;
             } else if feature == Feature::ItemProperties {
                 self.props_open = true;
+                self.selected = None;
+            } else if feature == Feature::OreGeneration {
+                self.worldgen.open_tab(WorldgenTab::Ores);
+                self.worldgen_open = true;
+                self.selected = None;
+            } else if feature == Feature::MobSpawns {
+                self.worldgen.open_tab(WorldgenTab::Mobs);
+                self.worldgen_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };
@@ -662,10 +687,10 @@ mod tests {
             root.join("mmc-pack.json"),
             br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1.268"}]}"#,
         )?;
-        fs::create_dir_all(root.join("minecraft/kubejs/data/pack/neoforge/biome_modifier"))?;
+        fs::create_dir_all(root.join("minecraft/kubejs/server_scripts"))?;
         fs::write(
-            root.join("minecraft/kubejs/data/pack/neoforge/biome_modifier/add_ores.json"),
-            br#"{"type":"neoforge:add_features"}"#,
+            root.join("minecraft/kubejs/server_scripts/starter_kit.js"),
+            b"// starter",
         )?;
         fs::create_dir_all(root.join("minecraft/kubejs/data/pack/loot_table"))?;
         fs::write(
@@ -686,8 +711,8 @@ mod tests {
                 (
                     vec2(2200., 900.),
                     true,
-                    Feature::OreGeneration,
-                    text.gp_ore_gen,
+                    Feature::StarterKit,
+                    text.gp_starter_kit,
                 ),
             ] {
                 let context = Context::default();
