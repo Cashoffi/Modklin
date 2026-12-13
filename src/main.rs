@@ -100,6 +100,8 @@ struct Modklin {
     light_theme: bool,
     page: Page,
     recent: Vec<home::RecentProject>,
+    home_query: String,
+    home_sort: home::SortOrder,
     project: Option<Project>,
     workspace: workspace::Workspace,
     configs: config_editor::ConfigEditor,
@@ -169,6 +171,8 @@ impl Modklin {
             light_theme,
             page: Page::Projects,
             recent,
+            home_query: String::new(),
+            home_sort: home::SortOrder::Recent,
             project: None,
             workspace: workspace::Workspace::default(),
             configs: config_editor::ConfigEditor::default(),
@@ -309,49 +313,327 @@ impl Modklin {
 
     fn show_projects(&mut self, ui: &mut egui::Ui, context: &egui::Context, text: &Text) {
         let can_open = self.pending.is_none() && !self.configs.dirty() && !self.configs.busy();
-        ui.heading(egui::RichText::new(text.projects).size(28.0));
+
+        // Support dragging and dropping a folder or .mrpack onto the window
+        if can_open
+            && let Some(dropped) =
+                context.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            self.open(context, dropped);
+        }
+
+        // Top Header Bar
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(text.projects)
+                    .size(26.0)
+                    .strong()
+                    .color(ui.visuals().strong_text_color()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let add_btn = egui::Button::new(
+                    egui::RichText::new(text.home_add_pack)
+                        .size(13.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(design::ACCENT)
+                .min_size(egui::vec2(0., 32.));
+                if ui.add_enabled(can_open, add_btn).clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.open(context, path);
+                }
+
+                let sort_label = match self.home_sort {
+                    home::SortOrder::Recent => text.home_sort_recent,
+                    home::SortOrder::Name => text.home_sort_name,
+                };
+                egui::ComboBox::from_id_salt("home_sort_combo")
+                    .width(155.)
+                    .selected_text(sort_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.home_sort,
+                            home::SortOrder::Recent,
+                            text.home_sort_recent,
+                        );
+                        ui.selectable_value(
+                            &mut self.home_sort,
+                            home::SortOrder::Name,
+                            text.home_sort_name,
+                        );
+                    });
+
+                ui.add_sized(
+                    [210., 30.],
+                    egui::TextEdit::singleline(&mut self.home_query)
+                        .hint_text(text.home_search_projects),
+                );
+            });
+        });
+
         if self.configs.dirty() {
+            ui.add_space(6.0);
             ui.label(text.config_finish);
             if ui.button(text.configs).clicked() {
                 self.page = Page::Configs;
             }
         } else if self.configs.busy() {
+            ui.add_space(6.0);
             ui.label(text.config_working);
         }
-        ui.add_space(12.0);
-        egui::Frame::group(ui.style())
-            .fill(ui.visuals().faint_bg_color)
+        ui.add_space(14.0);
+
+        let dark = ui.visuals().dark_mode;
+        let card_bg = if dark {
+            design::BG_PANEL
+        } else {
+            ui.visuals().faint_bg_color
+        };
+        let inner_card_bg = if dark {
+            design::BG_CARD
+        } else {
+            egui::Color32::WHITE
+        };
+        let border = if dark {
+            egui::Stroke::new(1.0_f32, design::BORDER_DARK)
+        } else {
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(210))
+        };
+
+        // Top Area — "Откройте сборку"
+        egui::Frame::new()
+            .fill(card_bg)
+            .stroke(border)
+            .corner_radius(10)
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.heading(text.heading);
-                ui.label(text.intro);
-                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(text.heading)
+                        .size(17.0)
+                        .strong()
+                        .color(ui.visuals().strong_text_color()),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(text.intro)
+                        .size(12.5)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(14.0);
+
                 ui.add_enabled_ui(can_open, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button(text.open_folder).clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_folder()
-                        {
-                            self.open(context, path);
-                        }
-                        if ui.button(text.open_archive).clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Modrinth", &["mrpack"])
-                                .pick_file()
-                        {
-                            self.open(context, path);
-                        }
-                    });
+                    let avail = ui.available_width();
+                    let two_cols = avail >= 560.0;
+                    let col_w = if two_cols {
+                        ((avail - 14.0) * 0.5).floor()
+                    } else {
+                        avail
+                    };
+                    let mut open_prism = false;
+                    let mut open_mrpack = false;
+
+                    let draw_card =
+                        |ui: &mut egui::Ui, icon: &str, title: &str, desc: &str, w: f32| -> bool {
+                            let resp = egui::Frame::new()
+                                .fill(inner_card_bg)
+                                .stroke(border)
+                                .corner_radius(8)
+                                .inner_margin(egui::Margin::symmetric(16, 14))
+                                .show(ui, |ui| {
+                                    ui.set_width((w - 34.0).max(120.0));
+                                    ui.horizontal(|ui| {
+                                        egui::Frame::new()
+                                            .fill(if dark {
+                                                egui::Color32::from_rgb(34, 39, 50)
+                                            } else {
+                                                egui::Color32::from_gray(235)
+                                            })
+                                            .corner_radius(8)
+                                            .inner_margin(egui::Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.label(egui::RichText::new(icon).size(18.0));
+                                            });
+                                        ui.add_space(8.0);
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(title)
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(ui.visuals().strong_text_color()),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(desc)
+                                                        .size(12.0)
+                                                        .color(ui.visuals().weak_text_color()),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_stroke(
+                                    resp.rect,
+                                    8,
+                                    egui::Stroke::new(1.2_f32, design::ACCENT),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            resp.clicked()
+                        };
+
+                    if two_cols {
+                        ui.horizontal(|ui| {
+                            open_prism = draw_card(
+                                ui,
+                                "📁",
+                                text.home_open_prism,
+                                text.home_open_prism_desc,
+                                col_w,
+                            );
+                            ui.add_space(14.0);
+                            open_mrpack = draw_card(
+                                ui,
+                                "🍃",
+                                text.home_import_mrpack,
+                                text.home_import_mrpack_desc,
+                                col_w,
+                            );
+                        });
+                    } else {
+                        open_prism = draw_card(
+                            ui,
+                            "📁",
+                            text.home_open_prism,
+                            text.home_open_prism_desc,
+                            col_w,
+                        );
+                        ui.add_space(10.0);
+                        open_mrpack = draw_card(
+                            ui,
+                            "🍃",
+                            text.home_import_mrpack,
+                            text.home_import_mrpack_desc,
+                            col_w,
+                        );
+                    }
+
+                    if open_prism && let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        self.open(context, path);
+                    }
+                    if open_mrpack
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Modrinth", &["mrpack"])
+                            .pick_file()
+                    {
+                        self.open(context, path);
+                    }
+                });
+
+                ui.add_space(12.0);
+                // Dashed dropzone strip
+                let (drop_rect, drop_resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 44.0),
+                    egui::Sense::click(),
+                );
+                let is_hover_drop = context.input(|i| !i.raw.hovered_files.is_empty());
+                let drop_stroke = if is_hover_drop || drop_resp.hovered() {
+                    egui::Stroke::new(1.4_f32, design::ACCENT)
+                } else {
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if dark {
+                            egui::Color32::from_rgb(56, 63, 78)
+                        } else {
+                            egui::Color32::from_gray(190)
+                        },
+                    )
+                };
+                ui.painter().rect_filled(drop_rect, 8, inner_card_bg);
+                ui.painter().add(egui::Shape::dashed_line(
+                    &[
+                        drop_rect.left_top(),
+                        drop_rect.right_top(),
+                        drop_rect.right_bottom(),
+                        drop_rect.left_bottom(),
+                        drop_rect.left_top(),
+                    ],
+                    drop_stroke,
+                    6.0,
+                    4.0,
+                ));
+                ui.painter().text(
+                    drop_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("⬆  {}", text.home_drop_hint),
+                    egui::FontId::proportional(12.5),
+                    ui.visuals().weak_text_color(),
+                );
+                if can_open
+                    && drop_resp.clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.open(context, path);
+                }
+            });
+
+        ui.add_space(18.0);
+
+        // Middle Area — "Недавно открытые" (leave room for bottom banner)
+        let banner_h = 46.0;
+        let list_h = (ui.available_height() - banner_h - 10.0).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), list_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| match home::show_recent(
+                ui,
+                text,
+                &self.recent,
+                &self.home_query,
+                self.home_sort,
+                can_open,
+            ) {
+                Some(home::Action::Open(path)) => self.open(context, path),
+                Some(home::Action::Reveal(path)) => {
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("explorer").arg(&path).spawn();
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = path;
+                    }
+                }
+                Some(home::Action::Forget(index)) => {
+                    self.recent.remove(index);
+                }
+                None => {}
+            },
+        );
+
+        ui.add_space(8.0);
+        // Bottom Info Banner
+        egui::Frame::new()
+            .fill(card_bg)
+            .stroke(border)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("⚡  {}", text.home_banner_note))
+                            .size(12.0)
+                            .color(ui.visuals().weak_text_color()),
+                    );
                 });
             });
-        ui.add_space(18.0);
-        match home::show_recent(ui, text, &self.recent, can_open) {
-            Some(home::Action::Open(path)) => self.open(context, path),
-            Some(home::Action::Forget(index)) => {
-                self.recent.remove(index);
-            }
-            None => {}
-        }
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui, text: &Text) {
@@ -383,24 +665,28 @@ impl Modklin {
         egui::SidePanel::left("navigation")
             .resizable(false)
             .show_separator_line(false)
-            .exact_width(230.0)
+            .exact_width(240.0)
             .frame(
                 egui::Frame::new()
                     .fill(context.style().visuals.extreme_bg_color)
-                    .inner_margin(egui::Margin::symmetric(10, 16)),
+                    .inner_margin(egui::Margin::symmetric(12, 16)),
             )
             .show(context, |ui| {
-                ui.set_width(210.0);
+                ui.set_width(216.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.horizontal(|ui| {
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
+                    let (emblem_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    design::logo_emblem(ui.painter(), emblem_rect.center(), 22.0);
+                    ui.add_space(4.0);
                     ui.label(egui::RichText::new("Modklin").size(20.0).strong());
                 });
-                ui.add_space(22.0);
+                ui.add_space(20.0);
                 design::group(ui, text.navigation);
                 design::navigation(ui, &mut self.page, Page::Projects, text.projects);
                 if let Some(project) = &self.project {
-                    ui.add_space(18.0);
+                    ui.add_space(14.0);
                     design::group(ui, text.current_project);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
@@ -425,6 +711,18 @@ impl Modklin {
                         text.diagnostics.to_owned()
                     };
                     design::navigation(ui, &mut self.page, Page::Diagnostics, &diagnostics);
+                } else {
+                    ui.add_space(6.0);
+                    design::navigation_locked(ui, Page::Files, text.files, text.nav_no_pack);
+                    design::navigation_locked(ui, Page::Configs, text.configs, text.nav_no_pack);
+                    design::navigation_locked(ui, Page::Tools, text.recipe_tools, text.nav_no_pack);
+                    design::navigation_locked(ui, Page::Gameplay, text.gameplay, text.nav_no_pack);
+                    design::navigation_locked(
+                        ui,
+                        Page::Diagnostics,
+                        text.diagnostics,
+                        text.nav_no_pack,
+                    );
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     design::navigation(ui, &mut self.page, Page::Settings, text.settings);
@@ -456,9 +754,7 @@ impl eframe::App for Modklin {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.page = Page::Configs;
         }
-        if let Some(project) = &self.project {
-            design::status_bar(context, project, text);
-        }
+        design::status_bar(context, self.project.as_ref(), text);
         self.show_sidebar(context, text);
         egui::TopBottomPanel::top("shell_gap")
             .exact_height(9.)
@@ -514,7 +810,6 @@ impl eframe::App for Modklin {
 
                 match self.page {
                     Page::Projects => {
-                        ui.set_max_width(920.0);
                         self.show_projects(ui, context, text);
                     }
                     Page::Settings => {

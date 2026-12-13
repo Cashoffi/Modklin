@@ -1,8 +1,11 @@
 use crate::Page;
 use eframe::egui::*;
 
-pub const ACCENT: Color32 = Color32::from_rgb(167, 155, 250);
-const SHELL: Color32 = Color32::from_gray(20);
+pub const ACCENT: Color32 = Color32::from_rgb(124, 93, 250);
+pub const BG_DEEP: Color32 = Color32::from_rgb(17, 19, 23);
+pub const BG_PANEL: Color32 = Color32::from_rgb(23, 26, 33);
+pub const BG_CARD: Color32 = Color32::from_rgb(27, 30, 38);
+pub const BORDER_DARK: Color32 = Color32::from_rgb(44, 51, 62);
 
 pub fn visuals(light: bool) -> Visuals {
     let mut v = if light {
@@ -13,19 +16,23 @@ pub fn visuals(light: bool) -> Visuals {
     if light {
         v.panel_fill = Color32::WHITE;
         v.extreme_bg_color = Color32::from_gray(245);
-        v.faint_bg_color = Color32::from_gray(231);
+        v.faint_bg_color = Color32::from_gray(236);
     } else {
-        v.panel_fill = Color32::from_gray(28);
-        v.extreme_bg_color = SHELL;
-        v.faint_bg_color = Color32::from_gray(38);
-        v.weak_text_color = Some(Color32::from_rgb(142, 142, 147));
-        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(236);
-        v.widgets.inactive.fg_stroke.color = Color32::from_gray(236);
-        v.widgets.inactive.weak_bg_fill = v.faint_bg_color;
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(20));
+        v.panel_fill = BG_PANEL;
+        v.extreme_bg_color = BG_DEEP;
+        v.faint_bg_color = BG_CARD;
+        v.weak_text_color = Some(Color32::from_rgb(142, 148, 160));
+        v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(229, 231, 235);
+        v.widgets.inactive.fg_stroke.color = Color32::from_rgb(229, 231, 235);
+        v.widgets.inactive.bg_fill = BG_CARD;
+        v.widgets.inactive.weak_bg_fill = BG_CARD;
+        v.widgets.hovered.bg_fill = Color32::from_rgb(34, 38, 48);
+        v.widgets.active.bg_fill = Color32::from_rgb(41, 46, 58);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_DARK);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_DARK);
     }
     v.selection.bg_fill = ACCENT;
-    v.selection.stroke.color = SHELL;
+    v.selection.stroke.color = Color32::WHITE;
     for w in [
         &mut v.widgets.inactive,
         &mut v.widgets.hovered,
@@ -81,34 +88,60 @@ pub fn group(ui: &mut Ui, label: &str) {
     });
 }
 
+pub fn logo_emblem(painter: &Painter, center: Pos2, size: f32) {
+    let r = size * 0.5;
+    let hex: Vec<Pos2> = (0..6)
+        .map(|i| {
+            let angle = std::f32::consts::FRAC_PI_6 + (i as f32) * std::f32::consts::FRAC_PI_3;
+            pos2(center.x + r * angle.cos(), center.y + r * angle.sin())
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(
+        hex,
+        Color32::from_rgb(76, 58, 165),
+        Stroke::new(1.4_f32, ACCENT),
+    ));
+    let inner = r * 0.45;
+    painter.line_segment(
+        [center, pos2(center.x, center.y + inner * 1.4)],
+        Stroke::new(1.4_f32, Color32::WHITE),
+    );
+    painter.line_segment(
+        [center, pos2(center.x - inner * 1.2, center.y - inner * 0.7)],
+        Stroke::new(1.4_f32, Color32::WHITE),
+    );
+    painter.line_segment(
+        [center, pos2(center.x + inner * 1.2, center.y - inner * 0.7)],
+        Stroke::new(1.4_f32, Color32::WHITE),
+    );
+}
+
 pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
     let active = *page == target;
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, label));
     let v = ui.visuals();
-    if active || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(r, 6, v.faint_bg_color);
+    if active {
+        ui.painter().rect_filled(r, 7, v.faint_bg_color);
+        let bar = Rect::from_min_size(r.min + vec2(0., 6.), vec2(3., r.height() - 12.));
+        ui.painter().rect_filled(bar, 2, ACCENT);
+    } else if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(r, 7, v.faint_bg_color);
     }
     let color = if active {
         v.strong_text_color()
     } else {
         v.text_color()
     };
-    let icon_color = if active && v.dark_mode {
-        ACCENT
-    } else if active {
-        Color32::from_rgb(94, 71, 180)
-    } else {
-        v.weak_text_color()
-    };
+    let icon_color = if active { ACCENT } else { v.weak_text_color() };
     icon(
         ui.painter(),
         target,
-        r.left_center() + vec2(10., -8.),
-        Stroke::new(1.3_f32, icon_color),
+        r.left_center() + vec2(12., -8.),
+        Stroke::new(1.4_f32, icon_color),
     );
     ui.painter().text(
-        r.left_center() + vec2(36., 0.),
+        r.left_center() + vec2(38., 0.),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(14.),
@@ -117,6 +150,53 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
     if response.clicked() {
         *page = target;
     }
+}
+
+pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str) {
+    let (r, _response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let muted = Color32::from_rgb(100, 106, 118);
+    let sub_color = Color32::from_rgb(78, 84, 96);
+    icon(
+        ui.painter(),
+        target,
+        r.left_center() + vec2(12., -12.),
+        Stroke::new(1.2_f32, muted),
+    );
+    ui.painter().text(
+        pos2(r.left() + 38., r.top() + 13.),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.5),
+        muted,
+    );
+    ui.painter().text(
+        pos2(r.left() + 38., r.top() + 29.),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(10.5),
+        sub_color,
+    );
+    // Tiny lock icon on the right
+    let lock_origin = pos2(r.right() - 18., r.center().y - 5.);
+    let lock_stroke = Stroke::new(1.1_f32, sub_color);
+    ui.painter().rect_stroke(
+        Rect::from_min_size(lock_origin + vec2(0., 4.), vec2(8., 6.)),
+        1,
+        lock_stroke,
+        StrokeKind::Inside,
+    );
+    ui.painter().line_segment(
+        [lock_origin + vec2(2., 4.), lock_origin + vec2(2., 1.)],
+        lock_stroke,
+    );
+    ui.painter().line_segment(
+        [lock_origin + vec2(2., 1.), lock_origin + vec2(6., 1.)],
+        lock_stroke,
+    );
+    ui.painter().line_segment(
+        [lock_origin + vec2(6., 1.), lock_origin + vec2(6., 4.)],
+        lock_stroke,
+    );
 }
 
 fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
@@ -211,7 +291,7 @@ fn status_text(project: &crate::Project, text: &crate::Text) -> String {
     parts.join(" · ")
 }
 
-pub fn status_bar(context: &Context, project: &crate::Project, text: &crate::Text) {
+pub fn status_bar(context: &Context, project: Option<&crate::Project>, text: &crate::Text) {
     TopBottomPanel::bottom("project_status")
         .exact_height(26.)
         .show_separator_line(false)
@@ -227,10 +307,16 @@ pub fn status_bar(context: &Context, project: &crate::Project, text: &crate::Tex
                 .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, edge));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(16.);
-                ui.add(
-                    Label::new(RichText::new(status_text(project, text)).size(11.).weak())
-                        .truncate(),
-                );
+                let line = if let Some(project) = project {
+                    status_text(project, text)
+                } else {
+                    format!(
+                        "Modklin v{} · {}",
+                        env!("CARGO_PKG_VERSION"),
+                        text.status_waiting
+                    )
+                };
+                ui.add(Label::new(RichText::new(line).size(11.).weak()).truncate());
             });
         });
 }
