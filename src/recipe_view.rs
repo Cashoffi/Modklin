@@ -2105,7 +2105,13 @@ impl RecipeView {
                         {
                             action = Some(this.remove_game_recipe(t, id));
                         }
-                        if ui.button(t.recipe_create_new).clicked() {
+                        if ui
+                            .add_enabled(
+                                this.browser.can_create(),
+                                Button::new(t.recipe_create_new),
+                            )
+                            .clicked()
+                        {
                             this.draft = Draft::default();
                             this.editing_entry_id = None;
                             this.template_origin = None;
@@ -2954,6 +2960,7 @@ impl RecipeView {
         ui: &mut Ui,
         t: &Text,
         visible: &mut Vec<String>,
+        registry: Option<&Registry>,
         height: f32,
     ) {
         let dark = ui.visuals().dark_mode;
@@ -3020,7 +3027,7 @@ impl RecipeView {
                     self.browser.station_query.trim().to_lowercase()
                 };
                 let mut next_cat = None;
-                let list_h = (height - if locked { 38. } else { 72. }).max(70.);
+                let list_h = (height - if locked { 68. } else { 102. }).max(70.);
                 let cur_idx = self
                     .browser
                     .category
@@ -3034,6 +3041,7 @@ impl RecipeView {
                 };
                 ScrollArea::vertical()
                     .id_salt("recipe_station_sidebar_scroll")
+                    .auto_shrink([false, false])
                     .max_height(list_h)
                     .show(ui, |ui| {
                         for idx in indices {
@@ -3142,6 +3150,9 @@ impl RecipeView {
                                             },
                                         );
                                     });
+                                    if browser::readonly(c) {
+                                        ui.small(t.recipe_readonly);
+                                    }
                                 });
                             let resp = row_frame.response.interact(if locked {
                                 Sense::hover()
@@ -3160,6 +3171,19 @@ impl RecipeView {
                             }
                         }
                     });
+                if ui
+                    .add_enabled(
+                        !self.browser.editing,
+                        Checkbox::new(
+                            &mut self.browser.show_readonly,
+                            RichText::new(t.recipe_show_readonly).size(12.),
+                        ),
+                    )
+                    .changed()
+                {
+                    self.browser.apply_status_filter(&self.my_recipes, registry);
+                    return;
+                }
                 if let Some(idx) = next_cat {
                     self.browser.category = idx;
                     self.browser.page = 0;
@@ -3923,7 +3947,10 @@ impl RecipeView {
                     }
 
                     if ui
-                        .add(Button::new(t.recipe_create_new).min_size(vec2(0., 32.)))
+                        .add_enabled(
+                            this.browser.can_create(),
+                            Button::new(t.recipe_create_new).min_size(vec2(0., 32.)),
+                        )
                         .clicked()
                     {
                         this.draft = Draft::default();
@@ -4033,7 +4060,7 @@ impl RecipeView {
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(left_w);
-                        self.show_station_sidebar(ui, t, &mut visible, height);
+                        self.show_station_sidebar(ui, t, &mut visible, registry, height);
                     },
                 );
                 ui.allocate_ui_with_layout(
@@ -4061,13 +4088,13 @@ impl RecipeView {
                 .max_height(height)
                 .show(ui, |ui| {
                     if self.browser.editing {
-                        self.show_station_sidebar(ui, t, &mut visible, 105.);
+                        self.show_station_sidebar(ui, t, &mut visible, registry, 105.);
                         ui.add_space(10.);
                         center(self, ui, 420., &mut visible);
                     } else {
                         center(self, ui, 420., &mut visible);
                         ui.add_space(10.);
-                        self.show_station_sidebar(ui, t, &mut visible, 190.);
+                        self.show_station_sidebar(ui, t, &mut visible, registry, 190.);
                     }
                     ui.add_space(10.);
                     right_panel(self, ui, 340.)
@@ -4433,6 +4460,7 @@ mod tests {
             let mut view = RecipeView::default();
             view.configure(VersionProfile::default(), false, true);
             view.browser.data = Some(data.clone());
+            view.browser.show_readonly = true;
             view.browser.filter(None);
             let ctx = Context::default();
             ctx.enable_accesskit();

@@ -62,10 +62,50 @@ pub(super) struct Browser {
     loading: Option<Receiver<Icons>>,
     pub query: String,
     pub station_query: String,
+    pub show_readonly: bool,
     pub status_filter: StatusFilter,
     pub hide_removed: bool,
 }
+fn managed(r: &recipe_dump::Recipe) -> bool {
+    matches!(
+        r.source,
+        recipe_dump::Source::RecipeManager | recipe_dump::Source::Legacy
+    )
+}
+pub(super) fn readonly(c: &recipe_dump::Category) -> bool {
+    !c.recipes.iter().any(managed)
+}
+fn excluded(c: &recipe_dump::Category) -> bool {
+    let (ns, path) = c.id.split_once(':').unwrap_or(("", &c.id));
+    matches!(ns, "emiloot" | "emi_loot" | "jeresources" | "jer")
+        || [path, c.title.as_str()].iter().any(|name| {
+            let normalized = name
+                .to_lowercase()
+                .split(|ch: char| !ch.is_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("_");
+            matches!(
+                normalized.as_str(),
+                "info" | "information" | "tag" | "tags" | "tag_recipes" | "fuel" | "composting"
+            ) || [
+                "loot",
+                "mob_drops",
+                "block_drops",
+                "gameplay_drops",
+                "archaeology",
+            ]
+            .iter()
+            .any(|part| normalized.contains(part))
+        })
+        || c.recipes
+            .iter()
+            .all(|r| r.source == recipe_dump::Source::Datamap)
+}
 impl Browser {
+    pub fn can_create(&self) -> bool {
+        self.current_recipe().is_none_or(managed)
+    }
     pub fn category_id(&self) -> Option<&str> {
         let (ci, _) = self.pages.get(self.category)?;
         Some(&self.data.as_ref()?.categories[*ci].id)
@@ -85,12 +125,14 @@ impl Browser {
             pages: std::mem::take(&mut self.pages),
             drafts: HashMap::new(),
         };
+        let show = std::mem::take(&mut self.show_readonly);
         self.filter(None);
+        self.show_readonly = show;
         if let Some((ci, ri)) = key
             && let Some(i) = self.pages.iter().position(|(idx, _)| *idx == ci)
         {
             self.category = i;
-            self.page = ri;
+            self.page = self.pages[i].1.iter().position(|&n| n == ri).unwrap_or(0);
             self.offset = if origin.pages.len() == self.pages.len() {
                 origin.offset
             } else {
@@ -252,11 +294,15 @@ impl Browser {
         let uses = self.uses.unwrap_or(true);
         self.pages.clear();
         for (i, c) in d.categories.iter().enumerate() {
+            if excluded(c) {
+                continue;
+            }
             let all = q.is_empty() || c.title.to_lowercase().contains(&q) || c.id.contains(&q);
             let pages: Vec<_> = c
                 .recipes
                 .iter()
                 .enumerate()
+                .filter(|(_, r)| self.show_readonly || managed(r))
                 .filter(|(_, r)| {
                     let query_ok = if let Some(id) = &item_filter {
                         r.slots.iter().any(|s| {
@@ -326,11 +372,15 @@ impl Browser {
         self.pages.clear();
         let q = self.query.trim().to_lowercase();
         for (i, c) in d.categories.iter().enumerate() {
+            if excluded(c) {
+                continue;
+            }
             let all = q.is_empty() || c.title.to_lowercase().contains(&q) || c.id.contains(&q);
             let pages: Vec<_> = c
                 .recipes
                 .iter()
                 .enumerate()
+                .filter(|(_, r)| self.show_readonly || managed(r))
                 .filter(|(_, r)| {
                     if let Some(id) = item {
                         r.slots.iter().any(|s| {
@@ -1277,6 +1327,57 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::fs;
+
+    #[test]
+    fn station_visibility_and_search() {
+        use serde_json::json;
+        let mut categories = Vec::new();
+        for (id, title, source) in [
+            ("demo:craft", "Craft", "recipe_manager"),
+            ("minecraft:brewing", "Brewing", "synthetic_emi"),
+            ("emi_loot:trial", "Trial", "synthetic_emi"),
+            ("jer:other", "Other", "recipe_manager"),
+            ("demo:other", "Mob Drops", "recipe_manager"),
+            ("jei:information", "X", "recipe_manager"),
+            ("emi:tag_recipes", "X", "synthetic_emi"),
+            ("demo:tags", "X", "synthetic_emi"),
+            ("emi:fuel", "X", "recipe_manager"),
+            ("demo:data", "X", "datamap"),
+        ] {
+            let mut c: recipe_dump::Category =
+                serde_json::from_value(json!({"id":id,"title":title,"width":1,"height":1}))
+                    .unwrap();
+            c.recipes.push(
+                serde_json::from_value(
+                    json!({"id":"demo:x","category_id":id,"source":source,"slots":[]}),
+                )
+                .unwrap(),
+            );
+            categories.push(c);
+        }
+        let mut b = Browser::default();
+        b.data = Some(Arc::new(Dump {
+            schema_version: 2,
+            mods: vec![],
+            categories,
+            fluids: Default::default(),
+            tags: Default::default(),
+            notes: vec![],
+            viewer: String::new(),
+            game: Default::default(),
+        }));
+        b.filter(None);
+        assert_eq!(b.pages, vec![(0, vec![0])]);
+        b.show_readonly = true;
+        b.apply_status_filter(&[], None);
+        assert_eq!(b.pages.len(), 2);
+        b.query = "brewing".into();
+        b.filter(None);
+        assert!(!b.can_create());
+        b.show_readonly = false;
+        b.apply_status_filter(&[], None);
+        assert!(b.pages.is_empty());
+    }
     #[test]
     fn source_controls_even_valid_looking_ids() {
         let mut b = Browser::default();
