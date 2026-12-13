@@ -9,6 +9,7 @@ use crate::{
     registry::Registry,
     tooltip_view::{self, TooltipView},
     trade_view::{self, TradeView},
+    world_rules_view::{self, WorldRulesView},
     worldgen_view::{self, Tab as WorldgenTab, WorldgenView},
 };
 use eframe::egui::*;
@@ -40,6 +41,8 @@ pub struct GameplayView {
     props: ItemPropertiesView,
     worldgen_open: bool,
     worldgen: WorldgenView,
+    rules_open: bool,
+    rules: WorldRulesView,
 }
 
 impl GameplayView {
@@ -54,6 +57,7 @@ impl GameplayView {
         self.custom.invalidate();
         self.props.invalidate();
         self.worldgen.invalidate();
+        self.rules.invalidate();
     }
 
     fn poll(&mut self) {
@@ -252,6 +256,13 @@ impl GameplayView {
                 None => {}
             }
         }
+        if self.rules_open {
+            match self.rules.show(ui.ctx(), t, project) {
+                Some(world_rules_view::Action::Close) => self.rules_open = false,
+                Some(world_rules_view::Action::Saved) => self.invalidate(),
+                None => {}
+            }
+        }
         action
     }
 
@@ -395,6 +406,9 @@ impl GameplayView {
             } else if feature == Feature::MobSpawns {
                 self.worldgen.open_tab(WorldgenTab::Mobs);
                 self.worldgen_open = true;
+                self.selected = None;
+            } else if feature == Feature::WorldRules {
+                self.rules_open = true;
                 self.selected = None;
             } else {
                 self.selected = if selected { None } else { Some(feature) };

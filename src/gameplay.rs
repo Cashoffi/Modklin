@@ -276,6 +276,11 @@ fn classify(full_path: &Path, rel: &str) -> Option<Feature> {
     {
         return Some(Feature::Advancements);
     }
+    if (lower.ends_with(".mcfunction") || lower.ends_with(".json"))
+        && (lower.contains("world_rules") || lower.contains("gamerule"))
+    {
+        return Some(Feature::WorldRules);
+    }
     if lower.starts_with("patchouli_books/") || lower.contains("/patchouli_books/") {
         return Some(Feature::PatchouliBooks);
     }

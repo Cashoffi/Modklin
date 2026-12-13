@@ -36,6 +36,8 @@ mod trade_view;
 mod trades;
 mod versions;
 mod workspace;
+mod world_rules;
+mod world_rules_view;
 mod worldgen;
 mod worldgen_view;
 
