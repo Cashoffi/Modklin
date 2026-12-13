@@ -622,6 +622,99 @@ impl Draft {
         lines.push_str("\n})\n");
         Ok(lines)
     }
+
+    pub fn recipe_json(&self, minecraft: Option<&str>) -> Option<String> {
+        self.script().ok()?;
+        if self.kind == Kind::Custom {
+            let value: Value = serde_json::from_str(&self.custom).ok()?;
+            return serde_json::to_string_pretty(&value).ok();
+        }
+        let version: Vec<u32> = minecraft?
+            .split('.')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let version = match version.as_slice() {
+            [major, minor] => (*major, *minor, 0),
+            [major, minor, patch] => (*major, *minor, *patch),
+            _ => return None,
+        };
+        if version < (1, 13, 0)
+            || self.kind == Kind::Smithing && version < (1, 20, 0)
+            || self.kind.cooking() && self.count != 1
+        {
+            return None;
+        }
+        let ingredient = |id: &str| {
+            if version >= (1, 21, 2) {
+                json!(id)
+            } else if let Some(tag) = id.strip_prefix('#') {
+                json!({"tag": tag})
+            } else {
+                json!({"item": id})
+            }
+        };
+        let output = self.output.as_deref()?;
+        let modern_result = version >= (1, 20, 5);
+        let stack = if modern_result {
+            json!({"id": output, "count": self.count})
+        } else {
+            json!({"item": output, "count": self.count})
+        };
+        let inputs = self.inputs();
+        let first = || ingredient(inputs[0].as_deref().unwrap_or_default());
+        let recipe = match self.kind {
+            Kind::Shaped => {
+                let (pattern, keys) = shaped(inputs);
+                let keys: serde_json::Map<String, Value> = keys
+                    .as_object()?
+                    .iter()
+                    .filter_map(|(key, value)| Some((key.clone(), ingredient(value.as_str()?))))
+                    .collect();
+                json!({"type": "minecraft:crafting_shaped", "pattern": pattern, "key": keys, "result": stack})
+            }
+            Kind::Shapeless => {
+                let ingredients: Vec<_> = inputs
+                    .iter()
+                    .filter_map(Option::as_deref)
+                    .map(ingredient)
+                    .collect();
+                json!({"type": "minecraft:crafting_shapeless", "ingredients": ingredients, "result": stack})
+            }
+            Kind::Smithing => json!({"type": "minecraft:smithing_transform", "template": first(),
+                "base": ingredient(inputs[1].as_deref()?), "addition": ingredient(inputs[2].as_deref()?), "result": stack}),
+            Kind::Stonecutting if !modern_result => json!({"type": "minecraft:stonecutting",
+                "ingredient": first(), "result": output, "count": self.count}),
+            Kind::Stonecutting => {
+                json!({"type": "minecraft:stonecutting", "ingredient": first(), "result": stack})
+            }
+            kind if kind.cooking() => {
+                let method = if kind == Kind::Campfire {
+                    "campfire_cooking"
+                } else {
+                    kind.method()
+                };
+                let result = if modern_result {
+                    json!({"id": output})
+                } else {
+                    json!(output)
+                };
+                json!({"type": format!("minecraft:{method}"), "ingredient": first(), "result": result,
+                    "experience": self.experience, "cookingtime": self.ticks})
+            }
+            _ => return None,
+        };
+        serde_json::to_string_pretty(&recipe).ok()
+    }
+}
+
+pub fn export_filename(id: &str) -> String {
+    let stem = id
+        .rsplit([':', '/'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or("recipe");
+    format!("{stem}.json")
 }
 
 fn shaped(inputs: &[Option<String>]) -> (Vec<String>, Value) {
@@ -784,4 +877,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join(path))?, "// original");
         Ok(())
     }
+}
+#[test]
+fn exports_version_specific_ingredient_and_result_formats() {
+    let mut draft = Draft {
+        output: Some("minecraft:stick".into()),
+        count: 4,
+        ..Draft::default()
+    };
+    draft.ingredients[4] = Some("#minecraft:planks".into());
+    for (version, ingredient, result_key) in [
+        ("1.20.1", json!({"tag": "minecraft:planks"}), "item"),
+        ("1.21.1", json!({"tag": "minecraft:planks"}), "id"),
+        ("1.21.2", json!("#minecraft:planks"), "id"),
+    ] {
+        let exported: Value =
+            serde_json::from_str(&draft.recipe_json(Some(version)).unwrap()).unwrap();
+        assert_eq!(exported["pattern"], json!(["A"]));
+        assert_eq!(exported["key"]["A"], ingredient);
+        assert_eq!(exported["result"][result_key], "minecraft:stick");
+        assert_eq!(exported["result"]["count"], 4);
+    }
+    assert!(draft.recipe_json(None).is_none());
 }

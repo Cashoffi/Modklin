@@ -4,7 +4,7 @@ use eframe::egui::*;
 pub const ACCENT: Color32 = Color32::from_rgb(167, 155, 250);
 const SHELL: Color32 = Color32::from_gray(20);
 
-pub fn apply_theme(context: &Context, light: bool) {
+pub fn visuals(light: bool) -> Visuals {
     let mut v = if light {
         Visuals::light()
     } else {
@@ -35,7 +35,11 @@ pub fn apply_theme(context: &Context, light: bool) {
         w.corner_radius = 6.into();
         w.expansion = 0.;
     }
-    context.set_visuals(v);
+    v
+}
+
+pub fn apply_theme(context: &Context, light: bool) {
+    context.set_visuals(visuals(light));
     context.style_mut(|style| {
         for key in [TextStyle::Body, TextStyle::Button] {
             style.text_styles.insert(key, FontId::proportional(14.));

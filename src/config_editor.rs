@@ -12,6 +12,7 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 enum Update {
+    RecipeExported,
     Tree(files::Listing),
     Open(String, files::Document, Option<usize>),
     Save(String, files::Document),
@@ -263,6 +264,7 @@ impl ConfigEditor {
                 self.reload = true;
                 self.results = None;
             }
+            Ok(Update::RecipeExported) => self.saved = true,
             Ok(Update::Tree(tree)) => {
                 if self.folder.is_none()
                     && tree
@@ -923,9 +925,6 @@ impl ConfigEditor {
     }
 
     pub fn show_tools(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
-        ui.heading(RichText::new(t.recipe_tools).size(27.));
-        ui.weak(&project.name);
-        ui.add_space(8.);
         let Some(root) = project
             .prism_game
             .as_ref()
@@ -935,11 +934,23 @@ impl ConfigEditor {
             return;
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
-        if ui.button(t.recipe_builder).clicked() {
-            self.recipe_visible = true;
+        if !self.recipe_visible {
+            ui.heading(RichText::new(t.recipe_tools).size(27.));
+            ui.weak(&project.name);
+            ui.add_space(12.);
+            if ui
+                .add(Button::new(t.recipe_builder).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.recipe_visible = true;
+            }
         }
 
         if self.recipe_visible {
+            if !ui.visuals().dark_mode {
+                *ui.visuals_mut() = crate::design::visuals(false);
+                crate::design::surface(ui);
+            }
             if self.registry.index.is_none() && !self.busy() && !self.recipe_registry_requested {
                 self.recipe_registry_requested = true;
                 self.build_registry(ui.ctx(), project, root);
@@ -969,51 +980,28 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
-            let ctx = ui.ctx().clone();
-            let area = ctx.content_rect();
-            let width = (area.width() * 0.94).min(1440.);
-            let height = (area.height() * 0.90).min(920.);
-            let frame = Frame::popup(&ctx.style())
-                .inner_margin(16)
-                .corner_radius(10);
-            let modal_id = Id::new("recipe_builder_dialog");
-            let modal_area = Modal::default_area(modal_id).order(Order::Middle);
-            let response = Modal::new(modal_id)
-                .area(modal_area)
-                .frame(frame)
-                .show(&ctx, |ui| {
-                    ui.set_width(width - 32.);
-                    let header_action = self.recipe_view.show_header(ui, t);
-                    ui.separator();
-                    if let Some(error) = &self.error {
-                        ui.colored_label(ui.visuals().error_fg_color, t.config_error)
-                            .on_hover_text(error.to_string());
-                    } else if self.saved {
-                        ui.weak(t.config_saved);
-                    } else if busy {
-                        ui.spinner();
-                    }
-                    let body_height = (height - 32. - ui.min_rect().height()).max(120.);
-                    let body_action = ui
-                        .scope(|ui| {
-                            ui.set_max_height(body_height);
-                            self.recipe_view.show(
-                                ui,
-                                t,
-                                self.registry.index.as_ref(),
-                                &project.files,
-                                &assets,
-                                mode,
-                            )
-                        })
-                        .inner;
-                    body_action.or(header_action)
-                });
-            if response.should_close() {
-                self.recipe_visible = false;
-                self.recipe_registry_requested = false;
+            let header_action =
+                self.recipe_view
+                    .show_header(ui, t, self.registry.index.as_ref(), &assets);
+            ui.separator();
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, t.config_error)
+                    .on_hover_text(error.to_string());
+            } else if self.saved {
+                ui.weak(t.config_saved);
+            } else if busy {
+                ui.spinner();
             }
-            match response.inner {
+            let body_action = self.recipe_view.show(
+                ui,
+                t,
+                self.registry.index.as_ref(),
+                &project.files,
+                &assets,
+                mode,
+                project.minecraft.as_deref(),
+            );
+            match header_action.or(body_action) {
                 Some(recipe_view::Action::Close) => {
                     self.recipe_visible = false;
                     self.recipe_registry_requested = false;
@@ -1026,6 +1014,10 @@ impl ConfigEditor {
                         Ok(Update::RecipeSaved(path, document))
                     });
                 }
+                Some(recipe_view::Action::Export(path, data)) => self.spawn(ui.ctx(), move || {
+                    std::fs::write(path, data)?;
+                    Ok(Update::RecipeExported)
+                }),
                 None => {}
             }
         }
@@ -1277,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn recipe_dialog_picks_mod_machine_and_loads_template_in_both_languages() -> io::Result<()> {
+    fn recipe_page_picks_mod_machine_and_loads_template_in_both_languages() -> io::Result<()> {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
 
@@ -1364,11 +1356,14 @@ mod tests {
                 frame(&mut editor, vec![]);
                 finish_job(&mut editor);
                 let output = frame(&mut editor, vec![]);
-                let kind_button = position(&output, text.recipe_shaped).unwrap();
-                click(&mut editor, kind_button);
-
-                frame(&mut editor, vec![]);
-                let output = frame(&mut editor, vec![]);
+                if size.x >= 1920. {
+                    let board = position(&output, text.recipe_output).unwrap();
+                    let code = position(&output, text.recipe_code).unwrap();
+                    let catalog = position(&output, text.recipe_filter_all).unwrap();
+                    assert!(board.x < catalog.x && code.x < catalog.x);
+                    assert!(board.y < code.y && catalog.y < code.y);
+                    assert!(catalog.x > size.x * 0.5 && catalog.x < size.x);
+                }
                 let machine_button = position(&output, text.recipe_machine).unwrap();
                 assert!(machine_button.x > 0. && machine_button.x < size.x);
                 assert!(machine_button.y > 0. && machine_button.y < size.y);
@@ -1400,21 +1395,27 @@ mod tests {
                 let mut loaded = false;
                 while start.elapsed() < Duration::from_secs(3) {
                     let output = frame(&mut editor, vec![]);
-                    if position(&output, text.recipe_ingredients).is_some()
-                        && position(&output, text.recipe_results).is_some()
+                    if position(&output, text.recipe_json).is_some()
+                        && position(&output, text.recipe_ingredients).is_some()
+                        && (size.y < 500. || position(&output, text.recipe_results).is_some())
                     {
                         loaded = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                assert!(loaded, "machine ingredients and results should be visible");
+                assert!(
+                    loaded,
+                    "machine template should load at {size:?} after click at {crushing:?}"
+                );
 
                 let output = frame(&mut editor, vec![]);
                 assert!(position(&output, text.recipe_json).is_some());
                 assert!(position(&output, text.recipe_machine_choose).is_some());
-                let add = position(&output, text.recipe_add).unwrap();
-                click(&mut editor, add);
+                if size.y >= 500. {
+                    let add = position(&output, text.recipe_add).unwrap();
+                    click(&mut editor, add);
+                }
 
                 let output = frame(&mut editor, vec![]);
                 let close = position(&output, text.config_close).unwrap();
