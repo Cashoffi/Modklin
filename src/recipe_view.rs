@@ -913,7 +913,11 @@ impl RecipeView {
         let context = result.context;
         if let Some(id) = picked_id {
             if self.browser.active {
-                self.browser.pick = Some(id);
+                if self.browser.editing {
+                    self.held = Some(id);
+                } else {
+                    self.browser.pick = Some(id);
+                }
                 ui.ctx().request_repaint();
             } else if let Some(i) = self.slot_index {
                 if i == 9 {
@@ -3115,6 +3119,77 @@ impl RecipeView {
             });
     }
 
+    fn show_brush_bar(&mut self, ui: &mut Ui, t: &Text, registry: Option<&Registry>) {
+        let dark = ui.visuals().dark_mode;
+        let bg = if dark {
+            crate::design::BG_CARD
+        } else {
+            ui.visuals().faint_bg_color
+        };
+        let border = if dark {
+            Stroke::new(1.0_f32, crate::design::BORDER_DARK)
+        } else {
+            Stroke::new(1.0_f32, Color32::from_gray(210))
+        };
+        Frame::new()
+            .fill(bg)
+            .stroke(border)
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.set_min_height(22.);
+                    ui.label(
+                        RichText::new(t.recipe_brush)
+                            .size(12.)
+                            .strong()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    if let Some(id) = self.held.clone() {
+                        let lookup = id.strip_prefix('#').unwrap_or(&id);
+                        if let Some(Some(texture)) = self.textures.get(lookup) {
+                            ui.add(Image::new((texture.id(), vec2(20., 20.))));
+                        }
+                        let title = registry
+                            .and_then(|reg| resource(reg, lookup))
+                            .map_or(id.as_str(), |entry| entry.display_name(t.russian));
+                        let label_w = (ui.available_width() - 36.).max(40.);
+                        ui.allocate_ui(vec2(label_w, 20.), |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(title)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(ui.visuals().strong_text_color()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&id);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text(t.clear_selection)
+                                .clicked()
+                            {
+                                self.held = None;
+                            }
+                        });
+                    } else {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t.recipe_brush_hint)
+                                    .size(11.5)
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            });
+    }
+
     fn show_edit_parameters_card(&mut self, ui: &mut Ui, t: &Text, minecraft: Option<&str>) {
         let dark = ui.visuals().dark_mode;
         let card_bg = if dark {
@@ -3135,6 +3210,39 @@ impl RecipeView {
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let is_crafting = self
+                    .browser
+                    .category_id()
+                    .is_some_and(crate::recipe_dump::is_crafting_category)
+                    || matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless);
+                if is_crafting {
+                    ui.horizontal_wrapped(|ui| {
+                        let shaped = self.draft.kind != Kind::Shapeless;
+                        for (active, kind, text_label) in [
+                            (shaped, Kind::Shaped, t.recipe_craft_shaped),
+                            (!shaped, Kind::Shapeless, t.recipe_craft_shapeless),
+                        ] {
+                            let btn =
+                                Button::new(RichText::new(text_label).size(12.).color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                }))
+                                .fill(if active {
+                                    crate::design::ACCENT
+                                } else if dark {
+                                    crate::design::BG_PANEL
+                                } else {
+                                    Color32::from_gray(230)
+                                });
+                            if ui.add(btn).clicked() && !active {
+                                self.draft.kind = kind;
+                                self.sync_browser_slots();
+                            }
+                        }
+                    });
+                    ui.add_space(6.);
+                }
                 ui.horizontal_wrapped(|ui| {
                     if self.draft.kind != Kind::Custom {
                         ui.label(
@@ -3515,6 +3623,12 @@ impl RecipeView {
                         ui.weak(t.recipe_archive_error);
                         return;
                     }
+                    if this.held.is_some() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        this.held = None;
+                        ui.ctx().request_repaint();
+                    }
+                    this.show_brush_bar(ui, t, registry);
+                    ui.add_space(6.);
                     this.dump_card(ui, t, registry, visible);
                     ui.add_space(8.);
                     if this.browser.patch_failed {
@@ -4532,6 +4646,237 @@ mod tests {
         assert!(text_pos(&out_edit, t.recipe_code).is_some());
         assert!(text_pos(&out_edit, t.recipe_save).is_some());
         assert!(text_pos(&out_edit, "1 / 2").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn three_column_brush_drag_paint_and_shapeless_toggle() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let dump_dir = game.join(".modklin/dump");
+        std::fs::create_dir_all(dump_dir.join("recipes"))?;
+        std::fs::write(dump_dir.join("meta.json"), r#"{"viewer":"emi"}"#)?;
+        std::fs::write(
+            dump_dir.join("categories.json"),
+            r#"[{"id":"minecraft:crafting","title":"Crafting","width":116,"height":54}]"#,
+        )?;
+        // Incomplete 5-slot cross recipe (missing 4 corners)
+        let cross = json!({
+            "id": "demo:cross",
+            "category_id": "minecraft:crafting",
+            "slots": [
+                {"x":18,"y":0,"width":18,"height":18,"role":"input","kind":"item","entries":["minecraft:string"]},
+                {"x":0,"y":18,"width":18,"height":18,"role":"input","kind":"item","entries":["minecraft:leather"]},
+                {"x":18,"y":18,"width":18,"height":18,"role":"input","kind":"item","entries":["minecraft:chest"]},
+                {"x":36,"y":18,"width":18,"height":18,"role":"input","kind":"item","entries":["minecraft:leather"]},
+                {"x":18,"y":36,"width":18,"height":18,"role":"input","kind":"item","entries":["minecraft:leather"]},
+                {"x":94,"y":18,"width":26,"height":26,"role":"output","kind":"item","entries":["demo:backpack"],"count":1}
+            ]
+        });
+        std::fs::write(
+            dump_dir.join("recipes/all.json"),
+            json!([cross]).to_string(),
+        )?;
+        let data = crate::recipe_dump::load(game).unwrap();
+
+        let mut view = RecipeView::default();
+        view.browser.data = Some(std::sync::Arc::new(data));
+        view.browser.filter(None);
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::design::apply_theme(&ctx, false);
+        let t = Language::Russian.text();
+        let assets = Source {
+            game: game.to_path_buf(),
+            asset_sources: Default::default(),
+            client: None,
+        };
+        let render = |view: &mut RecipeView, events: Vec<Event>| -> FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 900.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let _ = view.show_header(ui, t, None, &assets);
+                        let _ = view.show(
+                            ui,
+                            t,
+                            None,
+                            &[],
+                            &assets,
+                            Availability {
+                                kubejs: true,
+                                writable: true,
+                                busy: false,
+                            },
+                            Some("1.21.1"),
+                        );
+                    });
+                },
+            )
+        };
+        let text_pos = |output: &FullOutput, needle: &str| -> Option<Pos2> {
+            fn find(shape: &Shape, needle: &str) -> Option<Pos2> {
+                match shape {
+                    Shape::Text(text) if text.galley.text() == needle => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, needle)),
+                    _ => None,
+                }
+            }
+            output.shapes.iter().find_map(|c| find(&c.shape, needle))
+        };
+        let input_slot_bounds = |output: &FullOutput| -> Vec<Pos2> {
+            let update = output.platform_output.accesskit_update.as_ref().unwrap();
+            let mut pts: Vec<Pos2> = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    if node.label() == Some("input") {
+                        let b = node.bounds()?;
+                        Some(pos2(
+                            ((b.x0 + b.x1) * 0.5) as f32,
+                            ((b.y0 + b.y1) * 0.5) as f32,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            pts.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+            pts
+        };
+
+        // 1. In Browse mode, incomplete 5-slot recipe is normalized to 9 input slots (4 empty corners)
+        let out_browse = render(&mut view, vec![]);
+        assert_eq!(input_slot_bounds(&out_browse).len(), 4);
+
+        // 2. Enter Edit mode -> set brush -> LMB drag across two empty corner slots -> both painted!
+        let edit_pos = text_pos(&out_browse, t.recipe_edit_exact).unwrap();
+        for pressed in [true, false] {
+            render(
+                &mut view,
+                vec![
+                    Event::PointerMoved(edit_pos),
+                    Event::PointerButton {
+                        pos: edit_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        view.held = Some("minecraft:gold_ingot".into());
+        let out_edit = render(&mut view, vec![]);
+        let corners = input_slot_bounds(&out_edit);
+        assert_eq!(corners.len(), 4);
+        let p0 = corners[0];
+        let p1 = corners[1];
+        render(
+            &mut view,
+            vec![
+                Event::PointerMoved(p0),
+                Event::PointerButton {
+                    pos: p0,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        render(&mut view, vec![Event::PointerMoved(p1)]);
+        render(
+            &mut view,
+            vec![Event::PointerButton {
+                pos: p1,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            view.browser.slots[0].entries,
+            vec!["minecraft:gold_ingot".to_string()]
+        );
+        assert_eq!(
+            view.browser.slots[2].entries,
+            vec!["minecraft:gold_ingot".to_string()]
+        );
+
+        // 3. MMB eyedropper picks minecraft:string from top-center slot, Esc clears brush
+        let string_pos = crate::item_picker::item_position(&out_edit, "minecraft:string").unwrap();
+        for pressed in [true, false] {
+            render(
+                &mut view,
+                vec![
+                    Event::PointerMoved(string_pos),
+                    Event::PointerButton {
+                        pos: string_pos,
+                        button: PointerButton::Middle,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(view.held.as_deref(), Some("minecraft:string"));
+        render(
+            &mut view,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(view.held.is_none());
+
+        // 4. Switch Shaped -> Shapeless toggle -> generates event.shapeless(...) and crafting_shapeless JSON
+        let out_before_toggle = render(&mut view, vec![]);
+        let shapeless_pos = text_pos(&out_before_toggle, t.recipe_craft_shapeless).unwrap();
+        for pressed in [true, false] {
+            render(
+                &mut view,
+                vec![
+                    Event::PointerMoved(shapeless_pos),
+                    Event::PointerButton {
+                        pos: shapeless_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(view.draft.kind, Kind::Shapeless);
+        let frag = view.draft.fragment().unwrap();
+        assert!(frag.contains("event.shapeless("), "{frag}");
+        let raw_json = view.draft.recipe_json(Some("1.21.1")).unwrap();
+        assert!(
+            raw_json.contains("minecraft:crafting_shapeless"),
+            "{raw_json}"
+        );
+
+        // 5. Importing an existing crafting_shapeless recipe keeps Shapeless mode
+        view.apply_imported_recipe(
+            "minecraft:oak_planks".into(),
+            json!({
+                "type": "minecraft:crafting_shapeless",
+                "ingredients": [{"item": "minecraft:oak_log"}],
+                "result": {"id": "minecraft:oak_planks", "count": 4}
+            })
+            .to_string(),
+            true,
+        );
+        assert_eq!(view.draft.kind, Kind::Shapeless);
+        assert!(view.draft.fragment().unwrap().contains("event.shapeless("));
         Ok(())
     }
 }

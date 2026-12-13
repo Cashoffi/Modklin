@@ -228,16 +228,22 @@ impl<'a> ItemPickerWidget<'a> {
                         let marked = favorites.contains(&entry.id);
                         let accent = crate::design::ACCENT;
                         let selected = self.selected == Some(entry.id.as_str());
+                        let fill = if selected {
+                            Color32::from_rgba_unmultiplied(124, 93, 250, 42)
+                        } else {
+                            Color32::from_gray(24)
+                        };
                         let border = if selected || response.hovered() || response.has_focus() {
                             accent
                         } else {
                             Color32::from_white_alpha(15)
                         };
-                        ui.painter().rect_filled(rect, 6, Color32::from_gray(24));
+                        let stroke_w = if selected { 2.0_f32 } else { 1.0_f32 };
+                        ui.painter().rect_filled(rect, 6, fill);
                         ui.painter().rect_stroke(
                             rect,
                             6,
-                            Stroke::new(1_f32, border),
+                            Stroke::new(stroke_w, border),
                             StrokeKind::Inside,
                         );
                         if let Some(Some(texture)) = self.textures.get(&entry.id) {

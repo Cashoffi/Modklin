@@ -251,6 +251,76 @@ impl Slot {
         })
     }
 }
+pub fn is_crafting_category(category: &str) -> bool {
+    matches!(
+        category,
+        "minecraft:crafting" | "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
+    )
+}
+
+pub fn crafting_grid_origin(slots: &[Slot]) -> (i32, i32) {
+    let inputs: Vec<&Slot> = slots.iter().filter(|s| s.role == "input").collect();
+    if inputs.is_empty() {
+        return (0, 0);
+    }
+    let axis = |coords: Vec<i32>| -> i32 {
+        let min = *coords.iter().min().unwrap_or(&0);
+        let max = *coords.iter().max().unwrap_or(&0);
+        if (34..=38).contains(&(max - min)) && min >= 0 {
+            min
+        } else {
+            min.rem_euclid(18)
+        }
+    };
+    let bx = axis(inputs.iter().map(|s| s.x).collect());
+    let by = axis(inputs.iter().map(|s| s.y).collect());
+    (bx, by)
+}
+
+pub fn normalize_crafting_slots(category: &str, slots: Vec<Slot>) -> Vec<Slot> {
+    if !is_crafting_category(category) {
+        return slots;
+    }
+    let (base_x, base_y) = crafting_grid_origin(&slots);
+    let mut inputs = Vec::new();
+    let mut others = Vec::new();
+    for s in slots {
+        if s.role == "input" {
+            inputs.push(s);
+        } else {
+            others.push(s);
+        }
+    }
+    let mut normalized = Vec::with_capacity(9 + others.len());
+    for row in 0..3 {
+        for col in 0..3 {
+            let gx = base_x + col * 18;
+            let gy = base_y + row * 18;
+            if let Some(pos) = inputs
+                .iter()
+                .position(|s| (s.x - gx).abs() <= 2 && (s.y - gy).abs() <= 2)
+            {
+                normalized.push(inputs.remove(pos));
+            } else {
+                normalized.push(Slot {
+                    x: gx,
+                    y: gy,
+                    width: 18,
+                    height: 18,
+                    role: "input".into(),
+                    kind: "item".into(),
+                    entries: vec![],
+                    count: 1,
+                    chance: 1.,
+                });
+            }
+        }
+    }
+    normalized.extend(inputs);
+    normalized.extend(others);
+    normalized
+}
+
 pub fn empty_slots(category: &str, source: &[Slot]) -> Vec<Slot> {
     let mut slots = source.to_vec();
     for s in &mut slots {
@@ -260,27 +330,7 @@ pub fn empty_slots(category: &str, source: &[Slot]) -> Vec<Slot> {
             s.chance = 1.;
         }
     }
-    // Shaped recipes may omit unoccupied squares from the dump.
-    if category == "minecraft:crafting" {
-        for y in [0, 18, 36] {
-            for x in [0, 18, 36] {
-                if !slots.iter().any(|s| s.x == x && s.y == y) {
-                    slots.push(Slot {
-                        x,
-                        y,
-                        width: 18,
-                        height: 18,
-                        role: "input".into(),
-                        kind: "item".into(),
-                        entries: vec![],
-                        count: 1,
-                        chance: 1.,
-                    });
-                }
-            }
-        }
-    }
-    slots
+    normalize_crafting_slots(category, slots)
 }
 
 // EMI describes the layout, not the serializer. Only patch fields that were
@@ -387,6 +437,7 @@ pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
         ticks: kind.default_ticks(),
         ..Default::default()
     };
+    let (base_x, base_y) = crafting_grid_origin(slots);
     let mut inputs = vec![];
     let mut results = vec![];
     for s in slots {
@@ -420,7 +471,9 @@ pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
                 value["count"] = json!(s.count)
             }
             let index = if kind == Kind::Shaped {
-                (s.y.max(0) / 18 * 3 + s.x.max(0) / 18) as usize
+                let col = ((s.x - base_x + 9).max(0) / 18).clamp(0, 2);
+                let row = ((s.y - base_y + 9).max(0) / 18).clamp(0, 2);
+                (row * 3 + col) as usize
             } else {
                 inputs.len()
             };
@@ -609,5 +662,41 @@ mod tests {
         assert_eq!(dump.game, tmp.path());
         assert!(dump.notes[0].contains("recipes.json"));
         Ok(())
+    }
+
+    #[test]
+    fn normalizes_incomplete_crafting_grid_to_nine_slots() {
+        // 5-slot cross crafting recipe (e.g. Sophisticated Backpacks) + 1 output
+        let cross: Vec<Slot> = serde_json::from_value(json!([
+            {"role":"input","kind":"item","x":18,"y":0,"width":18,"height":18,"entries":["minecraft:string"]},
+            {"role":"input","kind":"item","x":0,"y":18,"width":18,"height":18,"entries":["minecraft:leather"]},
+            {"role":"input","kind":"item","x":18,"y":18,"width":18,"height":18,"entries":["minecraft:chest"]},
+            {"role":"input","kind":"item","x":36,"y":18,"width":18,"height":18,"entries":["minecraft:leather"]},
+            {"role":"input","kind":"item","x":18,"y":36,"width":18,"height":18,"entries":["minecraft:leather"]},
+            {"role":"output","kind":"item","x":94,"y":18,"width":26,"height":26,"entries":["demo:backpack"]}
+        ]))
+        .unwrap();
+        let normalized = normalize_crafting_slots("minecraft:crafting", cross);
+        let inputs: Vec<&Slot> = normalized.iter().filter(|s| s.role == "input").collect();
+        assert_eq!(inputs.len(), 9);
+        // Empty corners must be filled at (0,0), (36,0), (0,36), (36,36)
+        assert!(inputs[0].entries.is_empty() && inputs[0].x == 0 && inputs[0].y == 0);
+        assert!(inputs[2].entries.is_empty() && inputs[2].x == 36 && inputs[2].y == 0);
+        assert!(inputs[6].entries.is_empty() && inputs[6].x == 0 && inputs[6].y == 36);
+        assert!(inputs[8].entries.is_empty() && inputs[8].x == 36 && inputs[8].y == 36);
+        assert_eq!(inputs[4].entries, vec!["minecraft:chest"]);
+
+        let shaped = draft("minecraft:crafting", &normalized, true);
+        assert_eq!(shaped.kind, Kind::Shaped);
+        assert!(shaped.ingredients[0].is_none());
+        assert_eq!(shaped.ingredients[1].as_deref(), Some("minecraft:string"));
+        assert_eq!(shaped.ingredients[4].as_deref(), Some("minecraft:chest"));
+
+        let shapeless = draft("minecraft:crafting_shapeless", &normalized, true);
+        assert_eq!(shapeless.kind, Kind::Shapeless);
+        assert_eq!(
+            shapeless.ingredients.iter().filter(|x| x.is_some()).count(),
+            5
+        );
     }
 }

@@ -482,7 +482,6 @@ impl RecipeView {
         registry: Option<&Registry>,
         visible: &mut Vec<String>,
     ) {
-        let my_recipes = &self.my_recipes;
         let b = &mut self.browser;
         let d = b.data.clone().unwrap();
         if b.pages.is_empty() {
@@ -501,7 +500,7 @@ impl RecipeView {
         let c = &d.categories[key.0];
         let r = &c.recipes[key.1];
         let resolved_id = resolved_recipe_id(&r.id, registry);
-        let status = entry_status(&resolved_id, my_recipes);
+        let status = entry_status(&resolved_id, &self.my_recipes);
         let dark = ui.visuals().dark_mode;
 
         let card_bg = if dark {
@@ -517,6 +516,7 @@ impl RecipeView {
 
         let mut next_page = b.page;
         let mut clear_requested = false;
+        let mut slots_changed = false;
         Frame::new()
             .fill(card_bg)
             .stroke(card_border)
@@ -638,9 +638,11 @@ impl RecipeView {
                             self.editing_entry_id = None;
                         }
                     } else {
-                        b.slots = r.slots.clone();
-                        self.draft = recipe_dump::draft(&c.id, &b.slots, modern);
-                        self.editing_entry_id = None;
+                        b.slots = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
+                        if !(b.editing && self.draft.replaces) {
+                            self.draft = recipe_dump::draft(&c.id, &b.slots, modern);
+                            self.editing_entry_id = None;
+                        }
                     }
                     b.current = Some(key);
                     b.selected = None;
@@ -709,8 +711,10 @@ impl RecipeView {
                                 vec2(s.width as f32, s.height as f32) * scale,
                             )
                         };
+                        let is_crafting = recipe_dump::is_crafting_category(&c.id);
                         let reference = &c.recipes[0].slots;
-                        let dynamic = bg.is_some()
+                        let dynamic = !is_crafting
+                            && bg.is_some()
                             && reference.iter().map(bounds).ne(b.slots.iter().map(bounds));
                         if dynamic {
                             for old in reference {
@@ -721,6 +725,42 @@ impl RecipeView {
                                     ui.painter().rect_filled(rect_for(old), 0., EMI_SURFACE);
                                 }
                             }
+                        }
+                        let paint_state_id = ui.id().with("recipe_grid_paint_mode");
+                        let mut paint_mode = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<Option<bool>>(paint_state_id).flatten());
+                        let (
+                            pointer_pos,
+                            primary_pressed,
+                            primary_down,
+                            secondary_pressed,
+                            secondary_down,
+                            middle_clicked,
+                        ) = ui.input(|i| {
+                            (
+                                i.pointer.latest_pos().or_else(|| i.pointer.interact_pos()),
+                                i.pointer.button_pressed(PointerButton::Primary),
+                                i.pointer.button_down(PointerButton::Primary),
+                                i.pointer.button_pressed(PointerButton::Secondary),
+                                i.pointer.button_down(PointerButton::Secondary),
+                                i.pointer.button_clicked(PointerButton::Middle),
+                            )
+                        });
+                        if b.editing
+                            && (primary_pressed || secondary_pressed)
+                            && let Some(pos) = pointer_pos
+                            && b.slots
+                                .iter()
+                                .any(|s| s.role != "catalyst" && rect_for(s).contains(pos))
+                        {
+                            paint_mode = Some(primary_pressed);
+                        }
+                        if !b.editing
+                            || (!primary_down && paint_mode == Some(true))
+                            || (!secondary_down && paint_mode == Some(false))
+                        {
+                            paint_mode = None;
                         }
                         let mut changed = false;
                         let creating = b.creating();
@@ -737,19 +777,48 @@ impl RecipeView {
                                     s.entries.first().map_or(s.role.as_str(), String::as_str),
                                 )
                             });
-                            if (creating && s.entries.is_empty())
-                                || bg.is_none()
-                                || dynamic && !reference.iter().any(|old| bounds(old) == bounds(s))
+                            if bg.is_none()
+                                || (s.entries.is_empty() && (creating || is_crafting))
+                                || (dynamic
+                                    && !reference.iter().any(|old| bounds(old) == bounds(s)))
                             {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
                             }
+                            let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
                             if b.editing && s.role != "catalyst" {
-                                if resp.clicked() || resp.secondary_clicked() {
-                                    b.selected = Some(i);
+                                if (resp.middle_clicked() || (middle_clicked && slot_contains))
+                                    && let Some(id) = s.entries.first()
+                                {
+                                    self.held = Some(id.clone());
                                 }
-                                if resp.secondary_clicked() {
-                                    s.entries.clear();
-                                    changed = true;
+                                if resp.clicked()
+                                    || (paint_mode == Some(true) && primary_down && slot_contains)
+                                {
+                                    b.selected = Some(i);
+                                    if let Some(id) = self.held.as_ref()
+                                        && (!s.output() || !id.starts_with('#'))
+                                    {
+                                        let kind = if id.starts_with('#') { "tag" } else { "item" };
+                                        if s.entries.first().map(String::as_str)
+                                            != Some(id.as_str())
+                                            || s.kind != kind
+                                        {
+                                            s.kind = kind.into();
+                                            s.entries = vec![id.clone()];
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if resp.secondary_clicked()
+                                    || (paint_mode == Some(false)
+                                        && secondary_down
+                                        && slot_contains)
+                                {
+                                    b.selected = Some(i);
+                                    if !s.entries.is_empty() {
+                                        s.entries.clear();
+                                        changed = true;
+                                    }
                                 }
                                 if b.selected == Some(i)
                                     && let Some(id) = b.pick.take()
@@ -761,7 +830,10 @@ impl RecipeView {
                                     changed = true;
                                 }
                             }
-                            if resp.hovered() || b.selected == Some(i) {
+                            if resp.hovered()
+                                || (b.editing && paint_mode.is_some() && slot_contains)
+                                || b.selected == Some(i)
+                            {
                                 ui.painter()
                                     .rect_filled(rect, 0., Color32::from_white_alpha(65));
                             }
@@ -923,36 +995,9 @@ impl RecipeView {
                                 }
                             });
                         }
-                        if changed && let Some(raw) = &b.original_json {
-                            if let Some(json) = recipe_dump::patch_original(raw, &r.slots, &b.slots)
-                            {
-                                self.draft.custom = json;
-                                self.draft.output = b
-                                    .slots
-                                    .iter()
-                                    .find(|s| s.output())
-                                    .and_then(|s| s.entries.first())
-                                    .cloned();
-                                b.patch_failed = false;
-                            } else {
-                                b.patch_failed = true;
-                            }
-                        } else if changed {
-                            let build = if creating {
-                                recipe_dump::new_draft
-                            } else {
-                                recipe_dump::draft
-                            };
-                            let mut draft = build(&c.id, &b.slots, modern);
-                            draft.id = self.draft.id.clone();
-                            draft.replaces = self.draft.replaces;
-                            if draft.replaces && self.draft.kind != Kind::Custom {
-                                draft.kind = self.draft.kind;
-                            }
-                            draft.ticks = self.draft.ticks;
-                            draft.experience = self.draft.experience;
-                            self.draft = draft;
-                        }
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(paint_state_id, paint_mode));
+                        slots_changed = changed;
                     });
                 let _ = inner_frame;
                 ui.add_space(8.);
@@ -1013,10 +1058,13 @@ impl RecipeView {
             ui.ctx().request_repaint();
             return;
         }
-        b.page = next_page;
+        if slots_changed {
+            self.sync_browser_slots();
+        }
+        self.browser.page = next_page;
         if let Some((id, uses)) = nav {
-            b.navigate(Some(&id), uses);
-            b.apply_status_filter(my_recipes, registry);
+            self.browser.navigate(Some(&id), uses);
+            self.browser.apply_status_filter(&self.my_recipes, registry);
             ui.ctx().request_repaint();
         }
     }
@@ -1072,10 +1120,20 @@ impl RecipeView {
             } else {
                 recipe_dump::draft
             };
-            let mut draft = build(&c.id, &b.slots, modern);
+            let effective_cat =
+                if self.draft.kind == Kind::Shapeless && recipe_dump::is_crafting_category(&c.id) {
+                    "minecraft:crafting_shapeless"
+                } else {
+                    c.id.as_str()
+                };
+            let mut draft = build(effective_cat, &b.slots, modern);
             draft.id = self.draft.id.clone();
             draft.replaces = self.draft.replaces;
-            if draft.replaces && self.draft.kind != Kind::Custom {
+            if matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless)
+                && matches!(draft.kind, Kind::Shaped | Kind::Shapeless)
+            {
+                draft.kind = self.draft.kind;
+            } else if draft.replaces && self.draft.kind != Kind::Custom {
                 draft.kind = self.draft.kind;
             }
             draft.ticks = self.draft.ticks;
