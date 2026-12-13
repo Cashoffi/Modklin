@@ -30,6 +30,7 @@ pub struct Machine {
 
 #[derive(Default)]
 pub struct Machines {
+    pub tags: crate::recipe_dump::Tags,
     pub outputs: HashMap<String, Vec<String>>,
     pub entries: Vec<Machine>,
     pub limited: bool,
@@ -345,6 +346,79 @@ impl Source {
     #[cfg(test)]
     pub fn machines(&self, recipes: Vec<RecipeRef>) -> Machines {
         self.catalog(VersionProfile::default(), recipes)
+    }
+    pub fn item_tags(&self, refs: Vec<RecipeRef>) -> crate::recipe_dump::Tags {
+        let mut tags = crate::recipe_dump::Tags::new();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for r in refs.into_iter().take(MAX_CATALOG_FILES) {
+            groups.entry(r.source).or_default().push(r.id);
+        }
+        let mut remaining = MAX_CATALOG_BYTES;
+        for (source, ids) in groups {
+            let Ok(mut files) = self.open(&source) else {
+                continue;
+            };
+            for id in ids {
+                if remaining == 0 {
+                    break;
+                }
+                let limit = MAX_JSON.min(remaining);
+                let bytes = if source.starts_with("datapacks/") && source.ends_with(".json") {
+                    files.bytes(&source, limit)
+                } else {
+                    files.data_json_bytes(
+                        &source,
+                        id.trim_start_matches('#'),
+                        "tags/item",
+                        "tags/items",
+                        limit,
+                    )
+                };
+                let Ok(bytes) = bytes else { continue };
+                remaining -= bytes.len() as u64;
+                let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let Some(values) = v["values"].as_array() else {
+                    continue;
+                };
+                tags.insert(
+                    id,
+                    values
+                        .iter()
+                        .filter_map(|x| x.as_str().or_else(|| x["id"].as_str()))
+                        .map(String::from)
+                        .collect(),
+                );
+            }
+        }
+        // Resolve nested tags without following cycles or expanding unbounded lists.
+        let mut resolved = crate::recipe_dump::Tags::new();
+        let mut budget = 500000;
+        for key in tags.keys() {
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![key];
+            let mut items = vec![];
+            while let Some(id) = stack.pop() {
+                if budget == 0 {
+                    break;
+                }
+                budget -= 1;
+                if !seen.insert(id) {
+                    continue;
+                }
+                if let Some(children) = tags.get(id) {
+                    stack.extend(children.iter().rev());
+                } else if !id.starts_with('#') {
+                    items.push(id.clone())
+                }
+            }
+            resolved.insert(key.clone(), items);
+            if budget == 0 {
+                break;
+            }
+        }
+        resolved
     }
     pub fn catalog(&self, profile: VersionProfile, recipes: Vec<RecipeRef>) -> Machines {
         let limited = recipes.len() > MAX_CATALOG_FILES;

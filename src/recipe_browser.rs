@@ -1,0 +1,656 @@
+use super::*;
+use crate::recipe_dump::{self, Dump, Slot, Tags};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(super) struct Browser {
+    pending: Option<Receiver<Option<Dump>>>,
+    pub data: Option<Arc<Dump>>,
+    pub active: bool,
+    pub pages: Vec<(usize, Vec<usize>)>,
+    category: usize,
+    page: usize,
+    offset: usize,
+    slots: Vec<Slot>,
+    selected: Option<usize>,
+    current: Option<(usize, usize)>,
+    backgrounds: HashMap<String, Option<TextureHandle>>,
+    loading: Option<Receiver<Icons>>,
+    pub query: String,
+}
+impl Browser {
+    pub fn start(&mut self, game: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        *self = Self {
+            pending: Some(rx),
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            let _ = tx.send(recipe_dump::load(&game));
+        });
+    }
+    pub fn poll(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80))
+                }
+                result => {
+                    self.pending = None;
+                    self.data = result.ok().flatten().map(Arc::new);
+                    self.filter(None);
+                }
+            }
+        }
+        if let Some(rx) = &self.loading {
+            match rx.try_recv() {
+                Ok((name, icon)) => {
+                    self.loading = None;
+                    self.backgrounds.insert(
+                        name.clone(),
+                        icon.map(|i| {
+                            ctx.load_texture(
+                                name,
+                                ColorImage::from_rgba_unmultiplied([i.width, i.height], &i.rgba),
+                                TextureOptions::NEAREST,
+                            )
+                        }),
+                    );
+                }
+                Err(TryRecvError::Disconnected) => self.loading = None,
+                _ => {}
+            }
+        }
+    }
+    pub fn original(&self, registry: &Registry) -> Option<RecipeRef> {
+        let (ci, pages) = self.pages.get(self.category)?;
+        let recipe = &self.data.as_ref()?.categories[*ci].recipes[pages[self.page]];
+        let id = recipe_dump::source_id(&recipe.id)?;
+        let index = registry
+            .entries
+            .binary_search_by(|entry| {
+                (entry.kind, entry.id.as_str()).cmp(&(ResourceKind::Recipe, id.as_str()))
+            })
+            .ok()?;
+        Some(RecipeRef {
+            id,
+            source: registry.entries[index].source.clone(),
+        })
+    }
+    pub fn filter(&mut self, item: Option<&str>) {
+        let Some(d) = &self.data else { return };
+        self.active = true;
+        self.category = 0;
+        self.offset = 0;
+        self.page = 0;
+        self.current = None;
+        self.pages.clear();
+        let q = self.query.trim().to_lowercase();
+        for (i, c) in d.categories.iter().enumerate() {
+            let all = q.is_empty() || c.title.to_lowercase().contains(&q) || c.id.contains(&q);
+            let pages: Vec<_> = c
+                .recipes
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    if let Some(id) = item {
+                        r.slots.iter().any(|s| s.matches(id, &d.tags))
+                    } else {
+                        all || r.id.contains(&q)
+                            || r.slots
+                                .iter()
+                                .any(|s| s.entries.iter().any(|id| id.contains(&q)))
+                    }
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !pages.is_empty() {
+                self.pages.push((i, pages))
+            }
+        }
+    }
+    fn background(&mut self, ctx: &Context, game: &Path, name: &str) -> Option<TextureId> {
+        if let Some(tex) = self.backgrounds.get(name) {
+            return tex.as_ref().map(TextureHandle::id);
+        }
+        if self.loading.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.loading = Some(rx);
+            let (game, name, ctx) = (game.to_owned(), name.to_owned(), ctx.clone());
+            std::thread::spawn(move || {
+                let icon = recipe_dump::background(&game, &name);
+                let _ = tx.send((name, icon));
+                ctx.request_repaint();
+            });
+        }
+        None
+    }
+}
+pub(super) fn cycle<'a>(ctx: &Context, id: &'a str, tags: &'a Tags) -> &'a str {
+    let Some(items) = tags.get(id).filter(|v| !v.is_empty()) else {
+        return id;
+    };
+    let time = ctx.input(|i| i.time);
+    if items.len() > 1 {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(1. - time.fract()));
+    }
+    &items[time as usize % items.len()]
+}
+fn paint(
+    ui: &Ui,
+    rect: Rect,
+    id: &str,
+    textures: &HashMap<String, Option<TextureHandle>>,
+    visible: &mut Vec<String>,
+) {
+    visible.push(id.into());
+    if let Some(Some(tex)) = textures.get(id) {
+        ui.painter().image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            id.rsplit(':')
+                .next()
+                .unwrap_or(id)
+                .chars()
+                .take(3)
+                .collect::<String>(),
+            FontId::monospace(11.),
+            EMI_INK,
+        );
+    }
+}
+fn step(ui: &mut Ui, index: &mut usize, len: usize, title: &str, width: f32) -> bool {
+    let before = *index;
+    if ui.add_enabled(len > 1, Button::new("‹")).clicked() {
+        *index = (*index + len - 1) % len
+    }
+    ui.add_sized(
+        [width, 24.],
+        Label::new(RichText::new(title).strong()).truncate(),
+    )
+    .on_hover_text(title);
+    if ui.add_enabled(len > 1, Button::new("›")).clicked() {
+        *index = (*index + 1) % len
+    }
+    before != *index
+}
+impl RecipeView {
+    pub(super) fn dump_card(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        assets: &Source,
+        visible: &mut Vec<String>,
+        minecraft: Option<&str>,
+    ) {
+        let b = &mut self.browser;
+        let d = b.data.clone().unwrap();
+        if b.pages.is_empty() {
+            ui.weak(t.no_matches);
+            return;
+        }
+        let width = ui.available_width().min(610.);
+        let cap = ((width - 62.) / 40.).floor().max(1.) as usize;
+        let last = b.pages.len().saturating_sub(cap);
+        b.offset = b.offset.min(last);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(2., 0.);
+            if ui
+                .add_enabled(b.offset > 0, Button::new("‹").min_size(vec2(26., 38.)))
+                .clicked()
+            {
+                b.offset = b.offset.saturating_sub(cap)
+            }
+            for i in b.offset..(b.offset + cap).min(b.pages.len()) {
+                let c = &d.categories[b.pages[i].0];
+                let (rect, r) = ui.allocate_exact_size(Vec2::splat(38.), Sense::click());
+                r.widget_info(|| {
+                    WidgetInfo::selected(
+                        WidgetType::SelectableLabel,
+                        true,
+                        b.category == i,
+                        &c.title,
+                    )
+                });
+                if r.clicked() {
+                    b.category = i;
+                    b.page = 0;
+                }
+                draw_jei_panel(ui, rect);
+                if i != b.category && !r.hovered() {
+                    ui.painter()
+                        .rect_filled(rect.shrink(2.), 0., Color32::from_black_alpha(55));
+                }
+                if i == b.category {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min, vec2(38., 3.)),
+                        0.,
+                        crate::design::ACCENT,
+                    );
+                }
+                let id = c
+                    .icon_item
+                    .as_ref()
+                    .or(c.workstations.first())
+                    .or_else(|| {
+                        c.recipes
+                            .first()?
+                            .slots
+                            .iter()
+                            .find(|s| s.output())?
+                            .entries
+                            .first()
+                    })
+                    .unwrap_or(&c.id);
+                paint(ui, rect.shrink(5.), id, &self.textures, visible);
+                r.on_hover_text(&c.title);
+            }
+            if ui
+                .add_enabled(b.offset < last, Button::new("›").min_size(vec2(26., 38.)))
+                .clicked()
+            {
+                b.offset = (b.offset + cap).min(last)
+            }
+        });
+        let panel = Frame::new()
+            .fill(EMI_SURFACE)
+            .stroke(Stroke::new(2_f32, Color32::BLACK))
+            .inner_margin(10)
+            .show(ui, |ui| {
+                *ui.visuals_mut() = crate::design::visuals(true);
+                ui.set_width(width - 24.);
+                ui.spacing_mut().item_spacing = vec2(5., 6.);
+                ui.horizontal(|ui| {
+                    let title = &d.categories[b.pages[b.category].0].title;
+                    if step(
+                        ui,
+                        &mut b.category,
+                        b.pages.len(),
+                        title,
+                        (width - 240.).max(60.),
+                    ) {
+                        b.page = 0;
+                        b.offset = (b.category / cap * cap).min(last);
+                    }
+                    let n = b.pages[b.category].1.len();
+                    let page = format!("{} / {}", b.page + 1, n);
+                    step(ui, &mut b.page, n, &page, 90.);
+                });
+                let (ci, pages) = &b.pages[b.category];
+                let key = (*ci, pages[b.page]);
+                let c = &d.categories[key.0];
+                let r = &c.recipes[key.1];
+                let modern = self.profile.format == crate::mc_version_profile::Format::Components;
+                if b.current != Some(key) {
+                    b.current = Some(key);
+                    b.selected = None;
+                    b.slots = r.slots.clone();
+                    self.draft = recipe_dump::draft(&c.id, &b.slots, modern);
+                    self.show_json = false;
+                    self.editing_entry_id = None;
+                    self.template_origin = None;
+                }
+                let size = vec2(
+                    c.width.max(r.width).clamp(1, 4096) as f32,
+                    c.height.max(r.height).clamp(1, 4096) as f32,
+                );
+                let scale = (ui.available_width() / size.x).min(3.);
+                let bg = c
+                    .background_png
+                    .as_deref()
+                    .and_then(|name| b.background(ui.ctx(), &assets.game, name));
+                let (area, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), size.y * scale),
+                    Sense::hover(),
+                );
+                let origin = area.center() - size * scale * 0.5;
+                if let Some(tex) = bg {
+                    ui.painter().image(
+                        tex,
+                        Rect::from_min_size(origin, vec2(c.width as f32, c.height as f32) * scale),
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                }
+                if self.draft.kind != Kind::Custom
+                    && let Some(output) = b.slots.iter_mut().find(|s| s.output())
+                {
+                    output.count = self.draft.count as u64;
+                }
+                let mut changed = false;
+                for (i, s) in b.slots.iter_mut().enumerate() {
+                    let rect = Rect::from_min_size(
+                        origin + vec2(s.x as f32, s.y as f32) * scale,
+                        vec2(s.width as f32, s.height as f32) * scale,
+                    );
+                    if !rect.is_positive() {
+                        continue;
+                    }
+                    let resp = ui.interact(rect, ui.id().with(("dump", i)), Sense::click());
+                    resp.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            true,
+                            s.entries.first().map_or(s.role.as_str(), String::as_str),
+                        )
+                    });
+                    if bg.is_none() {
+                        draw_jei_slot(ui, rect, resp.hovered(), s.output())
+                    }
+                    if resp.clicked() || resp.secondary_clicked() {
+                        b.selected = Some(i);
+                        if s.role != "catalyst" {
+                            if resp.secondary_clicked() {
+                                s.entries.clear();
+                                changed = true
+                            } else if let Some(id) = &self.held {
+                                if !s.output() || !id.starts_with('#') {
+                                    s.entries = vec![id.clone()];
+                                    changed = true;
+                                }
+                            } else {
+                                self.held = s.entries.first().cloned();
+                            }
+                        }
+                    }
+                    if resp.hovered() || b.selected == Some(i) {
+                        ui.painter()
+                            .rect_filled(rect, 0., Color32::from_white_alpha(65));
+                    }
+                    if b.selected == Some(i) {
+                        ui.painter().rect_stroke(
+                            rect,
+                            0.,
+                            Stroke::new(2_f32, crate::design::ACCENT),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    if let Some(id) = s.entries.first() {
+                        let icon = if s.entries.len() > 1 {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs(1));
+                            &s.entries[ui.input(|i| i.time as usize) % s.entries.len()]
+                        } else {
+                            cycle(ui.ctx(), id, &d.tags)
+                        };
+                        paint(
+                            ui,
+                            Rect::from_center_size(
+                                rect.center(),
+                                Vec2::splat(
+                                    rect.width().min(rect.height()).min(18. * scale) * 0.87,
+                                ),
+                            ),
+                            icon,
+                            &self.textures,
+                            visible,
+                        );
+                        let badge = |pos, align, text: String| {
+                            ui.painter().text(
+                                pos + vec2(1., 1.),
+                                align,
+                                &text,
+                                FontId::monospace(13.),
+                                Color32::BLACK,
+                            );
+                            ui.painter().text(
+                                pos,
+                                align,
+                                text,
+                                FontId::monospace(13.),
+                                Color32::WHITE,
+                            );
+                        };
+                        if id.starts_with('#') {
+                            badge(rect.left_top(), Align2::LEFT_TOP, "#".into())
+                        }
+                        if s.count > 1 {
+                            badge(
+                                rect.right_bottom(),
+                                Align2::RIGHT_BOTTOM,
+                                s.count.to_string(),
+                            )
+                        }
+                        if s.chance < 1. {
+                            badge(
+                                rect.right_top(),
+                                Align2::RIGHT_TOP,
+                                format!("{:.0}%", 100. * s.chance),
+                            )
+                        }
+                        resp.on_hover_ui(|ui| {
+                            ui.strong(format!("{} × {} · {:.1}%", id, s.count, s.chance * 100.));
+                            if let Some(items) = d.tags.get(id) {
+                                ui.label(items.join(", "));
+                            } else if s.entries.len() > 1 {
+                                ui.label(s.entries.join(", "));
+                            }
+                        });
+                    }
+                }
+                if !c.workstations.is_empty() {
+                    Frame::new()
+                        .stroke(Stroke::new(1_f32, EMI_SHADOW))
+                        .inner_margin(3)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for id in &c.workstations {
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+                                    paint(ui, rect.shrink(2.), id, &self.textures, visible);
+                                    resp.on_hover_text(id);
+                                }
+                            });
+                        });
+                }
+                if let Some(i) = b.selected {
+                    let s = &mut b.slots[i];
+                    if self.draft.kind == Kind::Custom && s.role != "catalyst" {
+                        ui.horizontal(|ui| {
+                            ui.label(t.recipe_count);
+                            changed |= ui
+                                .add(DragValue::new(&mut s.count).range(1..=1000000))
+                                .changed();
+                            if s.output() {
+                                ui.label(t.recipe_chance);
+                                let mut percent = s.chance * 100.;
+                                if ui
+                                    .add(DragValue::new(&mut percent).range(0.0..=100.).suffix("%"))
+                                    .changed()
+                                {
+                                    s.chance = percent / 100.;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    }
+                }
+                if changed {
+                    let mut draft = recipe_dump::draft(&c.id, &b.slots, modern);
+                    draft.id = self.draft.id.clone();
+                    draft.replaces = self.draft.replaces;
+                    draft.ticks = self.draft.ticks;
+                    draft.experience = self.draft.experience;
+                    self.draft = draft;
+                }
+                ui.add(Label::new(RichText::new(&r.id).monospace().size(11.)).truncate())
+                    .on_hover_text(&r.id);
+            });
+        draw_jei_bevel(
+            ui.painter(),
+            panel.response.rect.shrink(2.),
+            Color32::WHITE,
+            EMI_SHADOW,
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(t.recipe_inferred);
+            let json = self.draft.recipe_json(minecraft);
+            if ui
+                .add_enabled(json.is_some(), Button::new(t.recipe_json))
+                .clicked()
+                && let Some(json) = json
+            {
+                self.draft.custom = json;
+                self.draft.kind = Kind::Custom;
+                self.show_json = true;
+                self.choose_machine = false;
+                b.active = false;
+            }
+        });
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale::Language;
+    use std::fs;
+    #[test]
+    fn dump_pages_tags_and_card_in_both_languages() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let root = game.join(".modklin/dump");
+        fs::create_dir_all(root.join("recipes"))?;
+        assert!(recipe_dump::load(game).is_none());
+        fs::write(root.join("meta.json"), r#"{"viewer":"emi"}"#)?;
+        fs::write(
+            root.join("categories.json"),
+            r#"[{"id":"create:deploying","title":"Deploying","width":177,"height":70,"workstations":["create:deployer"]},{"id":"minecraft:smelting","title":"Smelting","width":82,"height":38}]"#,
+        )?;
+        fs::write(
+            root.join("tags.json"),
+            r##"{"#demo:wood":["demo:oak","demo:birch"]}"##,
+        )?;
+        let r = serde_json::json!({"id":"demo:recipe","category_id":"create:deploying","slots":[
+{"x":26,"y":50,"width":18,"height":18,"role":"input","kind":"tag","entries":["#demo:wood"]},
+{"x":131,"y":50,"width":18,"height":18,"role":"output","kind":"item","entries":["demo:result"],"chance":120.0}]});
+        fs::write(root.join("recipes/first.json"), r.to_string())?;
+        let mut other = r.clone();
+        other["category_id"] = "minecraft:smelting".into();
+        other["slots"][0]["entries"][0] = "demo:coal".into();
+        fs::write(
+            root.join("recipes/second.json"),
+            serde_json::json!([other]).to_string(),
+        )?;
+        let data = recipe_dump::load(game).unwrap();
+        assert_eq!(data.viewer, "EMI");
+        assert_eq!(data.categories[0].recipes[0].slots[1].chance, 1.);
+        assert_eq!(data.categories[1].recipes.len(), 1);
+        fs::write(
+            root.join("recipes.json"),
+            serde_json::json!([r, r]).to_string(),
+        )?;
+        assert_eq!(
+            recipe_dump::load(game).unwrap().categories[0].recipes.len(),
+            2
+        );
+        let assets = Source {
+            game: game.into(),
+            client: None,
+            asset_sources: Default::default(),
+        };
+        let mut view = RecipeView::default();
+        view.browser.data = Some(Arc::new(data));
+        view.browser.filter(Some("demo:oak"));
+        assert_eq!(view.browser.pages, vec![(0, vec![0])]);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut point = None;
+        for (time, lang, id) in [
+            (0., Language::English, "demo:oak"),
+            (1.1, Language::Russian, "demo:birch"),
+        ] {
+            let mut visible = vec![];
+            let output = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 650.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        view.dump_card(ui, lang.text(), &assets, &mut visible, Some("1.21.1"));
+                        assert!(ui.min_rect().width() <= 460.);
+                    });
+                },
+            );
+            point = crate::item_picker::item_position(&output, "#demo:wood").or(point);
+            assert!(visible.iter().any(|v| v == id));
+            assert!(view.draft.script().unwrap().contains("demo:wood"));
+        }
+        let pos = point.unwrap();
+        view.held = Some("demo:stone".into());
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 650.))),
+                        events: vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            view.dump_card(
+                                ui,
+                                Language::Russian.text(),
+                                &assets,
+                                &mut vec![],
+                                Some("1.21.1"),
+                            );
+                        });
+                    },
+                );
+            }
+            assert_eq!(
+                view.draft.custom.contains("demo:stone"),
+                button == PointerButton::Primary
+            );
+        }
+        assert_eq!(
+            recipe_dump::source_id("toomanyrecipeviewers:/create/deploying/a").as_deref(),
+            Some("create:deploying/a")
+        );
+        Ok(())
+    }
+    #[test]
+    fn static_tags_and_safe_background() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let folder = game.join("kubejs/data/demo/tags/item");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("wood.json"), r#"{"values":["demo:oak"]}"#)?;
+        let assets = Source {
+            game: game.into(),
+            client: None,
+            asset_sources: Default::default(),
+        };
+        let tags = assets.item_tags(vec![RecipeRef {
+            id: "#demo:wood".into(),
+            source: "kubejs/data/demo/tags/item/wood.json".into(),
+        }]);
+        assert_eq!(tags["#demo:wood"], ["demo:oak"]);
+        let bg = game.join(".modklin/dump/backgrounds");
+        fs::create_dir_all(&bg)?;
+        image::RgbaImage::new(354, 140)
+            .save(bg.join("test.png"))
+            .unwrap();
+        let img = recipe_dump::background(game, "backgrounds/test.png").unwrap();
+        assert_eq!((img.width, img.height), (354, 140));
+        assert!(recipe_dump::background(game, "../backgrounds/test.png").is_none());
+        Ok(())
+    }
+}

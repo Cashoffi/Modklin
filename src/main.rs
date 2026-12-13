@@ -34,6 +34,7 @@ mod patchouli_view;
 mod prism;
 mod project;
 mod recipe_assets;
+mod recipe_dump;
 mod recipe_export;
 mod recipe_ir;
 mod recipe_view;
@@ -270,6 +271,15 @@ impl Modklin {
                 } else {
                     self.workspace.refresh(&project, !watch);
                     self.gameplay.invalidate();
+                }
+                if changed_project || !watch {
+                    self.configs.load_dump(
+                        project
+                            .prism_game
+                            .as_ref()
+                            .unwrap_or(&project.source)
+                            .clone(),
+                    );
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);

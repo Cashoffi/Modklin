@@ -20,6 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+#[path = "recipe_browser.rs"]
+mod browser;
 type Icons = (String, Option<Icon>);
 type ImportedRecipe = std::io::Result<(String, String, bool)>;
 
@@ -55,6 +57,7 @@ struct RemoveBuilder {
 }
 
 pub struct RecipeView {
+    browser: browser::Browser,
     profile: VersionProfile,
     automatic: Backend,
     manual_backend: Option<Backend>,
@@ -93,6 +96,7 @@ pub struct RecipeView {
 impl Default for RecipeView {
     fn default() -> Self {
         Self {
+            browser: Default::default(),
             profile: Default::default(),
             automatic: Default::default(),
             manual_backend: None,
@@ -315,6 +319,7 @@ fn texture_slot(
     held: &mut Option<String>,
     textures: &HashMap<String, Option<TextureHandle>>,
     role: &str,
+    tags: &crate::recipe_dump::Tags,
 ) {
     let response = ui.interact(
         rect,
@@ -336,7 +341,8 @@ fn texture_slot(
         );
     }
     if let Some(id) = slot.as_deref() {
-        if let Some(Some(texture)) = textures.get(id) {
+        let shown = browser::cycle(ui.ctx(), id, tags);
+        if let Some(Some(texture)) = textures.get(shown) {
             painter.image(
                 texture.id(),
                 Rect::from_center_size(rect.center(), Vec2::splat(rect.width() * 0.72)),
@@ -363,6 +369,15 @@ fn texture_slot(
             );
         }
     }
+    if slot.as_deref().is_some_and(|id| id.starts_with('#')) {
+        painter.text(
+            rect.left_top(),
+            Align2::LEFT_TOP,
+            "#",
+            FontId::monospace(14.),
+            Color32::WHITE,
+        );
+    }
     if response.secondary_clicked() {
         *slot = None;
     }
@@ -379,6 +394,9 @@ fn texture_slot(
         ui.strong(role);
         if let Some(id) = slot {
             ui.label(id.as_str());
+            if let Some(items) = tags.get(id) {
+                ui.label(items.join(", "));
+            }
             if !id.starts_with('#') && textures.get(id).is_some_and(Option::is_none) {
                 ui.weak(t.recipe_no_icon);
             }
@@ -432,6 +450,9 @@ fn machine_row(
 }
 
 impl RecipeView {
+    pub fn load_dump(&mut self, game: PathBuf) {
+        self.browser.start(game);
+    }
     pub fn configure(&mut self, profile: VersionProfile, kube: bool, ct: bool) {
         self.profile = profile;
         self.ct = ct;
@@ -592,7 +613,15 @@ impl RecipeView {
         });
     }
 
-    fn slots(&mut self, ui: &mut Ui, t: &Text, active_tab: Rect, height: f32) {
+    fn slots(&mut self, ui: &mut Ui, t: &Text, active_tab: Rect) {
+        let empty = crate::recipe_dump::Tags::new();
+        let tags = self
+            .browser
+            .data
+            .as_ref()
+            .map(|d| &d.tags)
+            .or_else(|| self.machines.as_ref().map(|m| &m.tags))
+            .unwrap_or(&empty);
         let kind = self.draft.kind;
         let width = ui.available_width();
         let tile = ((width - 170.) / 4.2).floor().clamp(28., 64.);
@@ -619,10 +648,8 @@ impl RecipeView {
             .get(category_item(station))
             .and_then(Option::as_ref);
         let bottom = if catalyst.is_some() { 48. } else { 14. };
-        let (board, _) = ui.allocate_exact_size(
-            vec2(width, height.max(40. + card_height + bottom)),
-            Sense::hover(),
-        );
+        let (board, _) =
+            ui.allocate_exact_size(vec2(width, 40. + card_height + bottom), Sense::hover());
         let painter = ui.painter().clone();
         draw_jei_panel(ui, board);
         join_station_tab(&painter, active_tab, board);
@@ -680,6 +707,7 @@ impl RecipeView {
                     &mut self.held,
                     &self.textures,
                     t.recipe_ingredient,
+                    tags,
                 );
             }
         } else if kind == Kind::Smithing {
@@ -697,6 +725,7 @@ impl RecipeView {
                     &mut self.held,
                     &self.textures,
                     role,
+                    tags,
                 );
                 painter.text(
                     rect.center_bottom() + vec2(0., 8.),
@@ -722,6 +751,7 @@ impl RecipeView {
                 &mut self.held,
                 &self.textures,
                 t.recipe_ingredient,
+                tags,
             );
             if kind.cooking() {
                 let center = pos2(rect.center().x, y);
@@ -743,6 +773,7 @@ impl RecipeView {
             &mut self.held,
             &self.textures,
             t.recipe_output,
+            tags,
         );
         let badge = Rect::from_min_size(result.right_bottom() - vec2(36., 24.), vec2(32., 20.));
         painter.rect_filled(badge, 4, Color32::from_black_alpha(200));
@@ -1294,11 +1325,19 @@ impl RecipeView {
                 );
             }
             if let Some((value, count, chance)) = stack {
+                let chance = chance.clamp(0., 1.);
                 let label = value.label();
                 let id = match value {
                     crate::recipe_ir::Ingredient::Item(id, _) => id.as_str(),
                     _ => label.as_str(),
                 };
+                let tags = self
+                    .browser
+                    .data
+                    .as_ref()
+                    .map(|d| &d.tags)
+                    .or_else(|| self.machines.as_ref().map(|m| &m.tags));
+                let id = tags.map_or(id, |tags| browser::cycle(ui.ctx(), id, tags));
                 visible.push(id.into());
                 let painter = ui.painter().with_clip_rect(slot.intersect(ui.clip_rect()));
                 if let Some(Some(texture)) = self.textures.get(id) {
@@ -1341,7 +1380,21 @@ impl RecipeView {
                         Color32::GOLD,
                     );
                 }
-                response.on_hover_text(format!("{label} × {count} · {}%", chance * 100.));
+                if label.starts_with('#') {
+                    painter.text(
+                        slot.left_top(),
+                        Align2::LEFT_TOP,
+                        "#",
+                        FontId::monospace(13.),
+                        Color32::WHITE,
+                    );
+                }
+                response.on_hover_ui(|ui| {
+                    ui.label(format!("{label} × {count} · {:.1}%", chance * 100.));
+                    if let Some(items) = tags.and_then(|m| m.get(&label)) {
+                        ui.label(items.join(", "));
+                    }
+                });
             }
         }
         for (dec, x, y) in layout.decorations {
@@ -1553,6 +1606,7 @@ impl RecipeView {
     }
 
     fn set_kind(&mut self, kind: Kind) {
+        self.browser.active = false;
         if self.draft.kind != kind {
             self.draft.kind = kind;
             self.draft.ticks = kind.default_ticks();
@@ -1563,7 +1617,7 @@ impl RecipeView {
     fn station_tabs(&mut self, ui: &mut Ui, t: &Text) -> Rect {
         let count = Kind::ALL.len() as f32;
         let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
-        let width = strip.width() / count;
+        let width = (strip.width() / count).min(40.);
         let mut active_tab = Rect::NOTHING;
         for (index, kind) in Kind::ALL.into_iter().enumerate() {
             let rect = Rect::from_min_max(
@@ -1601,22 +1655,7 @@ impl RecipeView {
                 .get(category_item(kind))
                 .and_then(Option::as_ref);
             let font = FontId::proportional(12.);
-            let text = painter.layout_no_wrap(title.to_owned(), font.clone(), EMI_INK);
-            let icon_width = if icon.is_some() { 22. } else { 0. };
-            if text.size().x + icon_width + 10. <= rect.width() {
-                let center = rect.center();
-                if let Some(texture) = icon {
-                    let icon_center = center - vec2((text.size().x + 4.) * 0.5, 0.);
-                    painter.image(
-                        texture.id(),
-                        Rect::from_center_size(icon_center, Vec2::splat(18.)),
-                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                        Color32::WHITE,
-                    );
-                }
-                let position = center + vec2(icon_width * 0.5, 0.) - text.size() * 0.5;
-                painter.galley(position, text, EMI_INK);
-            } else if let Some(texture) = icon {
+            if let Some(texture) = icon {
                 painter.image(
                     texture.id(),
                     Rect::from_center_size(rect.center(), Vec2::splat(24.)),
@@ -1666,10 +1705,29 @@ impl RecipeView {
         assets: &Source,
     ) -> Option<Action> {
         self.poll(ui.ctx());
+        self.browser.poll(ui.ctx());
+        if let Some(data) = self.browser.data.as_mut().and_then(std::sync::Arc::get_mut)
+            && let Some(machines) = &mut self.machines
+        {
+            for (id, items) in machines.tags.drain() {
+                data.tags.entry(id).or_insert(items);
+            }
+        }
         if let Some(registry) = registry
             && self.machines.is_none()
             && self.machine_scan.is_none()
         {
+            let tags = registry
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.kind == ResourceKind::Tag && e.tag_registry.as_deref() == Some("item")
+                })
+                .map(|e| RecipeRef {
+                    id: e.id.clone(),
+                    source: e.source.clone(),
+                })
+                .collect();
             let recipes: Vec<_> = registry
                 .entries
                 .iter()
@@ -1685,7 +1743,9 @@ impl RecipeView {
             let (sender, receiver) = mpsc::channel();
             self.machine_scan = Some(receiver);
             std::thread::spawn(move || {
-                let _ = sender.send(assets.catalog(profile, recipes));
+                let mut machines = assets.catalog(profile, recipes);
+                machines.tags = assets.item_tags(tags);
+                let _ = sender.send(machines);
                 ctx.request_repaint();
             });
         }
@@ -1699,8 +1759,28 @@ impl RecipeView {
                     .size(18.)
                     .color(Color32::from_gray(236)),
             );
+            if let Some(d) = &self.browser.data {
+                let title = t.recipe_dump.replacen("{}", &d.viewer, 1).replacen(
+                    "{}",
+                    &d.categories.len().to_string(),
+                    1,
+                );
+                if ui.selectable_label(self.browser.active, title).clicked() {
+                    self.show_my_recipes = false;
+                    self.importing = None;
+                    self.browser.query.clear();
+                    self.browser.filter(None);
+                }
+            }
+            if !self.browser.active {
+                ui.weak(t.recipe_static);
+            }
             ComboBox::from_id_salt("recipe_category_select")
-                .selected_text(label(t, self.draft.kind))
+                .selected_text(if self.browser.active {
+                    t.recipe_builder
+                } else {
+                    label(t, self.draft.kind)
+                })
                 .show_ui(ui, |ui| {
                     for kind in Kind::ALL {
                         if ui
@@ -1732,7 +1812,31 @@ impl RecipeView {
         });
         if !self.show_my_recipes {
             ui.add_space(6.);
-            if let Some(a) = self.recipe_search(ui, t, registry, assets) {
+            if self.browser.active {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.browser.query)
+                                .hint_text(t.recipe_search_recipes),
+                        )
+                        .changed()
+                    {
+                        self.browser.filter(None);
+                    }
+                    if let Some(original) = registry.and_then(|r| self.browser.original(r))
+                        && ui
+                            .button(t.recipe_original)
+                            .on_hover_text(&original.id)
+                            .clicked()
+                    {
+                        self.browser.active = false;
+                        self.recipe_query = original.id.clone();
+                        self.output_query = None;
+                        self.recipe_page = 0;
+                        self.import_recipe(ui.ctx(), assets, original, true);
+                    }
+                });
+            } else if let Some(a) = self.recipe_search(ui, t, registry, assets) {
                 action = Some(a);
             }
         }
@@ -1900,6 +2004,19 @@ impl RecipeView {
             ui.vertical(|ui| {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.;
+                    if this.browser.active {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        let w = ui.available_width().min(610.);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.;
+                            ui.add_space((ui.available_width() - w) * 0.5);
+                            ui.vertical(|ui| {
+                                ui.set_width(w);
+                                this.dump_card(ui, t, assets, &mut visible, minecraft);
+                            });
+                        });
+                        return;
+                    }
                     let active_tab = this.station_tabs(ui, t);
                     let body_height = station_height - active_tab.height();
                     if this.draft.kind == Kind::Custom {
@@ -1937,12 +2054,15 @@ impl RecipeView {
                             action = Some(Action::Build);
                         }
                     } else {
-                        this.slots(ui, t, active_tab, body_height);
+                        this.slots(ui, t, active_tab);
                     }
                 });
             });
             ui.add_space(12.);
             let controls = ui.vertical(|ui| {
+                if this.browser.active && this.browser.pages.is_empty() {
+                    return;
+                }
                 this.fields(ui, t);
                 ui.add_space(6.);
                 if let Some(next) = this.script_panel(ui, t, registry, &availability, minecraft) {
@@ -2037,9 +2157,14 @@ impl RecipeView {
                     action = Some(self.add_remove_filter(t, filter, Some(item_id)));
                 }
                 ContextAction::ShowRecipes(item_id) => {
-                    self.output_query = Some(item_id.clone());
-                    self.pending_output = true;
-                    self.recipe_query = item_id;
+                    if self.browser.data.is_some() {
+                        self.browser.query = item_id.clone();
+                        self.browser.filter(Some(&item_id));
+                    } else {
+                        self.output_query = Some(item_id.clone());
+                        self.pending_output = true;
+                        self.recipe_query = item_id;
+                    }
                     self.recipe_page = 0;
                     self.show_my_recipes = false;
                 }
@@ -2057,7 +2182,18 @@ impl RecipeView {
             let wants = selected
                 .chain(Kind::ALL.into_iter().map(category_item))
                 .chain(visible.iter().map(String::as_str))
-                .filter_map(|id| resource(registry, id))
+                .filter_map(|id| {
+                    let tags = self
+                        .browser
+                        .data
+                        .as_ref()
+                        .map(|d| &d.tags)
+                        .or_else(|| self.machines.as_ref().map(|m| &m.tags));
+                    resource(
+                        registry,
+                        tags.map_or(id, |tags| browser::cycle(ui.ctx(), id, tags)),
+                    )
+                })
                 .collect();
             self.load_icons(ui.ctx(), assets, wants);
         }
@@ -2847,6 +2983,7 @@ impl RecipeView {
         } else if let Some(idx) = edit_idx {
             let entry = &self.my_recipes[idx];
             if let Some(payload) = &entry.payload {
+                self.browser.active = false;
                 self.draft = payload.to_draft();
                 self.filename = entry.target_file.clone();
                 self.template_origin = payload.template_origin.clone();

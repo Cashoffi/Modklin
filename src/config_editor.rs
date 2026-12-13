@@ -218,6 +218,9 @@ pub struct ConfigEditor {
 }
 
 impl ConfigEditor {
+    pub fn load_dump(&mut self, game: std::path::PathBuf) {
+        self.recipe_view.load_dump(game);
+    }
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -1399,7 +1402,7 @@ mod tests {
                         (export.y - save.y).abs() < 4.,
                         "{size:?}: export {export:?}, copy {copy:?}, save {save:?}"
                     );
-                    assert!(save.y > size.y - 85. && save.y < size.y);
+                    assert!(save.y > code.y && save.y < size.y);
                     assert!(hand.x < use_id.x && (hand.y - use_id.y).abs() < 10.);
                 }
                 let machine_button =
