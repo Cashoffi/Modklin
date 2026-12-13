@@ -1,10 +1,12 @@
 use super::*;
 use crate::recipe_dump::{self, Dump, Slot, Tags};
+use crate::recipe_patch::{Grid as MechanicalGrid, MECHANICAL};
 use std::sync::Arc;
 
 type PageKey = (usize, usize);
 
 struct TemplateDraft {
+    grid: Option<MechanicalGrid>,
     slots: Vec<Slot>,
     draft: Draft,
     saved_id: Option<String>,
@@ -47,6 +49,7 @@ pub(super) struct Browser {
     pub editing: bool,
     pub(super) craft_mode: Option<Kind>,
     pub(super) original_json: Option<serde_json::Value>,
+    pub grid: Option<MechanicalGrid>,
     pub patch_failed: bool,
     creation: Option<Creation>,
     pub uses: Option<bool>,
@@ -158,6 +161,7 @@ impl Browser {
     }
 
     pub fn bind_original(&mut self, draft: &Draft) {
+        self.grid = None;
         self.original_json = if draft.kind == Kind::Custom {
             serde_json::from_str(&draft.custom).ok()
         } else {
@@ -172,6 +176,7 @@ impl Browser {
         self.selected = None;
     }
     pub fn resume(&mut self) {
+        self.grid = None;
         self.original_json = None;
         self.craft_mode = None;
         self.patch_failed = false;
@@ -361,6 +366,7 @@ impl Browser {
     pub fn navigate(&mut self, item: Option<&str>, uses: bool) {
         let Some(d) = &self.data else { return };
         self.editing = false;
+        self.grid = None;
         self.uses = item.map(|_| uses);
         self.query = item.map_or_else(|| self.query.clone(), str::to_owned);
         self.pick = None;
@@ -587,6 +593,12 @@ impl RecipeView {
         let key = (*ci, pages[b.page]);
         let c = &d.categories[key.0];
         let r = &c.recipes[key.1];
+        let mechanical = b.editing
+            && (c.id == MECHANICAL
+                || r.raw_json.as_ref().is_some_and(|v| v["type"] == MECHANICAL)
+                || b.original_json
+                    .as_ref()
+                    .is_some_and(|v| v["type"] == MECHANICAL));
         let (resolved_id, status) = display_status(r, registry, &self.my_recipes);
         let dark = ui.visuals().dark_mode;
 
@@ -669,6 +681,7 @@ impl RecipeView {
                             });
                     }
                     if b.editing
+                        && !mechanical
                         && (b.original_json.is_none() || b.craft_mode.is_some())
                         && (recipe_dump::is_crafting_category(&c.id)
                             || matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless))
@@ -758,6 +771,7 @@ impl RecipeView {
                             creation.drafts.insert(
                                 old,
                                 TemplateDraft {
+                                    grid: b.grid.take(),
                                     slots: std::mem::take(&mut b.slots),
                                     draft: std::mem::take(&mut self.draft),
                                     saved_id: self.editing_entry_id.take(),
@@ -765,10 +779,12 @@ impl RecipeView {
                             );
                         }
                         if let Some(saved) = creation.drafts.remove(&key) {
+                            b.grid = saved.grid;
                             b.slots = saved.slots;
                             self.draft = saved.draft;
                             self.editing_entry_id = saved.saved_id;
                         } else {
+                            b.grid = None;
                             b.slots = recipe_dump::empty_slots(&c.id, &r.slots);
                             self.draft = recipe_dump::new_draft(&c.id, &b.slots, modern);
                             self.editing_entry_id = None;
@@ -787,6 +803,52 @@ impl RecipeView {
                     self.template_origin = None;
                 }
 
+                if mechanical && b.grid.is_none() {
+                    let initial = if b.creating() {
+                        Some(MechanicalGrid::empty(5, 5))
+                    } else {
+                        b.original_json.as_ref().and_then(MechanicalGrid::parse)
+                    };
+                    if let Some((grid, slots)) = initial {
+                        b.grid = Some(grid);
+                        b.slots = slots;
+                        self.draft.kind = Kind::Custom;
+                        slots_changed = true;
+                    } else {
+                        b.patch_failed = true;
+                    }
+                }
+                if let Some(grid) = &mut b.grid {
+                    let (mut w, mut h) = (grid.width, grid.height);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t.recipe_width);
+                        ui.add(DragValue::new(&mut w).range(1..=9));
+                        ui.label(t.recipe_height);
+                        ui.add(DragValue::new(&mut h).range(1..=9));
+                        for n in [3, 5, 7] {
+                            if ui.small_button(format!("{n}×{n}")).clicked() {
+                                w = n;
+                                h = n;
+                            }
+                        }
+                    });
+                    if (w, h) != (grid.width, grid.height) {
+                        grid.resize(&mut b.slots, w, h);
+                        b.selected = None;
+                        b.pick = None;
+                        slots_changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        slots_changed |= ui.checkbox(&mut grid.mirrored, t.recipe_mirror).changed();
+                        ui.label(t.recipe_count);
+                        slots_changed |= ui
+                            .add(
+                                DragValue::new(&mut b.slots.last_mut().unwrap().count)
+                                    .range(1..=99),
+                            )
+                            .changed();
+                    });
+                }
                 let inner_frame = Frame::new()
                     .fill(EMI_SURFACE)
                     .stroke(Stroke::new(1.5_f32, Color32::from_gray(24)))
@@ -795,10 +857,14 @@ impl RecipeView {
                     .show(ui, |ui| {
                         *ui.visuals_mut() = crate::design::visuals(true);
                         ui.set_width(ui.available_width());
-                        let size = vec2(
-                            c.width.max(r.width).clamp(1, 4096) as f32,
-                            c.height.max(r.height as u32).clamp(1, 4096) as f32,
-                        );
+                        let size = if let Some(g) = b.grid {
+                            vec2((g.width * 18 + 44) as f32, (g.height * 18) as f32)
+                        } else {
+                            vec2(
+                                c.width.max(r.width).clamp(1, 4096) as f32,
+                                c.height.max(r.height as u32).clamp(1, 4096) as f32,
+                            )
+                        };
                         let ppp = ui.ctx().pixels_per_point();
                         let fit = ui.available_width() / size.x;
                         let max_scale = if ui.ctx().content_rect().height() < 600. {
@@ -814,6 +880,7 @@ impl RecipeView {
                         let bg = c
                             .background_png
                             .as_deref()
+                            .filter(|_| b.grid.is_none())
                             .and_then(|name| b.background(ui.ctx(), &d.game, name));
                         let (area, _) = ui.allocate_exact_size(
                             vec2(ui.available_width(), size.y * scale),
@@ -1124,9 +1191,19 @@ impl RecipeView {
                         }
                         ui.ctx()
                             .data_mut(|d| d.insert_temp(paint_state_id, paint_mode));
-                        slots_changed = changed;
+                        slots_changed |= changed;
                     });
                 let _ = inner_frame;
+                if b.grid.is_some() {
+                    ui.small(format!(
+                        "{}: {}",
+                        t.recipe_crafters,
+                        b.slots
+                            .iter()
+                            .filter(|s| !s.output() && !s.entries.is_empty())
+                            .count()
+                    ));
+                }
                 ui.add_space(8.);
 
                 // Card Footer: ID strip + copy button + grouped warning
@@ -1266,7 +1343,13 @@ impl RecipeView {
         let c = &d.categories[ci];
         let r = &c.recipes[ri];
         let b = &mut self.browser;
-        if let Some(raw) = &b.original_json {
+        if let Some(grid) = b.grid {
+            self.draft.output = b.slots.last().and_then(|s| s.entries.first()).cloned();
+            self.draft.custom = grid
+                .patch(b.original_json.as_ref(), &b.slots)
+                .unwrap_or_default();
+            b.patch_failed = false;
+        } else if let Some(raw) = &b.original_json {
             let original = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
             // The brush may hold an item ID. Never write it into a fluid field.
             let known_fluids = original.iter().zip(&b.slots).all(|(a, b)| {
@@ -1328,6 +1411,67 @@ mod tests {
     use crate::locale::Language;
     use std::fs;
 
+    #[test]
+    fn mechanical_card_in_both_languages() {
+        use serde_json::json;
+        let mut c: recipe_dump::Category = serde_json::from_value(
+            json!({"id":"demo:alias","title":"Machine","width":90,"height":90}),
+        )
+        .unwrap();
+        let raw = json!({"type":MECHANICAL,"pattern":["A "," A"],"key":{"A":{"item":"demo:a"}},"result":{"id":"demo:x"},"accept_mirrored":true});
+        c.recipes.push(serde_json::from_value(json!({"id":"demo:x","category_id":"demo:alias","source":"recipe_manager","slots":[],"raw_json":raw})).unwrap());
+        let data = Arc::new(Dump {
+            schema_version: 2,
+            mods: vec![],
+            categories: vec![c],
+            fluids: Default::default(),
+            tags: Default::default(),
+            notes: vec![],
+            viewer: String::new(),
+            game: Default::default(),
+        });
+        for lang in [Language::Russian, Language::English] {
+            let mut view = RecipeView::default();
+            view.browser.data = Some(data.clone());
+            view.browser.filter(None);
+            let ctx = Context::default();
+            let draw = |view: &mut RecipeView| {
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        view.dump_card(ui, lang.text(), None, &mut Vec::new())
+                    });
+                });
+            };
+            draw(&mut view);
+            assert!(view.browser.grid.is_none());
+            view.draft = Draft {
+                kind: Kind::Custom,
+                custom: raw.to_string(),
+                replaces: true,
+                id: "demo:x".into(),
+                ..Draft::default()
+            };
+            view.browser.editing = true;
+            view.browser.bind_original(&view.draft);
+            draw(&mut view);
+            assert_eq!(view.browser.slots.len(), 5);
+            assert!(view.browser.grid.unwrap().mirrored);
+            view.browser.resume();
+            draw(&mut view);
+            view.browser.create();
+            draw(&mut view);
+            assert_eq!(view.browser.slots.len(), 26);
+            assert!(view.browser.slots.iter().all(|s| s.entries.is_empty()));
+            assert!(!view.browser.grid.unwrap().mirrored);
+            view.browser.slots[12].entries.push("demo:new".into());
+            view.browser.slots[25].entries.push("demo:out".into());
+            view.sync_browser_slots();
+            let v: serde_json::Value = serde_json::from_str(&view.draft.custom).unwrap();
+            assert_eq!(v["pattern"], json!(["A"]));
+            assert_eq!(v["type"], MECHANICAL);
+            assert_eq!(v["accept_mirrored"], false);
+        }
+    }
     #[test]
     fn station_visibility_and_search() {
         use serde_json::json;

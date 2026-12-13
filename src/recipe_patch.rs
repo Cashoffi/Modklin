@@ -345,3 +345,199 @@ pub fn patch_original(
     }
     serde_json::to_string_pretty(&json).ok()
 }
+
+pub const MECHANICAL: &str = "create:mechanical_crafting";
+#[derive(Clone, Copy)]
+pub struct Grid {
+    pub width: usize,
+    pub height: usize,
+    pub mirrored: bool,
+}
+impl Grid {
+    pub fn empty(width: usize, height: usize) -> (Self, Vec<Slot>) {
+        let grid = Self {
+            width,
+            height,
+            mirrored: false,
+        };
+        let mut slots = Vec::new();
+        for i in 0..=width * height {
+            let out = i == width * height;
+            slots.push(Slot {
+                x: if out {
+                    (width * 18 + 26) as i32
+                } else {
+                    (i % width * 18) as i32
+                },
+                y: if out {
+                    ((height - 1) * 9) as i32
+                } else {
+                    (i / width * 18) as i32
+                },
+                width: 18,
+                height: 18,
+                role: if out { "output" } else { "input" }.into(),
+                kind: "item".into(),
+                entries: vec![],
+                count: 1,
+                chance: 1.,
+                extra: Default::default(),
+            });
+        }
+        (grid, slots)
+    }
+    pub fn resize(&mut self, slots: &mut Vec<Slot>, w: usize, h: usize) {
+        let (_, mut next) = Self::empty(w, h);
+        for y in 0..h.min(self.height) {
+            for x in 0..w.min(self.width) {
+                next[y * w + x] = slots[y * self.width + x].clone();
+            }
+        }
+        let out = next.last_mut().unwrap();
+        let old = slots.last().unwrap();
+        out.entries = old.entries.clone();
+        out.count = old.count;
+        *slots = next;
+        self.width = w;
+        self.height = h;
+    }
+    pub fn parse(raw: &Value) -> Option<(Self, Vec<Slot>)> {
+        let rows = raw["pattern"].as_array()?;
+        let w = rows
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.chars().count())
+            .max()?;
+        if !(1..=9).contains(&w) || !(1..=9).contains(&rows.len()) {
+            return None;
+        }
+        let (mut grid, mut slots) = Self::empty(w, rows.len());
+        grid.mirrored = raw["accept_mirrored"].as_bool().unwrap_or(false);
+        for (y, row) in rows.iter().enumerate() {
+            for (x, ch) in row.as_str()?.chars().enumerate() {
+                if ch == ' ' {
+                    continue;
+                }
+                let ingredient = &raw["key"][ch.to_string()];
+                let slot = &mut slots[y * w + x];
+                let id = if let Some(tag) = ingredient["tag"].as_str() {
+                    format!("#{tag}")
+                } else {
+                    ingredient["item"]
+                        .as_str()
+                        .or_else(|| ingredient.as_str())?
+                        .to_owned()
+                };
+                slot.kind = slot.replacement_kind(&id).into();
+                slot.entries.push(id);
+            }
+        }
+        let out = slots.last_mut()?;
+        let result = &raw["result"];
+        out.entries.push(
+            result["id"]
+                .as_str()
+                .or_else(|| result["item"].as_str())
+                .or_else(|| result.as_str())?
+                .to_owned(),
+        );
+        out.count = result["count"].as_u64().unwrap_or(1);
+        Some((grid, slots))
+    }
+    pub fn patch(&self, original: Option<&Value>, slots: &[Slot]) -> Option<String> {
+        use crate::recipes::valid_id;
+        let (out, inputs) = slots.split_last()?;
+        let result = out.entries.first()?;
+        if !valid_id(result) || out.count == 0 || inputs.len() != self.width * self.height {
+            return None;
+        }
+        let mut left = self.width;
+        let mut right = 0;
+        let mut rows = vec![vec![' '; self.width]; self.height];
+        let mut key = json!({});
+        let mut symbols = std::collections::HashMap::new();
+        let mut alphabet = ('A'..='Z')
+            .chain('a'..='z')
+            .chain('0'..='9')
+            .chain(('!'..='~').filter(|c| !c.is_ascii_alphanumeric()));
+        for (i, s) in inputs.iter().enumerate() {
+            let Some(id) = s.entries.first() else {
+                continue;
+            };
+            if !valid_id(id.strip_prefix('#').unwrap_or(id)) {
+                return None;
+            }
+            let x = i % self.width;
+            left = left.min(x);
+            right = right.max(x);
+            let ch = *symbols
+                .entry(id)
+                .or_insert_with(|| alphabet.next().unwrap());
+            rows[i / self.width][x] = ch;
+            key[ch.to_string()] = if let Some(tag) = id.strip_prefix('#') {
+                json!({"tag":tag})
+            } else {
+                json!({"item":id})
+            };
+        }
+        if symbols.is_empty() {
+            return None;
+        }
+        let occupied = |row: &Vec<char>| row.iter().any(|&c| c != ' ');
+        let pattern: Vec<String> = rows
+            [rows.iter().position(occupied)?..=rows.iter().rposition(occupied)?]
+            .iter()
+            .map(|row| row[left..=right].iter().collect())
+            .collect();
+        let mut raw = original.cloned().unwrap_or(json!({}));
+        raw["type"] = json!(MECHANICAL);
+        raw["accept_mirrored"] = json!(self.mirrored);
+        raw["key"] = key;
+        raw["pattern"] = json!(pattern);
+        if !raw["result"].is_object() {
+            raw["result"] = json!({});
+        }
+        raw["result"].as_object_mut()?.remove("item");
+        raw["result"]["id"] = json!(result);
+        raw["result"]["count"] = json!(out.count);
+        serde_json::to_string_pretty(&raw).ok()
+    }
+}
+
+#[test]
+fn mechanical_grid_export() {
+    let raw = json!({"type":MECHANICAL,"pattern":["  #"," #I","# I"],"key":{"#":{"tag":"c:ingots/steel"},"I":{"item":"minecraft:string"}},"result":{"id":"alloyed:steel_fishing_rod","components":{"demo:x":1}},"accept_mirrored":true,"neoforge:conditions":[{"modid":"create"}],"fabric:load_conditions":[]});
+    let (mut grid, mut slots) = Grid::parse(&raw).unwrap();
+    assert_eq!((grid.width, grid.height, slots.len()), (3, 3, 10));
+    assert!(grid.mirrored && slots[0].entries.is_empty());
+    grid.resize(&mut slots, 5, 5);
+    assert_eq!(slots[10].entries, ["#c:ingots/steel"]);
+    slots[18].entries.push("demo:new".into());
+    slots[25].count = 3;
+    grid.mirrored = false;
+    let custom = grid.patch(Some(&raw), &slots).unwrap();
+    let v: Value = serde_json::from_str(&custom).unwrap();
+    assert_eq!(v["pattern"], json!(["  A ", " AB ", "A B ", "   C"]));
+    assert_eq!(v["key"]["A"], raw["key"]["#"]);
+    assert_eq!(v["result"]["count"], 3);
+    assert_eq!(v["result"]["components"], raw["result"]["components"]);
+    assert_eq!(v["accept_mirrored"], false);
+    for k in ["neoforge:conditions", "fabric:load_conditions"] {
+        assert_eq!(v[k], raw[k]);
+    }
+    let draft = Draft {
+        kind: Kind::Custom,
+        custom,
+        id: "alloyed:mechanical_crafting/steel_fishing_rod".into(),
+        replaces: true,
+        ..Draft::default()
+    };
+    let js = crate::recipe_export::core_fragment(&draft).unwrap();
+    assert!(
+        js.contains("event.remove({ id:")
+            && js.contains("event.custom(")
+            && js.contains("neoforge:conditions")
+    );
+    grid.resize(&mut slots, 1, 1);
+    assert!(grid.patch(None, &slots).is_none());
+}

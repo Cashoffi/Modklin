@@ -3291,6 +3291,7 @@ impl RecipeView {
                     .is_some_and(crate::recipe_dump::is_crafting_category)
                     || matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless);
                 if is_crafting
+                    && self.browser.grid.is_none()
                     && (self.browser.original_json.is_none() || self.browser.craft_mode.is_some())
                 {
                     ui.horizontal_wrapped(|ui| {
@@ -3361,7 +3362,8 @@ impl RecipeView {
                             ui.weak(ticks_in_seconds(t, f64::from(self.draft.ticks)));
                         }
                         ui.add_space(10.);
-                    } else if let Some(i) = self.browser.selected
+                    } else if self.browser.grid.is_none()
+                        && let Some(i) = self.browser.selected
                         && let Some(s) = self.browser.slots.get_mut(i)
                         && s.role != "catalyst"
                     {
