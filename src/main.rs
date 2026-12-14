@@ -60,6 +60,10 @@ mod workspace;
 mod world_rules;
 mod world_rules_view;
 mod worldgen;
+#[allow(dead_code)]
+mod worldgen_export;
+#[allow(dead_code)]
+mod worldgen_rules;
 mod worldgen_view;
 
 use std::io;
