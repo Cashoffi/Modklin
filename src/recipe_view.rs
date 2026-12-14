@@ -2224,6 +2224,7 @@ impl RecipeView {
             let uses = matches!(ctx_action, ContextAction::Uses(_));
             let (ContextAction::Uses(id) | ContextAction::ShowRecipes(id)) = ctx_action;
             self.browser.navigate(Some(&id), uses);
+            self.browser.apply_status_filter(&self.my_recipes, registry);
             self.reset_scroll = true;
             ui.ctx().request_repaint();
         }
@@ -2583,7 +2584,23 @@ impl RecipeView {
     ) {
         self.held = None;
         self.browser.editing = true;
-        if let Some(raw) = self
+        if let Some((entry, payload)) = browser::replacement(&id, &self.my_recipes) {
+            self.filename = entry.target_file.clone();
+            self.editing_entry_id = Some(entry.id.clone());
+            self.draft = payload.to_draft();
+            self.template_origin = payload.template_origin.clone();
+            self.browser.bind_original(&self.draft);
+            if let Some(category) = self.browser.category_id().map(str::to_owned)
+                && let Some(recipe) = self.browser.current_recipe()
+            {
+                let mut slots =
+                    crate::recipe_dump::normalize_crafting_slots(&category, recipe.slots.clone());
+                self.browser.grid =
+                    crate::recipe_patch::project_slots(&category, &self.draft, &mut slots);
+                self.browser.edit_base = Some(slots.clone());
+                self.browser.slots = slots;
+            }
+        } else if let Some(raw) = self
             .browser
             .current_recipe()
             .and_then(|r| r.raw_json.as_ref())
@@ -3677,7 +3694,11 @@ impl RecipeView {
             .filter(|e| {
                 e.enabled
                     && e.kind == CustomRecipeKind::Add
-                    && e.payload.as_ref().is_some_and(|p| p.replaces)
+                    && e.payload.as_ref().is_some_and(|p| {
+                        p.replaces
+                            && browser::entry_status(&p.id, &self.my_recipes)
+                                == browser::RecipeStatus::Modified
+                    })
             })
             .count();
         let rem_count = self
@@ -3902,6 +3923,9 @@ impl RecipeView {
                 this.dump_card(ui, t, registry, visible);
                 ui.add_space(8.);
 
+                if this.browser.current_recipe().is_none() {
+                    return;
+                }
                 // Contextual action bar
                 let target = this.browser.target(registry);
                 let cur_id = target.clone().unwrap_or_default();
@@ -4531,6 +4555,157 @@ mod tests {
     }
 
     #[test]
+    fn replacement_toggle_and_remove_survive_project_reload() -> std::io::Result<()> {
+        use browser::{RecipeStatus, StatusFilter};
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let assets = Source {
+            game: game.into(),
+            asset_sources: Default::default(),
+            client: None,
+        };
+        for (station, mechanical) in [
+            ("minecraft:crafting", false),
+            ("create:mechanical_crafting", true),
+        ] {
+            let t = if mechanical {
+                Language::Russian
+            } else {
+                Language::English
+            }
+            .text();
+            let root = game.join(".modklin/dump");
+            std::fs::create_dir_all(&root)?;
+            std::fs::write(root.join("meta.json"), r#"{"schema_version":2}"#)?;
+            std::fs::write(
+                root.join("categories.json"),
+                json!([{"id":station,"title":"Test","width":118,"height":54}]).to_string(),
+            )?;
+            let record = |id: &str| {
+                json!({"id":id,"category_id":station,"source":"recipe_manager","slots":[
+                {"x":0,"y":0,"role":"input","width":18,"height":18,"kind":"item","entries":["demo:old"]},
+                {"x":90,"y":18,"role":"output","width":18,"height":18,"kind":"item","entries":["demo:first"]}]})
+            };
+            std::fs::write(
+                root.join("recipes.json"),
+                json!([record("demo:edit"), record("demo:gone")]).to_string(),
+            )?;
+            let mut writer = RecipeView::default();
+            writer.configure(VersionProfile::detect(Some("1.21.1"), None), true, false);
+            writer.remove_game_recipe(t, "demo:gone".into());
+            let kind = if mechanical {
+                station
+            } else {
+                "minecraft:crafting_shaped"
+            };
+            let raw = json!({"type":kind,"pattern":["A A"," A "],"key":{"A":{"item":"demo:new"}},"result":{"id":"demo:last","count":5}});
+            writer.draft = Draft {
+                kind: Kind::Custom,
+                id: "demo:edit".into(),
+                custom: raw.to_string(),
+                replaces: true,
+                ..Default::default()
+            };
+            let Action::Sync(entries, affected) = writer.save_current_recipe(t, None) else {
+                panic!()
+            };
+            let (backend, profile) = writer.export();
+            backend.sync_scripts(game, &entries, &affected, profile)?;
+            let mut view = RecipeView::default();
+            view.ensure_my_recipes(game);
+            assert_eq!(view.my_recipes.len(), 2);
+            assert_eq!(
+                browser::entry_status("demo:gone", &view.my_recipes),
+                RecipeStatus::Removed
+            );
+            assert_eq!(
+                browser::entry_status("demo:edit", &view.my_recipes),
+                RecipeStatus::Modified
+            );
+            view.browser.data = Some(std::sync::Arc::new(crate::recipe_dump::load(game).unwrap()));
+            view.browser.status_filter = StatusFilter::Removed;
+            view.browser.apply_status_filter(&view.my_recipes, None);
+            assert_eq!(view.browser.pages, vec![(0, vec![1])]);
+            let ctx = Context::default();
+            let draw = |v: &mut RecipeView, events| {
+                ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default()
+                            .show(ctx, |ui| v.dump_card(ui, t, None, &mut Vec::new()));
+                    },
+                )
+            };
+            let click = |v: &mut RecipeView, label: &str| {
+                let out = draw(v, vec![]);
+                let pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.pos + text.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                for pressed in [true, false] {
+                    draw(
+                        v,
+                        vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            for filter in [StatusFilter::All, StatusFilter::Modified] {
+                view.browser.status_filter = filter;
+                view.browser.apply_status_filter(&view.my_recipes, None);
+                draw(&mut view, vec![]);
+                assert_eq!(
+                    view.browser.grid.map(|g| (g.width, g.height)),
+                    mechanical.then_some((3, 2))
+                );
+                assert_eq!(view.browser.slots[0].entries, ["demo:new"]);
+                assert!(view.browser.slots[1].entries.is_empty());
+                assert_eq!(view.browser.slots.last().unwrap().count, 5);
+                click(&mut view, t.recipe_view_original);
+                assert!(view.browser.grid.is_none());
+                assert_eq!(view.browser.slots[0].entries, ["demo:old"]);
+                click(&mut view, t.recipe_view_custom);
+                assert_eq!(view.browser.slots.last().unwrap().entries, ["demo:last"]);
+                click(&mut view, t.recipe_view_original);
+            }
+            for (item, uses) in [("demo:last", false), ("demo:new", true)] {
+                view.browser.navigate(Some(item), uses);
+                view.browser.apply_status_filter(&view.my_recipes, None);
+                assert_eq!(view.browser.pages, vec![(0, vec![0])]);
+                draw(&mut view, vec![]);
+                assert!(!view.browser.show_original);
+            }
+            view.edit_target(&ctx, &assets, None, "demo:edit".into());
+            assert_eq!(view.browser.slots[0].entries, ["demo:new"]);
+            view.browser.slots.last_mut().unwrap().count = 6;
+            view.sync_browser_slots();
+            assert!(!view.browser.patch_failed);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&view.draft.custom).unwrap()["result"]["count"],
+                6
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn three_column_remove_dedup_preview_and_restore_cycle() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let game = dir.path();
@@ -4688,6 +4863,15 @@ mod tests {
             browser::RecipeStatus::Normal
         );
 
+        let empty = render(&mut view, vec![]);
+        assert!(text_pos(&empty, t.no_matches).is_some());
+        for label in [
+            t.recipe_edit_exact,
+            t.recipe_remove_from_game,
+            t.recipe_preview_title,
+        ] {
+            assert!(!has_text_containing(&empty, label));
+        }
         let all_tab_pos = text_pos(&out_rem_tab, t.recipe_tab_all).unwrap();
         click_at(&mut view, all_tab_pos);
         let out_restored = render(&mut view, vec![]);

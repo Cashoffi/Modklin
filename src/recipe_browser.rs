@@ -47,6 +47,8 @@ pub(super) struct Browser {
     pub data: Option<Arc<Dump>>,
     pub active: bool,
     pub editing: bool,
+    pub(super) show_original: bool,
+    pub(super) edit_base: Option<Vec<Slot>>,
     pub(super) craft_mode: Option<Kind>,
     pub(super) original_json: Option<serde_json::Value>,
     pub grid: Option<MechanicalGrid>,
@@ -161,6 +163,7 @@ impl Browser {
     }
 
     pub fn bind_original(&mut self, draft: &Draft) {
+        self.edit_base = None;
         self.grid = None;
         self.original_json = if draft.kind == Kind::Custom {
             serde_json::from_str(&draft.custom).ok()
@@ -176,6 +179,7 @@ impl Browser {
         self.selected = None;
     }
     pub fn resume(&mut self) {
+        self.edit_base = None;
         self.grid = None;
         self.original_json = None;
         self.craft_mode = None;
@@ -289,6 +293,7 @@ impl Browser {
         registry: Option<&Registry>,
     ) {
         let Some(d) = &self.data else { return };
+        self.current = None;
         let keep_cat = self.category_id().map(str::to_owned);
         let q = self.query.trim().to_lowercase();
         let item_filter = if self.uses.is_some() && !q.is_empty() {
@@ -309,14 +314,31 @@ impl Browser {
                 .enumerate()
                 .filter(|(_, r)| self.show_readonly || managed(r))
                 .filter(|(_, r)| {
+                    let (resolved, st) = display_status(r, registry, my_recipes);
                     let query_ok = if let Some(id) = &item_filter {
-                        r.slots.iter().any(|s| {
+                        let matches = |s: &Slot| {
                             s.output() != uses
                                 && (s.matches(id, &d.tags)
                                     || d.tags.get(id).is_some_and(|items| {
                                         items.iter().any(|entry| s.matches(entry, &d.tags))
                                     }))
-                        })
+                        };
+                        r.slots.iter().any(matches)
+                            || (st == RecipeStatus::Modified
+                                && replacement(&resolved, my_recipes).is_some_and(
+                                    |(_, payload)| {
+                                        let mut slots = recipe_dump::normalize_crafting_slots(
+                                            &c.id,
+                                            r.slots.clone(),
+                                        );
+                                        crate::recipe_patch::project_slots(
+                                            &c.id,
+                                            &payload.to_draft(),
+                                            &mut slots,
+                                        );
+                                        slots.iter().any(matches)
+                                    },
+                                ))
                     } else {
                         all || r.id.contains(&q)
                             || r.slots
@@ -326,7 +348,6 @@ impl Browser {
                     if !query_ok {
                         return false;
                     }
-                    let (_, st) = display_status(r, registry, my_recipes);
                     if self.status_filter != StatusFilter::Removed
                         && self.hide_removed
                         && st == RecipeStatus::Removed
@@ -503,6 +524,15 @@ pub(super) fn matches_added_recipe(entry: &CustomRecipeEntry, recipe_id: &str) -
 pub(super) fn matches_recipe_entry(entry: &CustomRecipeEntry, recipe_id: &str) -> bool {
     matches_removed_recipe(entry, recipe_id) || matches_added_recipe(entry, recipe_id)
 }
+pub(super) fn replacement<'a>(
+    id: &str,
+    entries: &'a [CustomRecipeEntry],
+) -> Option<(&'a CustomRecipeEntry, &'a RecipePayload)> {
+    entries
+        .iter()
+        .filter(|e| e.enabled && matches_added_recipe(e, id))
+        .find_map(|e| Some((e, e.payload.as_ref().filter(|p| p.replaces)?)))
+}
 pub(super) fn entry_status(id: &str, my_recipes: &[CustomRecipeEntry]) -> RecipeStatus {
     if my_recipes
         .iter()
@@ -600,6 +630,12 @@ impl RecipeView {
                     .as_ref()
                     .is_some_and(|v| v["type"] == MECHANICAL));
         let (resolved_id, status) = display_status(r, registry, &self.my_recipes);
+        let saved = (!b.editing && status == RecipeStatus::Modified)
+            .then(|| replacement(&resolved_id, &self.my_recipes))
+            .flatten();
+        if b.current != Some(key) {
+            b.show_original = false;
+        }
         let dark = ui.visuals().dark_mode;
 
         let card_bg = if dark {
@@ -625,7 +661,7 @@ impl RecipeView {
             .show(ui, |ui| {
                 ui.set_width((width - 26.).max(160.));
                 // Card Header: Station icon + Title + Mode/Status badge | Pagination or Clear button
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let icon_id = category_icon_id(c);
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
                     paint(ui, icon_rect, icon_id, &self.textures, visible);
@@ -679,6 +715,27 @@ impl RecipeView {
                             .show(ui, |ui| {
                                 ui.label(RichText::new(label).size(10.5).strong().color(fg));
                             });
+                    }
+                    if saved.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 1.;
+                            for (original, label) in [
+                                (false, t.recipe_view_custom),
+                                (true, t.recipe_view_original),
+                            ] {
+                                if ui
+                                    .add(Button::selectable(
+                                        b.show_original == original,
+                                        RichText::new(label).size(11.5),
+                                    ))
+                                    .clicked()
+                                    && b.show_original != original
+                                {
+                                    b.show_original = original;
+                                    b.current = None;
+                                }
+                            }
+                        });
                     }
                     if b.editing
                         && !mechanical
@@ -791,6 +848,16 @@ impl RecipeView {
                         }
                     } else {
                         b.slots = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
+                        if !b.editing {
+                            b.grid = None;
+                            if let Some((_, payload)) = saved.filter(|_| !b.show_original) {
+                                b.grid = crate::recipe_patch::project_slots(
+                                    &c.id,
+                                    &payload.to_draft(),
+                                    &mut b.slots,
+                                );
+                            }
+                        }
                         if !(b.editing && self.draft.replaces) {
                             self.draft = recipe_dump::draft(&c.id, &b.slots, modern);
                             self.editing_entry_id = None;
@@ -818,7 +885,9 @@ impl RecipeView {
                         b.patch_failed = true;
                     }
                 }
-                if let Some(grid) = &mut b.grid {
+                if b.editing
+                    && let Some(grid) = &mut b.grid
+                {
                     let (mut w, mut h) = (grid.width, grid.height);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(t.recipe_width);
@@ -1350,7 +1419,10 @@ impl RecipeView {
                 .unwrap_or_default();
             b.patch_failed = false;
         } else if let Some(raw) = &b.original_json {
-            let original = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
+            let original = b
+                .edit_base
+                .clone()
+                .unwrap_or_else(|| recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone()));
             // The brush may hold an item ID. Never write it into a fluid field.
             let known_fluids = original.iter().zip(&b.slots).all(|(a, b)| {
                 !a.fluid()

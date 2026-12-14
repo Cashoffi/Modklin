@@ -346,6 +346,114 @@ pub fn patch_original(
     serde_json::to_string_pretty(&json).ok()
 }
 
+/// Retain the dump's slot geometry and catalysts for fixed stations.
+pub fn project_slots(category: &str, draft: &Draft, slots: &mut Vec<Slot>) -> Option<Grid> {
+    let assign = |s: &mut Slot, id: Option<&String>, count, chance| {
+        s.entries = id.cloned().into_iter().collect();
+        if let Some(id) = id {
+            s.kind = s.replacement_kind(id).into();
+        }
+        s.count = count;
+        s.chance = chance;
+    };
+    if draft.kind != Kind::Custom {
+        let mut inputs = draft.ingredients.iter();
+        for s in slots {
+            match s.role.as_str() {
+                "input" => assign(s, inputs.next().and_then(Option::as_ref), 1, 1.),
+                "output" => assign(s, draft.output.as_ref(), draft.count.into(), 1.),
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let raw: Value = serde_json::from_str(&draft.custom).ok()?;
+    let template = crate::recipes::parse_machine_template(&raw)?;
+    let pattern = Grid::parse(&raw);
+    if let Some((grid, cells)) = &pattern
+        && (category == MECHANICAL
+            || raw["type"] == MECHANICAL
+            || grid.width > 3
+            || grid.height > 3)
+    {
+        slots.clone_from(cells);
+        return Some(*grid);
+    }
+    let nine = slots.iter().filter(|s| s.role == "input").count() == 9;
+    for (role, fields) in [
+        ("input", template.ingredients),
+        ("output", template.results),
+    ] {
+        let mut occupied = pattern
+            .iter()
+            .flat_map(|(_, cells)| cells.iter())
+            .filter(|s| !s.output() && !s.entries.is_empty());
+        for (i, s) in slots.iter_mut().filter(|s| s.role == role).enumerate() {
+            if role == "input"
+                && let Some((grid, cells)) = &pattern
+            {
+                let cell = if nine {
+                    (i % 3 < grid.width && i / 3 < grid.height)
+                        .then(|| &cells[i / 3 * grid.width + i % 3])
+                } else {
+                    occupied.next()
+                };
+                assign(s, cell.and_then(|c| c.entries.first()), 1, 1.);
+            } else if let Some(field) = fields.get(i) {
+                assign(
+                    s,
+                    Some(&field.id),
+                    field.count.unwrap_or(1),
+                    field.chance.unwrap_or(1.),
+                );
+            } else if role == "input" && craft_mode(&raw) == Some(Kind::Shapeless) {
+                assign(s, None, 1, 1.);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn fixed_station_projection_keeps_positions_and_catalysts() {
+    for (category, raw) in [
+        (
+            "minecraft:smelting",
+            json!({"ingredient":{"item":"demo:a"},"result":{"id":"demo:b","count":3}}),
+        ),
+        (
+            "create:deploying",
+            json!({"ingredients":[{"item":"demo:a"},{"tag":"demo:tools"}],"results":[{"item":"demo:b","count":3}]}),
+        ),
+    ] {
+        let (_, mut slots) = Grid::empty(3, 1);
+        slots[2].role = "catalyst".into();
+        slots[2].entries.push("demo:machine".into());
+        let mut raw = raw;
+        raw["type"] = json!(category);
+        let draft = Draft {
+            kind: Kind::Custom,
+            custom: raw.to_string(),
+            ..Default::default()
+        };
+        let before = slots.clone();
+        assert!(project_slots(category, &draft, &mut slots).is_none());
+        assert!(
+            slots
+                .iter()
+                .zip(before)
+                .all(|(a, b)| (a.x, a.y) == (b.x, b.y))
+        );
+        assert_eq!(slots[0].entries, ["demo:a"]);
+        if category == "create:deploying" {
+            assert_eq!(slots[1].entries, ["#demo:tools"]);
+        }
+        assert_eq!(slots[2].entries, ["demo:machine"]);
+        assert_eq!(slots[3].entries, ["demo:b"]);
+        assert_eq!(slots[3].count, 3);
+    }
+}
+
 pub const MECHANICAL: &str = "create:mechanical_crafting";
 #[derive(Clone, Copy)]
 pub struct Grid {
