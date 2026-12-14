@@ -209,6 +209,7 @@ pub struct ConfigEditor {
     pub tags: recipe_view::tag_view::TagView,
     pub loot: recipe_view::loot_rules_view::LootView,
     pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
+    pub quests: recipe_view::ftb_quests_view::QuestView,
     recipe_visible: bool,
     recipe_registry_requested: bool,
     syncing_recipes: bool,
@@ -944,7 +945,12 @@ impl ConfigEditor {
             return;
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
-        if !self.recipe_visible && !self.tags.open && !self.loot.open && !self.worldgen.open {
+        if !self.recipe_visible
+            && !self.tags.open
+            && !self.loot.open
+            && !self.worldgen.open
+            && !self.quests.open
+        {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
             ui.add_space(12.);
@@ -972,9 +978,20 @@ impl ConfigEditor {
             {
                 self.worldgen.open = true;
             }
+            if ui
+                .add(Button::new(t.quests().title).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.quests.open = true;
+            }
         }
 
-        if self.recipe_visible || self.tags.open || self.loot.open || self.worldgen.open {
+        if self.recipe_visible
+            || self.tags.open
+            || self.loot.open
+            || self.worldgen.open
+            || self.quests.open
+        {
             if !ui.visuals().dark_mode {
                 *ui.visuals_mut() = crate::design::visuals(false);
                 crate::design::surface(ui);
@@ -1015,6 +1032,21 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
+            if self.quests.open {
+                if self.quests.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    &assets,
+                    mode,
+                ) {
+                    self.quests.open = false;
+                    self.recipe_registry_requested = false;
+                }
+                return;
+            }
             if self.worldgen.open {
                 self.worldgen.start(project);
                 if self.worldgen.show(

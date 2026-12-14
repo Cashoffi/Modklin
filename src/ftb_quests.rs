@@ -390,6 +390,8 @@ record!(ChapterGroup {
 });
 record!(Chapter {
     id: String,
+    default_quest_shape: String,
+    default_hide_dependency_lines: Option<bool>,
     filename: String,
     group: String,
     order_index: i32,
@@ -421,6 +423,7 @@ record!(Quest {
     dependencies: Vec<String>,
     dependency_requirement: String,
     min_required_dependencies: i32,
+    repeat_cooldown: Option<i32>,
     hide_dependency_lines: Option<bool>,
     hide_until_deps_visible: Option<bool>,
     hide_until_deps_complete: Option<bool>,
@@ -488,7 +491,8 @@ record!(Task {
     location: Option<[i32;3]>,
     position: Option<[i32;3]>,
     observe_type: String,
-    observe: String,
+    observe: String => "to_observe",
+    observation_type: String,
     block: String,
     stat: String,
     stat_type: String,
@@ -502,7 +506,7 @@ record!(Reward {
     item: Option<QuestItemStack>,
     count: Option<i64>,
     xp: Option<i32>,
-    levels: Option<i32>,
+    levels: Option<i32> => "xp_levels",
     table_id: Option<i64>,
     command: String,
     advancement: String,
@@ -702,7 +706,7 @@ impl FtbQuests {
             }
         }
     }
-    fn ids(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
         self.groups
             .chapter_groups
             .iter()
@@ -893,6 +897,98 @@ impl FtbQuests {
         }
         Ok(())
     }
+}
+
+/// A chapter may only be removed if the same file was opened and is unchanged.
+#[derive(Clone, Default)]
+pub struct ChapterFiles(BTreeMap<String, Vec<u8>>);
+impl ChapterFiles {
+    pub fn open(game: &Path, version: VersionProfile) -> io::Result<(FtbQuests, Self)> {
+        let root = game.join(ROOT);
+        let doc = if root.join("data.snbt").try_exists()? {
+            FtbQuests::load(game, version)?
+        } else if root.try_exists()? && fs::read_dir(&root)?.next().is_some() {
+            return Err(invalid(root.join("data.snbt").display().to_string()));
+        } else {
+            let mut doc = FtbQuests::new(version.into());
+            doc.data.version = 13;
+            doc
+        };
+        let files = Self::snapshot(&root, &doc)?;
+        Ok((doc, files))
+    }
+    fn snapshot(root: &Path, doc: &FtbQuests) -> io::Result<Self> {
+        let mut files = BTreeMap::new();
+        for name in doc.chapters.keys() {
+            check_name(name)?;
+            files.insert(
+                name.clone(),
+                fs::read(root.join(format!("chapters/{name}.snbt")))?,
+            );
+        }
+        Ok(Self(files))
+    }
+    pub fn save(&self, game: &Path, doc: &mut FtbQuests) -> io::Result<Self> {
+        let root = game.join(ROOT);
+        let mut removed = vec![];
+        for (name, original) in &self.0 {
+            let path = root.join(format!("chapters/{name}.snbt"));
+            if fs::read(&path)? != *original {
+                return Err(invalid(path.display().to_string()));
+            }
+            if !doc.chapters.contains_key(name) {
+                removed.push(path)
+            }
+        }
+        doc.save(game)?;
+        for path in removed {
+            fs::remove_file(path)?
+        }
+        Self::snapshot(&root, doc)
+    }
+}
+
+pub fn texture(game: &Path, resource: &str) -> Option<image::RgbaImage> {
+    let (ns, path) = resource.split_once(':')?;
+    if !path.ends_with(".png")
+        || std::iter::once(ns).chain(path.split('/')).any(|part| {
+            check_name(part).is_err()
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+    {
+        return None;
+    }
+    let relative = Path::new("assets").join(ns).join(path);
+    let read = |base: PathBuf| {
+        let file = base.join(&relative);
+        if fs::metadata(&file).ok()?.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        let mut reader = image::ImageReader::open(file).ok()?;
+        reader.set_format(image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        Some(
+            if decoded.width().max(decoded.height()) > 1536 {
+                decoded.thumbnail(1536, 1536)
+            } else {
+                decoded
+            }
+            .into_rgba8(),
+        )
+    };
+    read(game.join("kubejs")).or_else(|| {
+        fs::read_dir(game.join("resourcepacks"))
+            .ok()?
+            .flatten()
+            .find_map(|d| read(d.path()))
+    })
 }
 
 pub fn import_png(game: &Path, source: &Path, slug: &str, profile: Profile) -> io::Result<String> {
@@ -1139,6 +1235,25 @@ mod tests {
         assert!(import_png(game, &src, "../outside", Profile::V2101).is_err());
         fs::write(&src, "bad")?;
         assert!(import_png(game, &src, "test", Profile::V2101).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_only_unchanged_chapter() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path();
+        let (mut doc, snapshot) = ChapterFiles::open(game, version("1.21.1"))?;
+        doc.chapters.insert("start".into(), Chapter::default());
+        let opened = snapshot.save(game, &mut doc)?;
+        let path = game.join(ROOT).join("chapters/start.snbt");
+        let original = fs::read(&path)?;
+        doc.chapters.clear();
+        fs::write(&path, "{external:true}")?;
+        assert!(opened.save(game, &mut doc).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "{external:true}");
+        fs::write(&path, original)?;
+        opened.save(game, &mut doc)?;
+        assert!(!path.exists());
         Ok(())
     }
 }

@@ -1,0 +1,1200 @@
+use super::{
+    Availability, ItemPickerWidget, ProjectFile, RecipeView, Registry, Source, VersionProfile,
+};
+use crate::{
+    design,
+    dump_registries::{self, Registries},
+    ftb_quests::*,
+    locale::{QuestText as L, Text},
+    snbt::{self, SnbtValue as V},
+};
+use eframe::egui::*;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::mpsc::{self, Receiver},
+    time::Duration,
+};
+#[path = "quest_canvas.rs"]
+mod canvas;
+#[path = "quest_forms.rs"]
+mod forms;
+use FtbQuestsProfile as Profile;
+const CARD: Color32 = Color32::from_rgb(27, 30, 38);
+const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+const LINE: Color32 = Color32::from_rgb(57, 62, 79);
+const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+fn card() -> Frame {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1_f32, LINE))
+        .corner_radius(8)
+        .inner_margin(9)
+}
+fn add(ui: &mut Ui, label: &str) -> bool {
+    ui.button(format!("+ {label}")).clicked()
+}
+fn field(ui: &mut Ui, label: &str, s: &mut String) -> bool {
+    ui.weak(label);
+    ui.add(TextEdit::singleline(s).desired_width(f32::INFINITY))
+        .changed()
+}
+fn num<N: emath::Numeric>(ui: &mut Ui, label: &str, n: &mut N) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        ui.add(DragValue::new(n).speed(if N::INTEGRAL { 1. } else { 0.05 }))
+            .changed()
+    })
+    .inner
+}
+fn tri(ui: &mut Ui, l: &L, label: &str, n: &mut Option<bool>) {
+    ui.label(label);
+    ui.horizontal_wrapped(|ui| {
+        for (v, s) in [(None, l.default), (Some(true), l.yes), (Some(false), l.no)] {
+            ui.selectable_value(n, v, s);
+        }
+    });
+}
+fn select(ui: &mut Ui, label: &str, s: &mut String, choices: &[&str]) {
+    ui.label(label);
+    ComboBox::from_id_salt(ui.next_auto_id())
+        .selected_text(s.as_str())
+        .width(ui.available_width().min(190.))
+        .show_ui(ui, |ui| {
+            for &v in choices {
+                ui.selectable_value(s, v.into(), v);
+            }
+        });
+}
+fn child(ui: &mut Ui, id: &str, r: Rect) -> Ui {
+    let mut c = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(r)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    c.set_clip_rect(r.intersect(ui.clip_rect()));
+    c.spacing_mut().item_spacing = vec2(6., 6.);
+    c.spacing_mut().text_edit_width = r.width().min(150.);
+    c
+}
+fn thread<T: Send + 'static>(ctx: &Context, f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+        ctx.request_repaint();
+    });
+    rx
+}
+type Lang = BTreeMap<String, Fields>;
+fn localized<'a>(lang: &'a Lang, locale: &str, key: &str) -> Option<&'a V> {
+    lang.get(locale)?
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+fn translate(lang: &mut Lang, locale: &str, key: String, v: V) {
+    let fields = lang.entry(locale.into()).or_default();
+    if let Some((_, old)) = fields.iter_mut().find(|(k, _)| *k == key) {
+        *old = v
+    } else {
+        fields.push((key, v))
+    }
+}
+fn label(lang: &Lang, locale: &str, prefix: &str, id: &str, inline: &Option<String>) -> String {
+    let key = format!("{prefix}.{id}.title");
+    inline
+        .clone()
+        .or_else(|| {
+            [locale, "en_us"]
+                .into_iter()
+                .find_map(|s| match localized(lang, s, &key) {
+                    Some(V::String(s)) => Some(s.clone()),
+                    _ => None,
+                })
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| id.into())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Icon(String),
+    Item(String),
+    TableItem(String, usize),
+    Picture(String),
+    Insert([f64; 2]),
+    Description(String, String),
+}
+#[derive(Clone, Default, PartialEq, Debug)]
+enum Dialog {
+    #[default]
+    None,
+    Quest(String),
+    Image(String),
+    Chapter,
+    Links([f64; 2]),
+    Issues,
+    Language,
+    Reload(usize),
+    Delete,
+}
+#[derive(Default)]
+struct Editor {
+    chapter: String,
+    table: String,
+    tables: bool,
+    locale: String,
+    new_locale: String,
+    dialog: Dialog,
+    picker: bool,
+    target: Option<Target>,
+    png: Option<Target>,
+    camera: canvas::Camera,
+    properties: bool,
+    preview: usize,
+    page: usize,
+    aspect: bool,
+    textures: HashMap<String, Option<TextureHandle>>,
+    requests: HashSet<String>,
+}
+struct Resources<'a> {
+    l: &'a L,
+    profile: Profile,
+    writable: bool,
+    regs: Option<&'a Registries>,
+    reg: &'a Registry,
+    icons: &'a HashMap<String, Option<TextureHandle>>,
+    visible: Vec<(String, String)>,
+    ids: HashSet<String>,
+    quests: Vec<(String, String)>,
+    tables: Vec<(i64, String)>,
+}
+impl Resources<'_> {
+    fn id(&mut self) -> String {
+        snbt::new_id(&mut self.ids)
+    }
+    fn item(&mut self, p: &Painter, r: Rect, id: &str) {
+        if let Some(Some(tex)) = self.icons.get(id) {
+            p.image(tex.id(), r, UV, Color32::WHITE);
+        } else {
+            design::paint_diamond(p, r.shrink(r.width() * 0.16), Color32::GRAY);
+            if !id.is_empty() && !self.icons.contains_key(id) {
+                let source = self
+                    .reg
+                    .entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.source.to_string())
+                    .unwrap_or_default();
+                self.visible.push((id.into(), source));
+            }
+        }
+    }
+}
+impl Editor {
+    fn texture(&mut self, path: &str) -> Option<TextureId> {
+        if !self.textures.contains_key(path) && !path.is_empty() {
+            self.requests.insert(path.into());
+        }
+        self.textures.get(path)?.as_ref().map(TextureHandle::id)
+    }
+    fn icon(&mut self, res: &mut Resources, p: &Painter, r: Rect, icon: Option<&QuestIcon>) {
+        match icon {
+            Some(QuestIcon::Item(s)) => res.item(p, r, &s.id),
+            Some(QuestIcon::Custom(path)) => {
+                if let Some(id) = self.texture(path) {
+                    p.image(id, r, UV, Color32::WHITE);
+                } else {
+                    design::paint_upload(p, r, Color32::GRAY)
+                }
+            }
+            None => design::paint_book(p, r, Color32::LIGHT_GRAY),
+        }
+    }
+    fn slot(&mut self, ui: &mut Ui, res: &mut Resources, target: Target, icon: Option<&QuestIcon>) {
+        let (r, response) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
+        let active = response.hovered() || self.target.as_ref() == Some(&target);
+        ui.painter().rect(
+            r,
+            6,
+            Color32::from_gray(21),
+            Stroke::new(1_f32, if active { ACCENT } else { LINE }),
+            StrokeKind::Inside,
+        );
+        self.icon(res, ui.painter(), r.shrink(5.), icon);
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            self.picker = true;
+            self.target = Some(target)
+        }
+    }
+    fn edit(&mut self, d: Dialog) {
+        self.dialog = d;
+        self.properties = false;
+        self.page = 0;
+        self.target = None;
+        self.picker = false;
+    }
+    fn pick(&mut self, doc: &mut FtbQuests, id: String) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        let set = |s: &mut Option<QuestItemStack>| {
+            s.get_or_insert_with(|| QuestItemStack::new(&id)).id = id.clone()
+        };
+        match target {
+            Target::Icon(key) => self.set_icon(doc, &key, QuestIcon::Item(QuestItemStack::new(id))),
+            Target::TableItem(table, index) => {
+                if let Some(r) = doc
+                    .reward_tables
+                    .get_mut(&table)
+                    .and_then(|t| t.rewards.get_mut(index))
+                {
+                    set(&mut r.item)
+                }
+            }
+            Target::Item(key) => {
+                if let Dialog::Quest(qid) = &self.dialog
+                    && let Some(q) = doc
+                        .chapters
+                        .get_mut(&self.chapter)
+                        .and_then(|c| c.quests.iter_mut().find(|q| q.id == *qid))
+                {
+                    if let Some(t) = q.tasks.iter_mut().find(|t| t.id == key) {
+                        set(&mut t.item)
+                    } else if let Some(r) = q.rewards.iter_mut().find(|r| r.id == key) {
+                        set(&mut r.item)
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.picker = false;
+    }
+    fn set_icon(&self, doc: &mut FtbQuests, key: &str, icon: QuestIcon) {
+        if let Some(c) = doc.chapters.get_mut(&self.chapter) {
+            if c.id == key {
+                c.icon = Some(icon)
+            } else if let Some(q) = c.quests.iter_mut().find(|q| q.id == key) {
+                q.icon = Some(icon)
+            }
+        }
+    }
+    fn imported(&mut self, doc: &mut FtbQuests, target: Target, path: String) {
+        if let Target::Icon(id) = target {
+            self.set_icon(doc, &id, QuestIcon::Custom(path));
+            return;
+        }
+        let mut ids = doc.ids().map(str::to_ascii_uppercase).collect();
+        let Some(c) = doc.chapters.get_mut(&self.chapter) else {
+            return;
+        };
+        match target {
+            Target::Insert([x, y]) => {
+                let id = snbt::new_id(&mut ids);
+                c.images.push(QuestImage {
+                    id: id.clone(),
+                    image: path,
+                    x,
+                    y,
+                    width: 4.,
+                    height: 3.,
+                    ..Default::default()
+                });
+                self.camera.selected = id;
+            }
+            Target::Picture(id) => {
+                if let Some(i) = c.images.iter_mut().find(|i| i.id == id) {
+                    i.image = path
+                }
+            }
+            Target::Description(id, locale) => {
+                if let Some(q) = c.quests.iter_mut().find(|q| q.id == id) {
+                    let mut text = forms::description(q, &doc.lang, &locale, doc.profile);
+                    if !text.is_empty() {
+                        text.push('\n')
+                    }
+                    text.push_str(&format!("{{image:{path}}}"));
+                    forms::set_description(q, &mut doc.lang, &locale, doc.profile, &text);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn add_chapter(&mut self, doc: &mut FtbQuests, l: &L) {
+        let id = snbt::new_id(&mut doc.ids().map(str::to_owned).collect());
+        let name = format!("chapter_{}", id.to_ascii_lowercase());
+        let title = format!("{} {}", l.chapter, doc.chapters.len() + 1);
+        let mut c = Chapter {
+            id: id.clone(),
+            filename: name.clone(),
+            order_index: doc.chapters.len() as i32,
+            ..Default::default()
+        };
+        if doc.profile == Profile::V2101 {
+            doc.set_translation(
+                &self.locale,
+                &format!("chapter.{id}.title"),
+                V::String(title),
+            )
+        } else {
+            c.title = Some(title)
+        }
+        doc.chapters.insert(name.clone(), c);
+        self.chapter = name;
+        self.camera = Default::default();
+        self.edit(Dialog::None)
+    }
+}
+
+type Loaded = Result<(FtbQuests, ChapterFiles, Option<Registries>), String>;
+type Saved = Result<(FtbQuests, ChapterFiles), String>;
+type Imported = Result<Option<(Target, String)>, String>;
+type Pixels = Vec<(String, Option<image::RgbaImage>)>;
+#[derive(Default)]
+pub struct QuestView {
+    pub open: bool,
+    root: PathBuf,
+    profile: usize,
+    doc: Option<FtbQuests>,
+    files: ChapterFiles,
+    editor: Editor,
+    regs: Option<Registries>,
+    loading: Option<Receiver<Loaded>>,
+    saving: Option<Receiver<Saved>>,
+    importing: Option<Receiver<Imported>>,
+    images: Option<Receiver<Pixels>>,
+    error: String,
+    saved: bool,
+    #[cfg(test)]
+    rects: Option<(Rect, Rect, Option<Rect>)>,
+}
+impl QuestView {
+    fn start(&mut self, ctx: &Context, game: PathBuf, auto: VersionProfile, profile: usize) {
+        *self = Self {
+            open: true,
+            root: game.clone(),
+            profile,
+            ..Default::default()
+        };
+        let version = match profile {
+            1 => VersionProfile::detect(Some("1.21.1"), None),
+            2 => VersionProfile::detect(Some("1.20.1"), None),
+            _ => auto,
+        };
+        self.loading = Some(thread(ctx, move || {
+            let (doc, files) = ChapterFiles::open(&game, version).map_err(|e| e.to_string())?;
+            Ok((doc, files, dump_registries::load(&game).ok().flatten()))
+        }));
+    }
+    fn poll(&mut self, ctx: &Context, t: &Text) {
+        let l = t.quests();
+        if let Some(result) = ready(&mut self.loading) {
+            match result {
+                Ok((doc, files, regs)) => {
+                    self.editor.chapter = doc
+                        .chapters
+                        .iter()
+                        .min_by_key(|(_, c)| c.order_index)
+                        .map(|(n, _)| n.clone())
+                        .unwrap_or_default();
+                    self.editor.locale = if t.russian { "ru_ru" } else { "en_us" }.into();
+                    self.editor.preview = 2;
+                    self.files = files;
+                    self.regs = regs;
+                    self.doc = Some(doc)
+                }
+                Err(e) => self.error = format!("{} · {e}", l.loaderror),
+            }
+        }
+        if let Some(result) = ready(&mut self.saving) {
+            match result {
+                Ok((doc, files)) => {
+                    self.doc = Some(doc);
+                    self.files = files;
+                    self.saved = true
+                }
+                Err(e) => self.error = format!("{} · {e}", l.saveerror),
+            }
+        }
+        if let Some(result) = ready(&mut self.importing) {
+            match result {
+                Ok(Some((target, path))) => {
+                    self.editor
+                        .imported(self.doc.as_mut().unwrap(), target, path)
+                }
+                Ok(None) => {}
+                Err(e) => self.error = format!("{} · {e}", l.pngerror),
+            }
+        }
+        if let Some(batch) = ready(&mut self.images) {
+            for (key, img) in batch {
+                self.editor.requests.remove(&key);
+                self.editor.textures.insert(
+                    key.clone(),
+                    img.map(|img| {
+                        ctx.load_texture(
+                            key,
+                            ColorImage::from_rgba_unmultiplied(
+                                [img.width() as usize, img.height() as usize],
+                                img.as_raw(),
+                            ),
+                            TextureOptions::NEAREST,
+                        )
+                    }),
+                );
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        view: &mut RecipeView,
+        registry: Option<&Registry>,
+        files: &[ProjectFile],
+        assets: &Source,
+        mode: Availability,
+    ) -> bool {
+        if self.root != assets.game {
+            self.start(ui.ctx(), assets.game.clone(), view.profile, 0)
+        }
+        view.poll(ui.ctx());
+        self.poll(ui.ctx(), t);
+        let l = t.quests();
+        let mut close = false;
+        let waiting = self.loading.is_some() || self.saving.is_some() || self.importing.is_some();
+        if self.saved && ui.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty()) {
+            self.saved = false
+        }
+        ui.visuals_mut().selection.bg_fill = ACCENT;
+        ui.horizontal_wrapped(|ui| {
+            close = ui
+                .add_enabled(!waiting, Button::new(t.recipe_tools))
+                .clicked();
+            ui.heading(l.title);
+            if waiting {
+                ui.spinner();
+                ui.ctx().request_repaint_after(Duration::from_millis(60));
+            }
+            if self.saved {
+                ui.weak(t.config_saved);
+            }
+            if !mode.writable {
+                ui.weak(l.readonly);
+            }
+            if !self.error.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &self.error);
+            }
+        });
+        if waiting {
+            ui.disable()
+        }
+        let Some(doc) = self.doc.as_mut() else {
+            if !waiting && ui.button(l.retry).clicked() {
+                self.start(ui.ctx(), assets.game.clone(), view.profile, self.profile)
+            }
+            return close;
+        };
+        let e = &mut self.editor;
+        let empty = Registry::default();
+        let mut res = Resources {
+            l,
+            profile: doc.profile,
+            writable: mode.writable,
+            regs: self.regs.as_ref(),
+            reg: registry.unwrap_or(&empty),
+            icons: &view.textures,
+            visible: vec![],
+            ids: doc.ids().map(str::to_ascii_uppercase).collect(),
+            quests: vec![],
+            tables: vec![],
+        };
+        if matches!(e.dialog, Dialog::Links(_) | Dialog::Image(_))
+            || matches!(e.dialog, Dialog::Quest(_)) && e.properties
+        {
+            // Index each locale once, including large quest books.
+            let mut names = HashMap::new();
+            for locale in ["en_us", &e.locale] {
+                if let Some(fields) = doc.lang.get(locale) {
+                    for (key, value) in fields {
+                        if let Some(id) = key
+                            .strip_prefix("quest.")
+                            .and_then(|s| s.strip_suffix(".title"))
+                            && let V::String(name) = value
+                            && !name.is_empty()
+                        {
+                            names.insert(id, name);
+                        }
+                    }
+                }
+            }
+            for q in doc.chapters.values().flat_map(|c| &c.quests) {
+                let name = q
+                    .title
+                    .as_ref()
+                    .or_else(|| names.get(q.id.as_str()).copied())
+                    .unwrap_or(&q.id);
+                res.quests.push((q.id.clone(), name.clone()));
+            }
+        }
+        for table in doc.reward_tables.values() {
+            if let Some(id) = snbt::parse_id(&table.id) {
+                res.tables.push((
+                    id,
+                    label(
+                        &doc.lang,
+                        &e.locale,
+                        "reward_table",
+                        &table.id,
+                        &table.title,
+                    ),
+                ))
+            }
+        }
+        let mut save = false;
+        ui.horizontal_wrapped(|ui| {
+            if !e.tables && doc.chapters.contains_key(&e.chapter) {
+                e.tools(ui, doc, &mut res)
+            }
+            if ui.selectable_label(e.picker, l.picker).clicked() {
+                e.picker = !e.picker
+            }
+            let actions = if self.profile == 0 { 370. } else { 440. };
+            let remaining = ui.available_rect_before_wrap().width();
+            if remaining > actions {
+                ui.add_space(remaining - actions);
+            }
+            if doc.profile == Profile::V2101 {
+                ui.menu_button(e.locale.clone(), |ui| {
+                    let mut locales = vec!["ru_ru".to_owned(), "en_us".to_owned()];
+                    for name in doc.lang.keys() {
+                        if !locales.contains(name) {
+                            locales.push(name.clone())
+                        }
+                    }
+                    for name in locales {
+                        if ui
+                            .selectable_value(&mut e.locale, name.clone(), name)
+                            .clicked()
+                        {
+                            ui.close()
+                        }
+                    }
+                    if add(ui, l.language) {
+                        e.edit(Dialog::Language);
+                        ui.close()
+                    }
+                });
+            } else {
+                ui.weak(l.inline);
+            }
+            let profiles = [l.auto, "1.21+ (2101)", "1.20.1 (2001)"];
+            ui.menu_button(profiles[self.profile], |ui| {
+                ui.weak(l.profile);
+                for (i, p) in profiles.iter().enumerate() {
+                    if ui.selectable_label(i == self.profile, *p).clicked() {
+                        e.edit(Dialog::Reload(i));
+                        ui.close()
+                    }
+                }
+            });
+            if ui
+                .button(format!("{} ({})", l.check, doc.validate().len()))
+                .clicked()
+            {
+                e.edit(Dialog::Issues)
+            }
+            save = ui
+                .add_enabled(
+                    mode.writable && !mode.busy,
+                    Button::new(RichText::new(l.save).strong().color(Color32::WHITE)).fill(ACCENT),
+                )
+                .clicked();
+        });
+        ui.add_space(5.);
+        let area = ui.available_rect_before_wrap();
+        let left = area.with_max_x(area.left() + 248.);
+        let right = e.picker.then(|| area.with_min_x(area.right() - 330.));
+        let center = area
+            .with_min_x(left.right() + 8.)
+            .with_max_x(right.map_or(area.right(), |r| r.left() - 8.));
+        #[cfg(test)]
+        {
+            self.rects = Some((left, center, right));
+        }
+        let mut a = child(ui, "quests_list", left);
+        card().show(&mut a, |ui| {
+            ui.set_min_height((ui.available_height() - 2.).max(0.));
+            e.list(ui, doc, &mut res)
+        });
+        let mut b = child(ui, "quests_canvas", center);
+        if e.tables {
+            e.table_editor(&mut b, doc, &mut res)
+        } else if doc.chapters.contains_key(&e.chapter) {
+            e.canvas(&mut b, doc, &mut res)
+        } else {
+            b.centered_and_justified(|ui| {
+                if ui.button(l.create).clicked() {
+                    e.add_chapter(doc, l)
+                }
+            });
+        }
+        let mut reset = None;
+        if let Some(r) = right {
+            let mut c = child(ui, "quest_picker", r);
+            c.horizontal(|ui| {
+                ui.heading(l.picker);
+                if ui.button(l.close).clicked() {
+                    e.picker = false
+                }
+            });
+            if e.target.is_none() {
+                c.weak(l.target);
+            }
+            let result = ItemPickerWidget {
+                id: "ftb_items",
+                registry: res.reg,
+                files,
+                textures: &view.textures,
+                height: c.available_height(),
+                tags: false,
+                enabled: e.target.is_some(),
+                selected: None,
+            }
+            .show(&mut c, t);
+            if result.page_changed {
+                view.icons = None
+            }
+            res.visible.extend(
+                result
+                    .visible
+                    .iter()
+                    .map(|x| (x.id.clone(), x.source.to_string())),
+            );
+            if let Some(entry) = result.picked {
+                e.pick(doc, entry.id.clone())
+            }
+        }
+        if e.dialog != Dialog::None {
+            reset = e.window(ui, area.with_max_x(center.right()), doc, &mut res);
+        }
+        if save {
+            let game = self.root.clone();
+            let mut copy = doc.clone();
+            let snapshot = self.files.clone();
+            self.error.clear();
+            self.saving = Some(thread(ui.ctx(), move || {
+                let files = snapshot.save(&game, &mut copy).map_err(|e| e.to_string())?;
+                Ok((copy, files))
+            }));
+        }
+        if let Some(target) = e.png.take().filter(|_| mode.writable) {
+            let game = self.root.clone();
+            let profile = doc.profile;
+            let slug = res.id().to_ascii_lowercase();
+            self.error.clear();
+            self.importing = Some(thread(ui.ctx(), move || {
+                let Some(file) = rfd::FileDialog::new()
+                    .add_filter("PNG", &["png"])
+                    .pick_file()
+                else {
+                    return Ok(None);
+                };
+                import_png(&game, &file, &slug, profile)
+                    .map(|s| Some((target, s)))
+                    .map_err(|e| e.to_string())
+            }));
+        }
+        if self.images.is_none() && !e.requests.is_empty() {
+            let game = self.root.clone();
+            let keys = std::mem::take(&mut e.requests);
+            self.images = Some(thread(ui.ctx(), move || {
+                keys.into_iter()
+                    .filter(|k| !k.is_empty())
+                    .take(6)
+                    .map(|k| {
+                        let v = texture(&game, &k);
+                        (k, v)
+                    })
+                    .collect()
+            }))
+        }
+        view.load_icons(ui.ctx(), assets, res.visible);
+        if let Some(profile) = reset {
+            self.start(ui.ctx(), assets.game.clone(), view.profile, profile)
+        }
+        close
+    }
+}
+fn ready<T>(rx: &mut Option<Receiver<T>>) -> Option<T> {
+    let value = rx.as_ref()?.try_recv().ok()?;
+    *rx = None;
+    Some(value)
+}
+
+impl Editor {
+    fn list(&mut self, ui: &mut Ui, doc: &mut FtbQuests, res: &mut Resources) {
+        let l = res.l;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_value(&mut self.tables, false, l.chapters)
+                .clicked()
+            {
+                self.edit(Dialog::None)
+            }
+            if ui
+                .selectable_value(&mut self.tables, true, l.tables)
+                .clicked()
+            {
+                self.edit(Dialog::None)
+            }
+        });
+        ui.separator();
+        if self.tables {
+            if add(ui, l.table) {
+                let id = res.id();
+                let name = format!("table_{}", id.to_ascii_lowercase());
+                doc.reward_tables.insert(
+                    name.clone(),
+                    RewardTable {
+                        id,
+                        loot_size: Some(1),
+                        ..Default::default()
+                    },
+                );
+                self.table = name;
+            }
+            ScrollArea::vertical().show(ui, |ui| {
+                for (key, t) in &doc.reward_tables {
+                    let text = label(&doc.lang, &self.locale, "reward_table", &t.id, &t.title);
+                    if ui.selectable_label(self.table == *key, text).clicked() {
+                        self.table = key.clone();
+                        self.target = None
+                    }
+                }
+            });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if add(ui, l.chapter) {
+                self.add_chapter(doc, l)
+            }
+            if add(ui, l.group) {
+                let id = res.id();
+                let mut g = ChapterGroup {
+                    id: id.clone(),
+                    order_index: doc.groups.chapter_groups.len() as i32,
+                    ..Default::default()
+                };
+                if doc.profile == Profile::V2101 {
+                    doc.set_translation(
+                        &self.locale,
+                        &format!("chapter_group.{id}.title"),
+                        V::String(l.group.into()),
+                    )
+                } else {
+                    g.title = Some(l.group.into())
+                }
+                doc.groups.chapter_groups.push(g)
+            }
+        });
+        if doc.chapters.contains_key(&self.chapter) {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(l.settings).clicked() {
+                    self.edit(Dialog::Chapter)
+                }
+                if ui.button(l.remove).clicked() {
+                    self.edit(Dialog::Delete)
+                }
+            });
+        }
+        ui.separator();
+        ScrollArea::vertical()
+            .id_salt("chapter_list")
+            .show(ui, |ui| {
+                let groups = &mut doc.groups.chapter_groups;
+                groups.sort_by_key(|g| g.order_index);
+                let mut remove_group = None;
+                let mut move_group = None;
+                let group_count = groups.len();
+                for i in 0..=groups.len() {
+                    let group = if i == 0 {
+                        String::new()
+                    } else {
+                        let g = &mut groups[i - 1];
+                        ui.push_id(&g.id, |ui| {
+                            forms::title(
+                                ui,
+                                l.groupname,
+                                "chapter_group",
+                                &g.id,
+                                &mut g.title,
+                                &mut doc.lang,
+                                &self.locale,
+                                res.profile,
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(i > 1, Button::new(l.up)).clicked() {
+                                    move_group = Some((i - 1, i - 2))
+                                }
+                                if ui
+                                    .add_enabled(i < group_count, Button::new(l.down))
+                                    .clicked()
+                                {
+                                    move_group = Some((i - 1, i))
+                                }
+                                if ui.button(l.remove).clicked() {
+                                    remove_group = Some(i - 1)
+                                }
+                            });
+                        });
+                        g.id.clone()
+                    };
+                    let mut keys: Vec<_> = doc
+                        .chapters
+                        .iter()
+                        .filter(|(_, c)| {
+                            c.group == group || i == 0 && !groups.iter().any(|g| g.id == c.group)
+                        })
+                        .map(|(k, c)| (c.order_index, k.clone()))
+                        .collect();
+                    keys.sort();
+                    let mut reorder = None;
+                    for (n, (_, key)) in keys.iter().enumerate() {
+                        let c = &doc.chapters[key];
+                        let name = label(&doc.lang, &self.locale, "chapter", &c.id, &c.title);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+                            self.icon(res, ui.painter(), r, c.icon.as_ref());
+                            if ui
+                                .add(Button::selectable(self.chapter == *key, &name).truncate())
+                                .on_hover_text(&name)
+                                .clicked()
+                            {
+                                self.chapter = key.clone();
+                                self.camera = Default::default();
+                                self.edit(Dialog::None)
+                            }
+                        });
+                        if self.chapter == *key && keys.len() > 1 {
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(n > 0, Button::new(l.up)).clicked() {
+                                    reorder = Some((n, n - 1))
+                                }
+                                if ui
+                                    .add_enabled(n + 1 < keys.len(), Button::new(l.down))
+                                    .clicked()
+                                {
+                                    reorder = Some((n, n + 1))
+                                }
+                            });
+                        }
+                    }
+                    if let Some((a, b)) = reorder {
+                        keys.swap(a, b);
+                        for (i, (_, k)) in keys.iter().enumerate() {
+                            doc.chapters.get_mut(k).unwrap().order_index = i as i32
+                        }
+                    }
+                }
+                if let Some(i) = remove_group {
+                    let removed = groups.remove(i);
+                    for c in doc.chapters.values_mut().filter(|c| c.group == removed.id) {
+                        c.group.clear()
+                    }
+                }
+                if let Some((a, b)) = move_group {
+                    groups.swap(a, b);
+                    for (i, g) in groups.iter_mut().enumerate() {
+                        g.order_index = i as i32
+                    }
+                }
+            });
+    }
+    fn tools(&mut self, ui: &mut Ui, doc: &mut FtbQuests, res: &mut Resources) {
+        let l = res.l;
+        let pos = self.camera.center();
+        if add(ui, l.quest) {
+            self.new_quest(doc, res, pos)
+        }
+        if ui
+            .add_enabled(res.writable, Button::new(format!("+ {}", l.image)))
+            .clicked()
+        {
+            self.png = Some(Target::Insert(pos))
+        }
+        if ui
+            .selectable_label(self.camera.linking, l.connect)
+            .clicked()
+        {
+            self.camera.linking = !self.camera.linking;
+            self.camera.parent = None
+        }
+        if self.camera.linking {
+            ui.weak(if self.camera.parent.is_some() {
+                l.child
+            } else {
+                l.parent
+            });
+        }
+        ui.menu_button(
+            format!("{} · {}", l.snap, ["0.5", "1.0", l.off][self.camera.snap]),
+            |ui| {
+                for (i, s) in ["0.5", "1.0", l.off].iter().enumerate() {
+                    if ui.selectable_value(&mut self.camera.snap, i, *s).clicked() {
+                        ui.close()
+                    }
+                }
+            },
+        );
+        if ui.button(l.center).clicked() {
+            self.camera.pan = Vec2::ZERO;
+            self.camera.zoom = 1.;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale::Language;
+    use std::io;
+    struct Screen {
+        registry: Registry,
+        ctx: Context,
+        view: QuestView,
+        recipe: RecipeView,
+        t: &'static Text,
+        size: Vec2,
+        assets: Source,
+    }
+    impl Screen {
+        fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+            let size = self.size;
+            self.ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    SidePanel::left("sidebar")
+                        .exact_width(240.)
+                        .show(ctx, |_| {});
+                    CentralPanel::default().show(ctx, |ui| {
+                        self.view.show(
+                            ui,
+                            self.t,
+                            &mut self.recipe,
+                            Some(&self.registry),
+                            &[],
+                            &self.assets,
+                            Availability {
+                                writable: true,
+                                kubejs: true,
+                                busy: false,
+                            },
+                        );
+                        if let Some((a, b, c)) = self.view.rects {
+                            assert!(
+                                (240.0..=270.).contains(&a.width())
+                                    && a.left() >= 240.
+                                    && a.right() <= b.left()
+                                    && b.width() > 250.,
+                                "{a:?} {b:?}"
+                            );
+                            if let Some(c) = c {
+                                assert!(
+                                    (320.0..=360.).contains(&c.width()) && b.right() <= c.left()
+                                )
+                            }
+                            for r in [Some(a), Some(b), c].into_iter().flatten() {
+                                assert!(
+                                    r.right() <= size.x && r.bottom() <= size.y && r.top() > 0.,
+                                    "{r:?}"
+                                )
+                            }
+                        }
+                    });
+                },
+            )
+        }
+        fn click_at(&mut self, pos: Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
+        fn click(&mut self, name: &str) {
+            for _ in 0..50 {
+                let out = self.frame(vec![]);
+                if let Some(p) = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(x)
+                        if x.galley.text() == name
+                            && s.clip_rect.contains(x.pos + x.galley.size() * 0.5) =>
+                    {
+                        Some(x.pos + x.galley.size() * 0.5)
+                    }
+                    _ => None,
+                }) {
+                    self.click_at(p);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            panic!("missing {name}: {}", self.view.error)
+        }
+        fn add(&mut self, name: &str) {
+            self.click(&format!("+ {name}"))
+        }
+    }
+    #[test]
+    fn editor_ru_en_roundtrip() -> io::Result<()> {
+        for lang in [Language::Russian, Language::English] {
+            for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
+                let tmp = tempfile::tempdir()?;
+                let game = tmp.path();
+                std::fs::create_dir(game.join("kubejs"))?;
+                let t = lang.text();
+                let l = t.quests();
+                let ctx = Context::default();
+                ctx.enable_accesskit();
+                design::apply_theme(&ctx, false);
+                let mut registry = Registry::default();
+                let mut recipe = RecipeView::default();
+                for id in ["minecraft:apple", "minecraft:stick"] {
+                    registry.entries.push(crate::registry::Entry {
+                        id: id.into(),
+                        kind: crate::registry::Kind::Item,
+                        tag_registry: None,
+                        source: "minecraft".into(),
+                        names: Default::default(),
+                    });
+                    recipe.textures.insert(id.into(), None);
+                }
+                registry.picker_order = std::array::from_fn(|_| vec![0, 1]);
+                let mut s = Screen {
+                    registry,
+                    ctx,
+                    t,
+                    size,
+                    view: Default::default(),
+                    recipe,
+                    assets: Source {
+                        game: game.into(),
+                        client: None,
+                        asset_sources: Default::default(),
+                    },
+                };
+                s.click(l.create);
+                assert!(!game.join("config").exists());
+                s.add(l.quest);
+                s.add(l.quest);
+                s.click(l.connect);
+                s.frame(vec![]);
+                let center = s.view.rects.unwrap().1.center();
+                s.click_at(center);
+                s.click_at(center + vec2(64., 0.));
+                let chapter = s.view.editor.chapter.clone();
+                let quests = &s.view.doc.as_ref().unwrap().chapters[&chapter].quests;
+                assert_eq!(quests[1].dependencies, vec![quests[0].id.clone()]);
+                let key = quests[0].id.clone();
+                s.click(l.connect);
+                s.frame(vec![]);
+                assert!(!s.view.editor.camera.linking);
+                for _ in 0..30 {
+                    s.frame(vec![]);
+                }
+                let point = s.view.rects.unwrap().1.center();
+                s.click_at(point);
+                s.click_at(point);
+                assert_eq!(s.view.editor.dialog, Dialog::Quest(key.clone()));
+                s.frame(vec![]);
+                s.frame(vec![]);
+                s.add(l.reward);
+                s.click(l.item);
+                s.add(l.task);
+                s.click(l.item);
+                let doc = s.view.doc.as_mut().unwrap();
+                let q = &mut doc.chapters.get_mut(&chapter).unwrap().quests[0];
+                assert_eq!(q.tasks.len(), 1);
+                assert_eq!(q.rewards.len(), 1);
+                let task = q.tasks[0].id.clone();
+                let reward = q.rewards[0].id.clone();
+                for (id, item) in [(task, "minecraft:apple"), (reward, "minecraft:stick")] {
+                    s.view.editor.target = Some(Target::Item(id));
+                    s.view.editor.picker = true;
+                    s.frame(vec![]);
+                    assert!(s.view.rects.unwrap().2.is_some());
+                    let output = s.frame(vec![]);
+                    let p = crate::item_picker::item_position(&output, item).unwrap();
+                    assert!(s.view.rects.unwrap().2.unwrap().contains(p));
+                    s.click_at(p);
+                    assert!(!s.view.editor.picker);
+                }
+                for (locale, text) in [("ru_ru", "&aПривет"), ("en_us", "&aHello")] {
+                    s.frame(vec![]);
+                    s.frame(vec![]);
+                    s.click(if locale == "ru_ru" { "RU" } else { "EN" });
+                    assert_eq!(s.view.editor.locale, locale);
+                    s.click("&a");
+                    s.frame(vec![Event::Text(text[2..].to_string())]);
+                    s.add(l.pagebreak);
+                    let out = s.frame(vec![Event::Text("2".into())]);
+                    let desc = forms::description(
+                        &s.view.doc.as_ref().unwrap().chapters[&chapter].quests[0],
+                        &s.view.doc.as_ref().unwrap().lang,
+                        locale,
+                        Profile::V2101,
+                    );
+                    assert_eq!(desc, format!("{text}\n{{@pagebreak}}\n2"));
+                    assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains(&text[2..])&&x.galley.job.sections.iter().any(|s|s.format.color==Color32::from_rgb(85,255,85)))));
+                }
+                s.view.editor.edit(Dialog::None);
+                let file = game.join("demo.png");
+                image::RgbaImage::new(4, 4).save(&file).unwrap();
+                let path = import_png(game, &file, "sky", Profile::V2101)?;
+                s.view.editor.imported(
+                    s.view.doc.as_mut().unwrap(),
+                    Target::Insert([2., 2.]),
+                    path.clone(),
+                );
+                assert!(texture(game, &path).is_some());
+                s.frame(vec![]);
+                s.click(l.tables);
+                s.add(l.table);
+                s.add(l.reward);
+                s.click(l.item);
+                s.click(l.save);
+                for _ in 0..150 {
+                    s.frame(vec![]);
+                    if s.view.saved {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(4))
+                }
+                assert!(s.view.saved, "{}", s.view.error);
+                let doc = FtbQuests::load(game, VersionProfile::default())?;
+                let c = &doc.chapters[&chapter];
+                let q = &c.quests[0];
+                assert_eq!(q.tasks[0].item.as_ref().unwrap().id, "minecraft:apple");
+                assert_eq!(q.rewards[0].item.as_ref().unwrap().id, "minecraft:stick");
+                assert_eq!(c.quests[1].dependencies, vec![key]);
+                assert_eq!(c.images[0].image, path);
+                assert_eq!(doc.reward_tables.values().next().unwrap().rewards.len(), 1);
+                for (locale, text) in [("ru_ru", "&aПривет"), ("en_us", "&aHello")] {
+                    assert!(forms::description(q, &doc.lang, locale, doc.profile).starts_with(text))
+                }
+            }
+        }
+        Ok(())
+    }
+}
