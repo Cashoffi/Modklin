@@ -505,6 +505,15 @@ fn output_path(game: &Path, path: &str) -> io::Result<std::path::PathBuf> {
     }
     checked(game, path)
 }
+pub fn output_root(catalog: &Catalog) -> &'static str {
+    if catalog.mods.contains("kubejs") {
+        ROOTS[0]
+    } else if catalog.mods.contains("paxi") {
+        ROOTS[1]
+    } else {
+        ROOTS[2]
+    }
+}
 /// Explicit save only. Compare exact previous bytes before modifying any owned file.
 pub fn sync(game: &Path, catalog: &Catalog, plan: &WorldgenExportPlan) -> io::Result<()> {
     if !plan.files.contains_key("pack.mcmeta")
@@ -517,13 +526,7 @@ pub fn sync(game: &Path, catalog: &Catalog, plan: &WorldgenExportPlan) -> io::Re
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let root = if catalog.mods.contains("kubejs") {
-        ROOTS[0]
-    } else if catalog.mods.contains("paxi") {
-        ROOTS[1]
-    } else {
-        ROOTS[2]
-    };
+    let root = output_root(catalog);
     let manifest = checked(game, MANIFEST)?;
     let old: Files = if manifest.try_exists()? {
         crate::recipe_dump::parse(&manifest, &mut (64 * 1024 * 1024)).map_err(io::Error::other)?

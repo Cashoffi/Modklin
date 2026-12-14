@@ -208,6 +208,7 @@ pub struct ConfigEditor {
     recipe_view: recipe_view::RecipeView,
     pub tags: recipe_view::tag_view::TagView,
     pub loot: recipe_view::loot_rules_view::LootView,
+    pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
     recipe_visible: bool,
     recipe_registry_requested: bool,
     syncing_recipes: bool,
@@ -943,7 +944,7 @@ impl ConfigEditor {
             return;
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
-        if !self.recipe_visible && !self.tags.open && !self.loot.open {
+        if !self.recipe_visible && !self.tags.open && !self.loot.open && !self.worldgen.open {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
             ui.add_space(12.);
@@ -965,9 +966,15 @@ impl ConfigEditor {
             {
                 self.loot.open = true;
             }
+            if ui
+                .add(Button::new(t.wg.title).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.worldgen.open = true;
+            }
         }
 
-        if self.recipe_visible || self.tags.open || self.loot.open {
+        if self.recipe_visible || self.tags.open || self.loot.open || self.worldgen.open {
             if !ui.visuals().dark_mode {
                 *ui.visuals_mut() = crate::design::visuals(false);
                 crate::design::surface(ui);
@@ -1008,6 +1015,22 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
+            if self.worldgen.open {
+                self.worldgen.start(project);
+                if self.worldgen.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    &assets,
+                    mode,
+                ) {
+                    self.worldgen.open = false;
+                    self.recipe_registry_requested = false;
+                }
+                return;
+            }
             if self.loot.open {
                 self.loot.start(root);
                 if self.loot.show(
@@ -1154,6 +1177,158 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::{fs, time::Duration};
+    #[test]
+    fn worldgen_tools_layout_and_save() -> io::Result<()> {
+        use crate::worldgen_rules::*;
+        for language in [Language::Russian, Language::English] {
+            for (size, manual) in [
+                (vec2(1200., 740.), false),
+                (vec2(1920., 1080.), false),
+                (vec2(1200., 740.), true),
+            ] {
+                let tmp = tempfile::tempdir()?;
+                let game = tmp.path().join("minecraft");
+                fs::create_dir_all(game.join("mods"))?;
+                let dump = game.join(".modklin/dump");
+                fs::create_dir_all(&dump)?;
+                fs::write(tmp.path().join("mmc-pack.json"), br#"{"components":[]}"#)?;
+                fs::write(
+                    dump.join("meta.json"),
+                    r#"{"mods":[{"id":"industrialupgrade"}]}"#,
+                )?;
+                if !manual {
+                    fs::write(
+                        dump.join("registries.json"),
+                        r#"{"source":"integrated_server","entities":[{"id":"demo:mob","name":"Mob","category":"monster"}],"entity_tags":{},"biomes":[],"biome_tags":{},"dimensions":[],"structures":[],"placed_features":["demo:custom"],"loot_tables":[],"advancements":[],"mob_effects":[],"enchantments":[]}"#,
+                    )?;
+                }
+                let project = crate::project::open(tmp.path().into())?;
+                let mut editor = ConfigEditor::default();
+                let mut reg = crate::registry::Registry::default();
+                for i in 0..180 {
+                    reg.entries.push(crate::registry::Entry {
+                        id: format!("demo:ore{i:03}"),
+                        kind: crate::registry::Kind::Block,
+                        tag_registry: None,
+                        source: "demo".into(),
+                        names: Default::default(),
+                    });
+                }
+                reg.picker_order = std::array::from_fn(|_| (0..180).collect());
+                editor.registry.index = Some(reg);
+                editor.worldgen.start(&project);
+                let ctx = Context::default();
+                crate::design::apply_theme(&ctx, false);
+                ctx.enable_accesskit();
+                let t = language.text();
+                let l = &t.wg;
+                let mut frame = |events| {
+                    ctx.run(
+                        RawInput {
+                            events,
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            SidePanel::left("sidebar")
+                                .exact_width(240.)
+                                .show(ctx, |_| {});
+                            CentralPanel::default().show(ctx, |ui| {
+                                editor.show_tools(ui, t, &project);
+                                if let Some(rect) = editor.worldgen.picker_rect {
+                                    assert!(
+                                        rect.right() <= size.x && rect.bottom() <= size.y,
+                                        "{rect:?} {size:?}"
+                                    );
+                                    assert!((339.9..=420.1).contains(&rect.width()), "{rect:?}");
+                                }
+                            });
+                        },
+                    )
+                };
+                let position = |out: &FullOutput, label: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(x) if x.galley.text() == label => {
+                                Some(x.pos + x.galley.size() * 0.5)
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| crate::item_picker::item_position(out, label))
+                };
+                macro_rules! click {
+                    ($label:expr) => {{
+                        let label = $label;
+                        frame(vec![]);
+                        let pos = (0..60)
+                            .find_map(|_| {
+                                let out = frame(vec![]);
+                                let p = position(&out, label);
+                                if p.is_none() {
+                                    std::thread::sleep(Duration::from_millis(5))
+                                }
+                                p
+                            })
+                            .unwrap_or_else(|| panic!("missing {label}"));
+                        for pressed in [true, false] {
+                            frame(vec![
+                                Event::PointerMoved(pos),
+                                Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Default::default(),
+                                },
+                            ]);
+                        }
+                    }};
+                }
+                click!(l.title);
+                if manual {
+                    click!(l.manual);
+                    frame(vec![Event::Text("demo:mob".into())]);
+                    click!(l.id);
+                    assert!(position(&frame(vec![]), l.missing).is_some());
+                }
+                click!(l.add);
+                click!(l.ores);
+                if manual {
+                    click!(l.manual);
+                    frame(vec![Event::Text("demo:custom".into())]);
+                    click!(l.id);
+                }
+                assert!(position(&frame(vec![]), "industrialupgrade").is_some());
+                click!(l.disable);
+                click!(l.new);
+                click!("demo:ore000");
+                click!(l.preview);
+                assert!(position(&frame(vec![]), l.copy).is_some());
+                click!(t.loot.save);
+                for _ in 0..100 {
+                    if position(&frame(vec![]), t.config_saved).is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let rules = WorldgenPatchset::load(&game).unwrap();
+                assert_eq!(rules.mobs.len(), 1);
+                assert!(
+                    matches!(&rules.mobs[0].action,MobSpawnAction::AddSpawn{entity_id,..} if entity_id=="demo:mob")
+                );
+                assert_eq!(rules.ores.len(), 2);
+                assert!(
+                    matches!(&rules.ores[0].action,OreGenAction::RemoveFeature{feature_ids} if feature_ids==&["demo:custom"])
+                );
+                assert!(
+                    matches!(&rules.ores[1].action,OreGenAction::AddStandardOre{ore,..} if ore.block_id=="demo:ore000")
+                );
+                assert!(game.join("datapacks/Modklin/pack.mcmeta").is_file());
+                assert!(editor.worldgen.picker_rect.is_some());
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn loot_tools_in_both_languages() -> io::Result<()> {
         use crate::loot_rules::*;

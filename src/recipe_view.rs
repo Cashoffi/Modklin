@@ -26,6 +26,8 @@ mod browser;
 pub mod loot_rules_view;
 #[path = "tag_view.rs"]
 pub mod tag_view;
+#[path = "worldgen_rules_view.rs"]
+pub mod worldgen_rules_view;
 type Icons = (String, Option<Icon>);
 type ImportedRecipe = std::io::Result<(String, String, bool)>;
 

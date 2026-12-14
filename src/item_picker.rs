@@ -78,14 +78,20 @@ impl<'a> ItemPickerWidget<'a> {
     ) -> Selection<'a> {
         let state_id = ui.make_persistent_id(self.id);
         let favorites_id = Id::new("recipe_item_favorites");
-        let mut state =
-            ui.data_mut(|data| data.get_temp::<PickerState>(state_id).unwrap_or_default());
+        let mut state = ui.data_mut(|data| {
+            data.get_temp::<PickerState>(state_id)
+                .unwrap_or_else(|| PickerState {
+                    filter: usize::from(self.id == "worldgen_blocks"),
+                    ..Default::default()
+                })
+        });
         let mut favorites = ui.data_mut(|data| {
             data.get_persisted::<HashSet<String>>(favorites_id)
                 .unwrap_or_default()
         });
         let mut reset = false;
-        let compact = self.id == "recipe_items" || extra.is_some();
+        let blocks = self.id == "worldgen_blocks";
+        let compact = self.id == "recipe_items" || extra.is_some() || blocks;
         let top = ui.cursor().top();
         let wide = ui.available_width() >= 410.;
         let sort = |ui: &mut Ui, alphabetical: &mut bool| {
@@ -126,7 +132,11 @@ impl<'a> ItemPickerWidget<'a> {
             .on_hover_text(t.recipe_favorites)
             .clicked()
             {
-                state.filter = if state.filter == 4 { 0 } else { 4 };
+                state.filter = if state.filter == 4 {
+                    usize::from(blocks)
+                } else {
+                    4
+                };
                 reset = true;
             }
             if wide && !compact {
@@ -178,6 +188,7 @@ impl<'a> ItemPickerWidget<'a> {
             .iter()
             .map(|&index| &self.registry.entries[index])
             .filter(|entry| extra.is_none() || entry.kind == Kind::Item)
+            .filter(|entry| !blocks || entry.kind == Kind::Block)
             .chain(extra.into_iter().flat_map(|r| r.entries.iter()))
             .filter(|entry| {
                 if entry.kind == Kind::Tag

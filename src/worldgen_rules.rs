@@ -13,14 +13,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorldgenPatchset {
     #[serde(default)]
     pub mobs: Vec<MobSpawnRule>,
     #[serde(default)]
     pub ores: Vec<OreGenRule>,
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BiomeSelector {
     Ids(Vec<String>),
@@ -28,7 +28,7 @@ pub enum BiomeSelector {
     All,
     Dimensions(Vec<String>),
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct MobSpawnRule {
     pub id: String,
@@ -37,7 +37,7 @@ pub struct MobSpawnRule {
     pub biomes: BiomeSelector,
     pub action: MobSpawnAction,
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MobSpawnAction {
     AddSpawn {
@@ -57,7 +57,7 @@ pub enum MobSpawnAction {
         max_count: u32,
     },
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct OreGenRule {
     pub id: String,
@@ -68,7 +68,7 @@ pub struct OreGenRule {
     pub step: GenerationStep,
     pub action: OreGenAction,
 }
-#[derive(Default, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationStep {
     RawGeneration,
@@ -84,7 +84,7 @@ pub enum GenerationStep {
     VegetalDecoration,
     TopLayerModification,
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OreGenAction {
     RemoveFeature {
@@ -106,7 +106,7 @@ pub enum OreGenAction {
         placed_json: Option<String>,
     },
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct StandardOre {
     pub block_id: String,
@@ -118,19 +118,19 @@ pub struct StandardOre {
     pub max_y: i32,
     pub distribution: HeightDistribution,
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OreTargetSpec {
     Tag(String),
     Block(String),
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OreCountSpec {
     Count(u32),
     Rarity(u32),
 }
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeightDistribution {
     Uniform,
@@ -199,6 +199,7 @@ pub struct OreFeatureParams {
 }
 #[derive(Debug, Default)]
 pub struct Catalog {
+    pub scan_error: Option<String>,
     pub registries: Option<Registries>,
     pub features: BTreeMap<String, FeatureOrigin>,
     pub external: Vec<FeatureOrigin>,
@@ -218,6 +219,68 @@ const EXTERNAL: &[(&str, &[&str])] = &[
         &["config/geolosys/", "config/geolosys-common.toml"],
     ),
 ];
+
+/// Snapshot the project inputs before passing the filesystem work to a worker.
+pub fn project_scan(
+    project: &crate::project::Project,
+    game: PathBuf,
+) -> impl FnOnce() -> Result<Catalog, String> + Send + use<> {
+    let client = crate::registry::client_jar(
+        project
+            .prism_game
+            .as_ref()
+            .map(|_| project.source.as_path()),
+        project.minecraft.as_deref(),
+    );
+    let jars: Vec<_> = project
+        .files
+        .iter()
+        .filter(|f| {
+            f.enabled == Some(true)
+                && f.path.starts_with("mods/")
+                && f.path.to_ascii_lowercase().ends_with(".jar")
+        })
+        .map(|f| game.join(&f.path))
+        .collect();
+    let installed: Vec<_> = EXTERNAL
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(["kubejs", "paxi"])
+        .filter(|id| crate::recipe_export::installed(&project.files, id))
+        .map(String::from)
+        .collect();
+    move || {
+        let mut sources: Vec<_> = client
+            .filter(|p| p.is_file())
+            .into_iter()
+            .chain(jars)
+            .collect();
+        for dir in ["datapacks", "config/paxi/datapacks"] {
+            let path = checked(&game, dir).map_err(|e| e.to_string())?;
+            if !path.is_dir() {
+                continue;
+            }
+            let mut packs = Vec::new();
+            for entry in fs::read_dir(path).map_err(|e| e.to_string())?.take(4096) {
+                let path = entry.map_err(|e| e.to_string())?.path();
+                if path.is_dir()
+                    || path
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+                {
+                    packs.push(path)
+                }
+            }
+            packs.sort();
+            sources.extend(packs);
+        }
+        let kube = game.join("kubejs");
+        if kube.is_dir() {
+            sources.push(kube)
+        }
+        inspect(&game, &sources, installed)
+    }
+}
 
 /// Worker entry point. Enabled JARs, ZIPs and unpacked packs in increasing priority.
 pub fn inspect(
@@ -253,9 +316,14 @@ pub fn inspect(
     };
     let mut index = Index::default();
     for source in sources {
-        index
-            .scan(source)
-            .map_err(|e| format!("{} — {e}", source.display()))?;
+        if let Err(e) = index.scan(source) {
+            catalog
+                .scan_error
+                .get_or_insert_with(|| format!("{} — {e}", source.display()));
+            if index.entries > 500_000 || index.bytes > 64 * 1024 * 1024 {
+                break;
+            }
+        }
     }
     let ids = match &catalog.registries {
         Some(r) if !r.placed_features.is_empty() => r.placed_features.clone(),

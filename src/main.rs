@@ -60,9 +60,7 @@ mod workspace;
 mod world_rules;
 mod world_rules_view;
 mod worldgen;
-#[allow(dead_code)]
 mod worldgen_export;
-#[allow(dead_code)]
 mod worldgen_rules;
 mod worldgen_view;
 
@@ -304,6 +302,7 @@ impl Modklin {
                 }
                 if changed_project || !watch {
                     self.configs.load_dump(project.source.clone());
+                    self.configs.worldgen.start(&project);
                     self.configs
                         .loot
                         .start(project.prism_game.as_ref().unwrap_or(&project.source));
