@@ -14,6 +14,8 @@ mod diagnostics;
 mod dump_registries;
 mod fabric;
 mod folder_snapshot;
+#[allow(dead_code)]
+mod ftb_quests;
 mod gameplay;
 mod gameplay_view;
 mod home;
@@ -47,6 +49,8 @@ mod recipes;
 mod registry;
 mod registry_view;
 mod report;
+#[allow(dead_code)]
+mod snbt;
 mod starter_kit;
 mod starter_kit_view;
 mod station_layouts;

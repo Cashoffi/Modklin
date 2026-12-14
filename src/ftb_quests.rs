@@ -1,0 +1,1144 @@
+//! FTB Quests files, relative to a Minecraft game directory. No UI or game process.
+use crate::{
+    mc_version_profile::{McVersion, VersionProfile},
+    snbt::{self, SnbtValue as V},
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FtbQuestsProfile {
+    V2101,
+    V2001,
+}
+use FtbQuestsProfile as Profile;
+impl From<VersionProfile> for Profile {
+    fn from(p: VersionProfile) -> Self {
+        if p.version >= McVersion(1, 21, 0) {
+            Self::V2101
+        } else {
+            Self::V2001
+        }
+    }
+}
+pub type Fields = Vec<(String, V)>;
+fn get<'a>(fields: &'a Fields, key: &str) -> Option<&'a V> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+fn put(fields: &mut Fields, key: &str, value: V) {
+    if let Some((_, v)) = fields.iter_mut().find(|(k, _)| k == key) {
+        *v = value
+    } else {
+        fields.push((key.into(), value))
+    }
+}
+trait Codec: Sized {
+    fn absent(&self) -> bool {
+        false
+    }
+    fn read(v: &V, p: Profile) -> Option<Self>;
+    fn write(&self, p: Profile) -> V;
+}
+impl Codec for V {
+    fn read(v: &V, _: Profile) -> Option<Self> {
+        Some(v.clone())
+    }
+    fn write(&self, _: Profile) -> V {
+        self.clone()
+    }
+}
+macro_rules! scalar {
+    ($ty:ty,$variant:ident) => {
+        impl Codec for $ty {
+            fn read(v: &V, _: Profile) -> Option<Self> {
+                if let V::$variant(n) = v {
+                    Some(n.clone())
+                } else {
+                    None
+                }
+            }
+            fn write(&self, _: Profile) -> V {
+                V::$variant(self.clone())
+            }
+        }
+    };
+}
+scalar!(String, String);
+scalar!(bool, Bool);
+scalar!(i32, Int);
+scalar!(f32, Float);
+impl Codec for i64 {
+    fn read(v: &V, _: Profile) -> Option<Self> {
+        match v {
+            V::Long(n) => Some(*n),
+            V::Int(n) => Some((*n).into()),
+            _ => None,
+        }
+    }
+    fn write(&self, _: Profile) -> V {
+        V::Long(*self)
+    }
+}
+impl Codec for f64 {
+    fn read(v: &V, _: Profile) -> Option<Self> {
+        match v {
+            V::Double(n) => Some(*n),
+            V::Float(n) => Some((*n).into()),
+            V::Int(n) => Some((*n).into()),
+            _ => None,
+        }
+    }
+    fn write(&self, _: Profile) -> V {
+        V::Double(*self)
+    }
+}
+impl Codec for [i32; 3] {
+    fn read(v: &V, _: Profile) -> Option<Self> {
+        if let V::IntArray(a) = v {
+            a.as_slice().try_into().ok()
+        } else {
+            None
+        }
+    }
+    fn write(&self, _: Profile) -> V {
+        V::IntArray(self.to_vec())
+    }
+}
+impl<T: Codec> Codec for Option<T> {
+    fn absent(&self) -> bool {
+        self.is_none()
+    }
+    fn read(v: &V, p: Profile) -> Option<Self> {
+        T::read(v, p).map(Some)
+    }
+    fn write(&self, p: Profile) -> V {
+        self.as_ref().expect("absent fields are omitted").write(p)
+    }
+}
+impl<T: Codec> Codec for Vec<T> {
+    fn read(v: &V, p: Profile) -> Option<Self> {
+        let V::List(a) = v else { return None };
+        a.iter().map(|x| T::read(x, p)).collect()
+    }
+    fn write(&self, p: Profile) -> V {
+        V::List(self.iter().map(|x| x.write(p)).collect())
+    }
+}
+
+// Each declaration describes the wire key, default and optional always-written fields.
+// A value with an unrecognized representation stays in extra.
+macro_rules! record {
+    ($name:ident { $($f:ident:$t:ty $(=> $key:literal)? $(= $default:expr)?),* $(,)? }
+        $([$($force:ident => $wire:literal),*])?) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct $name {
+            $(pub $f: $t,)*
+            pub extra: Fields,
+            /// Input order also distinguishes explicit default values from omitted fields.
+            pub order_in_file: Vec<String>,
+        }
+        impl Default for $name {
+            fn default() -> Self {
+                Self {
+                    $($f: record!(@default $($default)?),)*
+                    extra: vec![],
+                    order_in_file: vec![],
+                }
+            }
+        }
+        impl Codec for $name {
+            fn read(v: &V, p: Profile) -> Option<Self> {
+                let V::Compound(fields) = v else { return None };
+                let mut out = Self::default();
+                let opaque = record!(@opaque $name fields);
+                for (k,v) in fields {
+                    out.order_in_file.push(k.clone());
+                    if !opaque || matches!(k.as_str(), "id" | "type" | "title") {
+                        match k.as_str() {
+                            $(record!(@key $f $($key)?) => {
+                                if let Some(value) = <$t>::read(v,p) {
+                                    out.$f = value;
+                                    continue;
+                                }
+                            },)*
+                            _ => {}
+                        }
+                    }
+                    out.extra.push((k.clone(),v.clone()));
+                }
+                Some(out)
+            }
+            fn write(&self, p: Profile) -> V {
+                let mut fields = Vec::new();
+                let defaults = Self::default();
+                $({
+                    let key = record!(@key $f $($key)?);
+                    if !self.$f.absent() && (self.$f != defaults.$f ||
+                        self.order_in_file.iter().any(|k| k == key) && get(&self.extra,key).is_none()) {
+                        put(&mut fields,key,self.$f.write(p));
+                    }
+                })*
+                $($(put(&mut fields,$wire,self.$force.write(p));)*)?
+                for (k,v) in &self.extra {
+                    if get(&fields,k).is_none() {
+                        fields.push((k.clone(),v.clone()));
+                    }
+                }
+                fields.sort_by_cached_key(|(k,_)| {
+                    self.order_in_file.iter().position(|s| s==k).unwrap_or(usize::MAX)
+                });
+                V::Compound(fields)
+            }
+        }
+    };
+    (@opaque Task $a:ident) => {matches!(get($a,"type"),Some(V::String(s)) if matches!(TaskKind::parse(s),TaskKind::Unknown(_)))};
+    (@opaque Reward $a:ident) => {matches!(get($a,"type"),Some(V::String(s)) if matches!(RewardKind::parse(s),RewardKind::Unknown(_)))};
+    (@opaque $name:ident $a:ident) => {false};
+    (@default) => {Default::default()};
+    (@default $d:expr) => {$d};
+    (@key $f:ident) => {stringify!($f)};
+    (@key $f:ident $k:literal) => {$k};
+}
+
+macro_rules! kinds {
+    ($name:ident, $default:ident, $($variant:ident=$s:literal),*) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum $name { $($variant,)* Unknown(String) }
+        impl Default for $name {
+            fn default() -> Self { Self::$default }
+        }
+        impl $name {
+            fn parse(s: &str) -> Self {
+                match s { $($s => Self::$variant,)* _ => Self::Unknown(s.into()) }
+            }
+            fn name(&self) -> &str {
+                match self { $(Self::$variant => $s,)* Self::Unknown(s) => s }
+            }
+        }
+        impl Codec for $name {
+            fn read(v: &V, _: Profile) -> Option<Self> {
+                if let V::String(s) = v { Some(Self::parse(s)) } else { None }
+            }
+            fn write(&self, _: Profile) -> V { V::String(self.name().into()) }
+        }
+    }
+}
+kinds!(
+    TaskKind,
+    Item,
+    Item = "item",
+    Checkmark = "checkmark",
+    Kill = "kill",
+    Dimension = "dimension",
+    Biome = "biome",
+    Structure = "structure",
+    Advancement = "advancement",
+    Xp = "xp",
+    Fluid = "fluid",
+    Location = "location",
+    Observation = "observation",
+    Interaction = "interaction",
+    Stat = "stat",
+    Gamestage = "gamestage",
+    Custom = "custom"
+);
+kinds!(
+    RewardKind,
+    Item,
+    Item = "item",
+    Xp = "xp",
+    XpLevels = "xp_levels",
+    Choice = "choice",
+    Random = "random",
+    Loot = "loot",
+    AllTable = "all_table",
+    Command = "command",
+    Advancement = "advancement",
+    Gamestage = "gamestage",
+    Toast = "toast",
+    Custom = "custom",
+    Currency = "currency"
+);
+kinds!(
+    MatchComponents,
+    None,
+    None = "none",
+    Fuzzy = "fuzzy",
+    Strict = "strict"
+);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestItemStack {
+    pub id: String,
+    pub count: i32,
+    pub components: Option<V>,
+    pub tag: Option<V>,
+    pub extra: Fields,
+}
+impl QuestItemStack {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            count: 1,
+            components: None,
+            tag: None,
+            extra: vec![],
+        }
+    }
+}
+impl Codec for QuestItemStack {
+    fn read(v: &V, p: Profile) -> Option<Self> {
+        if let V::String(id) = v {
+            return Some(Self::new(id));
+        }
+        let V::Compound(fields) = v else { return None };
+        let mut stack = Self::new(String::read(get(fields, "id")?, p)?);
+        for (k, v) in fields {
+            match (p, k.as_str(), v) {
+                (_, "id", _) => {}
+                (Profile::V2101, "count", V::Int(n)) => stack.count = *n,
+                (Profile::V2001, "Count", V::Byte(n)) => stack.count = (*n).into(),
+                (Profile::V2101, "components", _) => stack.components = Some(v.clone()),
+                (Profile::V2001, "tag", _) => stack.tag = Some(v.clone()),
+                _ => stack.extra.push((k.clone(), v.clone())),
+            }
+        }
+        Some(stack)
+    }
+    fn write(&self, p: Profile) -> V {
+        let mut fields = self.extra.clone();
+        put(&mut fields, "id", V::String(self.id.clone()));
+        match p {
+            Profile::V2101 => {
+                put(&mut fields, "count", V::Int(self.count));
+                if let Some(v) = &self.components {
+                    put(&mut fields, "components", v.clone())
+                }
+            }
+            Profile::V2001 => {
+                put(
+                    &mut fields,
+                    "Count",
+                    V::Byte(i8::try_from(self.count).expect("validated legacy stack")),
+                );
+                if let Some(v) = &self.tag {
+                    put(&mut fields, "tag", v.clone())
+                }
+            }
+        }
+        V::Compound(fields)
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum QuestIcon {
+    Item(QuestItemStack),
+    Custom(String),
+}
+impl Codec for QuestIcon {
+    fn read(v: &V, p: Profile) -> Option<Self> {
+        let stack = QuestItemStack::read(v, p)?;
+        let (data, key) = match p {
+            Profile::V2101 => (&stack.components, "ftbquests:icon"),
+            Profile::V2001 => (&stack.tag, "Icon"),
+        };
+        if stack.id == "ftbquests:custom_icon"
+            && stack.extra.is_empty()
+            && stack.count == 1
+            && let Some(V::Compound(a)) = data
+            && a.len() == 1
+            && let Some(V::String(path)) = get(a, key)
+        {
+            return Some(Self::Custom(path.clone()));
+        }
+        Some(Self::Item(stack))
+    }
+    fn write(&self, p: Profile) -> V {
+        match self {
+            Self::Item(stack) => stack.write(p),
+            Self::Custom(path) => {
+                let mut stack = QuestItemStack::new("ftbquests:custom_icon");
+                let payload =
+                    |k: &str| Some(V::Compound(vec![(k.into(), V::String(path.clone()))]));
+                match p {
+                    Profile::V2101 => stack.components = payload("ftbquests:icon"),
+                    Profile::V2001 => stack.tag = payload("Icon"),
+                }
+                stack.write(p)
+            }
+        }
+    }
+}
+
+record!(Data {
+    version: i32,
+    default_quest_shape: String,
+    default_hide_dependency_lines: Option<bool>,
+    default_consume_items: Option<bool>,
+    default_reward_team: Option<bool>,
+});
+record!(ChapterGroups {
+    chapter_groups: Vec<ChapterGroup>,
+});
+record!(ChapterGroup {
+    id: String,
+    title: Option<String>,
+    order_index: i32,
+});
+record!(Chapter {
+    id: String,
+    filename: String,
+    group: String,
+    order_index: i32,
+    title: Option<String>,
+    subtitle: Option<Vec<String>>,
+    icon: Option<QuestIcon>,
+    hide_dependency_lines: Option<bool>,
+    hide_until_deps_visible: Option<bool>,
+    hide_until_deps_complete: Option<bool>,
+    hide_text_until_complete: Option<bool>,
+    can_repeat: Option<bool>,
+    require_sequential_tasks: Option<bool>,
+    consume_items: Option<bool>,
+    only_from_crafting: Option<bool>,
+    quests: Vec<Quest>,
+    quest_links: Vec<QuestLink>,
+    images: Vec<QuestImage>,
+});
+record!(Quest {
+    id: String,
+    title: Option<String>,
+    subtitle: Option<String>,
+    description: Option<Vec<String>>,
+    x: f64,
+    y: f64,
+    size: f64 = 1.,
+    shape: String,
+    icon: Option<QuestIcon>,
+    dependencies: Vec<String>,
+    dependency_requirement: String,
+    min_required_dependencies: i32,
+    hide_dependency_lines: Option<bool>,
+    hide_until_deps_visible: Option<bool>,
+    hide_until_deps_complete: Option<bool>,
+    hide_text_until_complete: Option<bool>,
+    can_repeat: Option<bool>,
+    require_sequential_tasks: Option<bool>,
+    consume_items: Option<bool>,
+    only_from_crafting: Option<bool>,
+    invisible: Option<bool>,
+    optional: Option<bool>,
+    repeatable: Option<bool>,
+    tasks: Vec<Task>,
+    rewards: Vec<Reward>,
+});
+record!(QuestLink {
+    id: String,
+    linked_quest: String,
+    x: f64,
+    y: f64,
+    size: f64 = 1.,
+    shape: String,
+});
+record!(QuestImage {
+    id: String,
+    title: Option<String>,
+    x: f64,
+    y: f64,
+    width: f64 = 1.,
+    height: f64 = 1.,
+    rotation: f64,
+    image: String,
+    color: i32 = 16777215,
+    alpha: i32 = 255,
+    order: i32,
+    dev: bool,
+    corner: bool,
+    position_locked: bool,
+    text_on_image: bool,
+    text_shadow: bool,
+    text_inset: f64,
+    text_h_align: String,
+    text_v_align: String,
+    dependency: String,
+    click_action: Option<V>,
+} [width => "width",height => "height"]);
+record!(Task {
+    id: String,
+    kind: TaskKind => "type",
+    title: Option<String>,
+    item: Option<QuestItemStack>,
+    count: Option<i64>,
+    match_components: Option<MatchComponents>,
+    consume_items: Option<bool>,
+    only_from_crafting: Option<bool>,
+    entity: String,
+    entity_type_tag: String => "entityTypeTag",
+    value: Option<i64>,
+    points: Option<bool>,
+    dimension: String,
+    biome: String,
+    structure: String,
+    advancement: String,
+    fluid: Option<Fluid>,
+    amount: Option<i64>,
+    location: Option<[i32;3]>,
+    position: Option<[i32;3]>,
+    observe_type: String,
+    observe: String,
+    block: String,
+    stat: String,
+    stat_type: String,
+    stage: String,
+    custom_id: String,
+} [kind => "type"]);
+record!(Reward {
+    id: String,
+    kind: RewardKind => "type",
+    title: Option<String>,
+    item: Option<QuestItemStack>,
+    count: Option<i64>,
+    xp: Option<i32>,
+    levels: Option<i32>,
+    table_id: Option<i64>,
+    command: String,
+    advancement: String,
+    stage: String,
+    message: String,
+    custom_id: String,
+    currency: String,
+    amount: Option<i64>,
+    team_reward: Option<bool>,
+    auto_claim: String,
+    weight: f32 = 1.,
+} [kind => "type"]);
+record!(RewardTable {
+    id: String,
+    title: Option<String>,
+    loot_size: Option<i32>,
+    empty_weight: Option<f32>,
+    use_title: Option<bool>,
+    hide_tooltip: Option<bool>,
+    rewards: Vec<Reward>,
+});
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fluid {
+    Stack(Fields),
+    Legacy(String),
+}
+impl Codec for Fluid {
+    fn read(v: &V, p: Profile) -> Option<Self> {
+        match (p, v) {
+            (Profile::V2101, V::Compound(a)) => Some(Self::Stack(a.clone())),
+            (Profile::V2001, V::String(id)) => Some(Self::Legacy(id.clone())),
+            _ => None,
+        }
+    }
+    fn write(&self, _: Profile) -> V {
+        match self {
+            Self::Stack(a) => V::Compound(a.clone()),
+            Self::Legacy(id) => V::String(id.clone()),
+        }
+    }
+}
+const ROOT: &str = "config/ftbquests/quests";
+#[derive(Clone, Debug)]
+pub struct FtbQuests {
+    pub profile: Profile,
+    pub data: Data,
+    pub groups: ChapterGroups,
+    /// Keys are file stems, independent of the embedded filename field.
+    pub chapters: BTreeMap<String, Chapter>,
+    pub reward_tables: BTreeMap<String, RewardTable>,
+    pub lang: BTreeMap<String, Fields>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum QuestValidationIssue {
+    DuplicateId(String),
+    MissingDependency(String, String),
+    MissingLinkedQuest(String, String),
+    MissingTable(String, i64),
+    DependencyLimit(String, i32),
+}
+fn invalid(s: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s.into())
+}
+fn read_file<T: Codec>(path: &Path, p: Profile) -> io::Result<T> {
+    let text = fs::read_to_string(&path)?;
+    let v = snbt::parse(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    T::read(&v, p).ok_or_else(|| invalid(format!("invalid {}", path.display())))
+}
+fn read_dir<T: Codec>(path: &Path, p: Profile) -> io::Result<BTreeMap<String, T>> {
+    let mut files = BTreeMap::new();
+    if !path.try_exists()? {
+        return Ok(files);
+    }
+    for entry in fs::read_dir(path)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|s| s == "snbt") {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| invalid("invalid filename"))?;
+            files.insert(name.into(), read_file(&path, p)?);
+        }
+    }
+    Ok(files)
+}
+impl Codec for Fields {
+    fn read(v: &V, _: Profile) -> Option<Self> {
+        if let V::Compound(a) = v {
+            Some(a.clone())
+        } else {
+            None
+        }
+    }
+    fn write(&self, _: Profile) -> V {
+        V::Compound(self.clone())
+    }
+}
+fn check_name(s: &str) -> io::Result<()> {
+    if s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', ':', '\0']) {
+        return Err(invalid("invalid filename"));
+    }
+    Ok(())
+}
+fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+fn export_text<T: Codec>(
+    lang: &mut BTreeMap<String, Fields>,
+    prefix: &str,
+    id: &str,
+    key: &str,
+    text: &mut Option<T>,
+) {
+    if id.is_empty() {
+        return;
+    }
+    if let Some(value) = text.take() {
+        let en = lang.entry("en_us".into()).or_default();
+        let k = format!("{prefix}.{id}.{key}");
+        if get(en, &k).is_none() {
+            put(en, &k, value.write(Profile::V2101))
+        }
+    }
+}
+impl FtbQuests {
+    pub fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            data: Data::default(),
+            groups: ChapterGroups::default(),
+            chapters: BTreeMap::new(),
+            reward_tables: BTreeMap::new(),
+            lang: BTreeMap::new(),
+        }
+    }
+    pub fn load(game: &Path, version: VersionProfile) -> io::Result<Self> {
+        let root = game.join(ROOT);
+        let p = Profile::from(version);
+        let groups = root.join("chapter_groups.snbt");
+        let mut project = Self {
+            profile: p,
+            data: read_file(&root.join("data.snbt"), p)?,
+            groups: if groups.try_exists()? {
+                read_file(&groups, p)?
+            } else {
+                ChapterGroups::default()
+            },
+            chapters: read_dir(&root.join("chapters"), p)?,
+            reward_tables: read_dir(&root.join("reward_tables"), p)?,
+            lang: read_dir(&root.join("lang"), p)?,
+        };
+        project.localize();
+        Ok(project)
+    }
+    pub fn translation(&self, locale: &str, key: &str) -> Option<&V> {
+        get(self.lang.get(locale)?, key)
+    }
+    pub fn set_translation(&mut self, locale: &str, key: &str, value: V) {
+        put(self.lang.entry(locale.into()).or_default(), key, value)
+    }
+    fn localize(&mut self) {
+        if self.profile == Profile::V2001 {
+            return;
+        }
+        let lang = &mut self.lang;
+        for g in &mut self.groups.chapter_groups {
+            export_text(lang, "chapter_group", &g.id, "title", &mut g.title)
+        }
+        for c in self.chapters.values_mut() {
+            export_text(lang, "chapter", &c.id, "title", &mut c.title);
+            export_text(lang, "chapter", &c.id, "chapter_subtitle", &mut c.subtitle);
+            for im in &mut c.images {
+                export_text(lang, "image", &im.id, "title", &mut im.title)
+            }
+            for q in &mut c.quests {
+                export_text(lang, "quest", &q.id, "title", &mut q.title);
+                export_text(lang, "quest", &q.id, "quest_subtitle", &mut q.subtitle);
+                export_text(lang, "quest", &q.id, "quest_desc", &mut q.description);
+                for t in &mut q.tasks {
+                    export_text(lang, "task", &t.id, "title", &mut t.title)
+                }
+                for r in &mut q.rewards {
+                    export_text(lang, "reward", &r.id, "title", &mut r.title)
+                }
+            }
+        }
+        for table in self.reward_tables.values_mut() {
+            export_text(lang, "reward_table", &table.id, "title", &mut table.title);
+            for r in &mut table.rewards {
+                export_text(lang, "reward", &r.id, "title", &mut r.title)
+            }
+        }
+    }
+    fn ids(&self) -> impl Iterator<Item = &str> {
+        self.groups
+            .chapter_groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .chain(self.chapters.values().flat_map(|c| {
+                std::iter::once(c.id.as_str())
+                    .chain(c.images.iter().map(|i| i.id.as_str()))
+                    .chain(c.quest_links.iter().map(|l| l.id.as_str()))
+                    .chain(c.quests.iter().flat_map(|q| {
+                        std::iter::once(q.id.as_str())
+                            .chain(q.tasks.iter().map(|t| t.id.as_str()))
+                            .chain(q.rewards.iter().map(|r| r.id.as_str()))
+                    }))
+            }))
+            .chain(self.reward_tables.values().flat_map(|t| {
+                std::iter::once(t.id.as_str()).chain(t.rewards.iter().map(|r| r.id.as_str()))
+            }))
+            .filter(|s| !s.is_empty())
+    }
+    pub fn validate(&self) -> Vec<QuestValidationIssue> {
+        use QuestValidationIssue::*;
+        let mut issues = vec![];
+        let mut seen = HashSet::new();
+        for id in self.ids() {
+            if !seen.insert(id.to_ascii_uppercase()) {
+                issues.push(DuplicateId(id.into()))
+            }
+        }
+        let quests: HashSet<_> = self
+            .chapters
+            .values()
+            .flat_map(|c| &c.quests)
+            .map(|q| q.id.to_ascii_uppercase())
+            .collect();
+        let tables: HashSet<_> = self
+            .reward_tables
+            .values()
+            .filter_map(|t| snbt::parse_id(&t.id))
+            .collect();
+        for c in self.chapters.values() {
+            for l in &c.quest_links {
+                if !quests.contains(&l.linked_quest.to_ascii_uppercase()) {
+                    issues.push(MissingLinkedQuest(l.id.clone(), l.linked_quest.clone()))
+                }
+            }
+            for q in &c.quests {
+                if q.min_required_dependencies > 127 {
+                    issues.push(DependencyLimit(q.id.clone(), q.min_required_dependencies))
+                }
+                for dep in &q.dependencies {
+                    if !quests.contains(&dep.to_ascii_uppercase()) {
+                        issues.push(MissingDependency(q.id.clone(), dep.clone()))
+                    }
+                }
+            }
+        }
+        for r in self
+            .chapters
+            .values()
+            .flat_map(|c| &c.quests)
+            .flat_map(|q| &q.rewards)
+            .chain(self.reward_tables.values().flat_map(|t| &t.rewards))
+        {
+            if let Some(id) = r.table_id
+                && !tables.contains(&id)
+            {
+                issues.push(MissingTable(r.id.clone(), id))
+            }
+        }
+        issues
+    }
+
+    fn check_profile(&self) -> io::Result<()> {
+        let stack = |s: &QuestItemStack| match self.profile {
+            Profile::V2001 if i8::try_from(s.count).is_err() || s.components.is_some() => {
+                Err(invalid(format!("invalid legacy stack: {}", s.id)))
+            }
+            Profile::V2101 if s.tag.is_some() => Err(invalid(format!("legacy tag: {}", s.id))),
+            _ => Ok(()),
+        };
+        let icon = |i: &Option<QuestIcon>| {
+            if let Some(QuestIcon::Item(s)) = i {
+                stack(s)?
+            }
+            Ok::<_, io::Error>(())
+        };
+        for c in self.chapters.values() {
+            icon(&c.icon)?;
+            for q in &c.quests {
+                icon(&q.icon)?;
+                for t in &q.tasks {
+                    if let Some(s) = &t.item {
+                        stack(s)?
+                    }
+                    if matches!(
+                        (self.profile, &t.fluid),
+                        (Profile::V2001, Some(Fluid::Stack(_)))
+                            | (Profile::V2101, Some(Fluid::Legacy(_)))
+                    ) {
+                        return Err(invalid(format!("incorrect fluid format: {}", t.id)));
+                    }
+                }
+            }
+        }
+        for r in self
+            .chapters
+            .values()
+            .flat_map(|c| &c.quests)
+            .flat_map(|q| &q.rewards)
+            .chain(self.reward_tables.values().flat_map(|t| &t.rewards))
+        {
+            if let Some(s) = &r.item {
+                stack(s)?
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit save. Keep generated entry IDs on the model for subsequent saves.
+    pub fn save(&mut self, game: &Path) -> io::Result<()> {
+        let root = game.join(ROOT);
+        let p = self.profile;
+        self.check_profile()?;
+        for name in self
+            .chapters
+            .keys()
+            .chain(self.reward_tables.keys())
+            .chain(self.lang.keys())
+        {
+            check_name(name)?
+        }
+        if p == Profile::V2101 {
+            let mut ids = self.ids().map(str::to_ascii_uppercase).collect();
+            let mut ensure_id = |id: &mut String| {
+                if id.is_empty() {
+                    *id = snbt::new_id(&mut ids);
+                }
+            };
+            for g in &mut self.groups.chapter_groups {
+                ensure_id(&mut g.id)
+            }
+            for c in self.chapters.values_mut() {
+                ensure_id(&mut c.id);
+                for i in &mut c.images {
+                    ensure_id(&mut i.id)
+                }
+                for q in &mut c.quests {
+                    ensure_id(&mut q.id);
+                    for t in &mut q.tasks {
+                        ensure_id(&mut t.id)
+                    }
+                    for r in &mut q.rewards {
+                        ensure_id(&mut r.id)
+                    }
+                }
+            }
+            for table in self.reward_tables.values_mut() {
+                ensure_id(&mut table.id)
+            }
+            for r in self.reward_tables.values_mut().flat_map(|t| &mut t.rewards) {
+                if r.id.is_empty() {
+                    r.id = snbt::new_id(&mut ids)
+                }
+            }
+        }
+        for t in self
+            .chapters
+            .values_mut()
+            .flat_map(|c| &mut c.quests)
+            .flat_map(|q| &mut q.tasks)
+        {
+            if t.kind == TaskKind::Kill {
+                t.entity_type_tag = t.entity_type_tag.trim_start_matches('#').into()
+            }
+        }
+        self.localize();
+        let save = |path: PathBuf, value: V| persist(&path, format!("{value}\n").as_bytes());
+        save(root.join("data.snbt"), self.data.write(p))?;
+        save(root.join("chapter_groups.snbt"), self.groups.write(p))?;
+        for (name, c) in &self.chapters {
+            save(root.join(format!("chapters/{name}.snbt")), c.write(p))?
+        }
+        for (name, t) in &self.reward_tables {
+            save(root.join(format!("reward_tables/{name}.snbt")), t.write(p))?
+        }
+        for (name, l) in &self.lang {
+            save(root.join(format!("lang/{name}.snbt")), l.write(p))?
+        }
+        Ok(())
+    }
+}
+
+pub fn import_png(game: &Path, source: &Path, slug: &str, profile: Profile) -> io::Result<String> {
+    check_name(slug)?;
+    if !slug
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    {
+        return Err(invalid("invalid resource slug"));
+    }
+    let bytes = fs::read(source)?;
+    image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|e| invalid(e.to_string()))?;
+    let kube = game.join("kubejs");
+    let base = if kube.is_dir() {
+        kube
+    } else {
+        let pack = game.join("resourcepacks/ModklinQuests");
+        let meta = pack.join("pack.mcmeta");
+        if !meta.try_exists()? {
+            let format = match profile {
+                Profile::V2101 => 34,
+                Profile::V2001 => 15,
+            };
+            let json =
+                serde_json::json!({"pack":{"pack_format":format,"description":"Modklin Quests"}});
+            persist(&meta, json.to_string().as_bytes())?;
+        }
+        pack
+    };
+    let path = base.join(format!("assets/modklin_quests/textures/{slug}.png"));
+    persist(&path, &bytes)?;
+    Ok(format!("modklin_quests:textures/{slug}.png"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> io::Result<tempfile::TempDir> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join(ROOT);
+        for name in ["chapters", "lang", "reward_tables"] {
+            fs::create_dir_all(root.join(name))?
+        }
+        fs::write(root.join("data.snbt"), "{version:13 future:[B;1b]}")?;
+        fs::write(
+            root.join("chapter_groups.snbt"),
+            "{chapter_groups:[{id:'01' title:'Group'}]}",
+        )?;
+        fs::write(
+            root.join("reward_tables/test.snbt"),
+            "{id:'00000000000000A1' title:'Loot' rewards:[{weight:2f item:'minecraft:apple'}]}",
+        )?;
+        Ok(dir)
+    }
+    fn version(mc: &str) -> VersionProfile {
+        VersionProfile::detect(Some(mc), None)
+    }
+    #[test]
+    fn modern_tree() -> io::Result<()> {
+        let dir = fixture()?;
+        let game = dir.path();
+        let root = game.join(ROOT);
+        let path = root.join("chapters/main.snbt");
+        fs::write(
+            &path,
+            r#"{
+ id:'02' title:'Chapter' subtitle:['Line']
+ icon:{id:'ftbquests:custom_icon' components:{'ftbquests:icon':'modklin_quests:textures/test.png'}}
+ images:[{id:'03' title:'Map' image:'example:textures/a.png' rotation:30d custom:5s}]
+ quest_links:[{id:'04' linked_quest:'05'}]
+ quests:[{
+ id:'05' title:'Legacy' subtitle:'Sub' description:['One','Two']
+ shape:'addon:star' hide_dependency_lines:false
+ tasks:[
+ {id:'06' title:'Task' type:'item' count:4294967296L match_components:'strict' item:{id:'minecraft:stick' count:1 components:{x:1b}}}
+ {id:'07' type:'modded:scan' count:1b new_field:{a:[L;3L]}}
+ {id:'08' type:'location' position:[I;1,2,-3]}
+ {id:'09' type:'fluid' fluid:{id:'minecraft:water' amount:1000}}
+ {id:'10' type:'kill' entityTypeTag:'#test:mob' value:10L}
+ ]
+ rewards:[{id:'11' title:'Reward' type:'all_table' table_id:161L} {id:'12' type:'mod:bonus' amount:3s}]
+ extra_field:[I;1,2]
+ }]
+ }"#,
+        )?;
+        fs::write(root.join("lang/en_us.snbt"), "{quest.05.title:'English'}")?;
+        fs::write(root.join("lang/de_de.snbt"), "{foo:['Hallo']}")?;
+        let mut project = FtbQuests::load(game, version("1.21.1"))?;
+        project.set_translation("ru_ru", "quest.05.title", V::String("Название".into()));
+        assert_eq!(project.profile, Profile::V2101);
+        assert!(project.validate().is_empty());
+        project.save(game)?;
+        let text = fs::read_to_string(&path)?;
+        for k in ["title:", "description:", "subtitle:"] {
+            assert!(!text.contains(k))
+        }
+        for k in [
+            "width: 1.0d",
+            "height: 1.0d",
+            "table_id: 161L",
+            "ftbquests:custom_icon",
+            "ftbquests:icon",
+        ] {
+            assert!(text.contains(k), "{text}")
+        }
+        let table = project.reward_tables["test"].rewards[0].id.clone();
+        assert!(snbt::parse_id(&table).is_some());
+        let mut loaded = FtbQuests::load(game, version("1.21.1"))?;
+        for key in [
+            "quest.05.title",
+            "quest.05.quest_subtitle",
+            "quest.05.quest_desc",
+            "chapter.02.title",
+            "chapter.02.chapter_subtitle",
+            "chapter_group.01.title",
+            "reward_table.00000000000000A1.title",
+            "task.06.title",
+            "reward.11.title",
+            "image.03.title",
+        ] {
+            assert!(loaded.translation("en_us", key).is_some(), "{key}")
+        }
+        assert_eq!(
+            loaded.translation("en_us", "quest.05.title"),
+            Some(&V::String("English".into()))
+        );
+        assert_eq!(
+            loaded.translation("ru_ru", "quest.05.title"),
+            Some(&V::String("Название".into()))
+        );
+        assert_eq!(loaded.lang, project.lang);
+        assert_eq!(loaded.data.extra, project.data.extra);
+        let c = &loaded.chapters["main"];
+        assert!(matches!(c.icon, Some(QuestIcon::Custom(_))));
+        assert_eq!(get(&c.images[0].extra, "custom"), Some(&V::Short(5)));
+        let q = &c.quests[0];
+        assert_eq!(q.hide_dependency_lines, Some(false));
+        assert_eq!(q.can_repeat, None);
+        assert_eq!(q.shape, "addon:star");
+        assert_eq!(q.extra, project.chapters["main"].quests[0].extra);
+        assert_eq!(q.tasks[0].count, Some(4294967296));
+        assert_eq!(q.tasks[0].match_components, Some(MatchComponents::Strict));
+        assert!(matches!(q.tasks[1].kind, TaskKind::Unknown(_)));
+        assert_eq!(get(&q.tasks[1].extra, "count"), Some(&V::Byte(1)));
+        assert_eq!(q.tasks[2].position, Some([1, 2, -3]));
+        assert!(matches!(q.tasks[3].fluid, Some(Fluid::Stack(_))));
+        assert_eq!(q.tasks[4].entity_type_tag, "test:mob");
+        assert_eq!(get(&q.rewards[1].extra, "amount"), Some(&V::Short(3)));
+        loaded.save(game)?;
+        assert_eq!(loaded.reward_tables["test"].rewards[0].id, table);
+        Ok(())
+    }
+    #[test]
+    fn legacy_tree() -> io::Result<()> {
+        let dir = fixture()?;
+        let game = dir.path();
+        let path = game.join(ROOT).join("chapters/old.snbt");
+        fs::write(
+            &path,
+            r#"{id:'a' title:'Old' quests:[{id:'b' title:'Q' subtitle:'Sub' description:['Line']
+ icon:{id:'ftbquests:custom_icon' Count:1b tag:{Icon:'test:textures/logo.png'}}
+ tasks:[{type:'fluid' fluid:'minecraft:water' amount:1000L}
+ {type:'item' item:{id:'minecraft:apple' Count:2b tag:{foo:3s}}}]
+ }]}"#,
+        )?;
+        let mut project = FtbQuests::load(game, version("1.20.1"))?;
+        assert_eq!(project.profile, Profile::V2001);
+        project.save(game)?;
+        let text = fs::read_to_string(&path)?;
+        for k in [
+            "Count: 2b",
+            "Icon:",
+            "tag:",
+            "subtitle:",
+            "description:",
+            "title:",
+            "amount: 1000L",
+        ] {
+            assert!(text.contains(k))
+        }
+        let loaded = FtbQuests::load(game, version("1.20.1"))?;
+        let q = &loaded.chapters["old"].quests[0];
+        assert_eq!(q.title.as_deref(), Some("Q"));
+        assert!(matches!(q.icon, Some(QuestIcon::Custom(_))));
+        assert!(matches!(q.tasks[0].fluid, Some(Fluid::Legacy(_))));
+        assert_eq!(
+            q.tasks[1].item,
+            project.chapters["old"].quests[0].tasks[1].item
+        );
+        assert!(loaded.lang.is_empty());
+        let before = fs::read(&path)?;
+        project.chapters.get_mut("old").unwrap().quests[0].tasks[1]
+            .item
+            .as_mut()
+            .unwrap()
+            .count = 128;
+        assert!(project.save(game).is_err());
+        assert_eq!(before, fs::read(&path)?);
+        Ok(())
+    }
+    #[test]
+    fn references() -> io::Result<()> {
+        let dir = fixture()?;
+        let mut project = FtbQuests::load(dir.path(), version("1.21.1"))?;
+        let v=snbt::parse("{id:'01' quest_links:[{id:'02' linked_quest:'missing'}] quests:[{id:'03' dependencies:['unknown'] min_required_dependencies:128 rewards:[{type:'choice' table_id:42L}]}]}").unwrap();
+        project
+            .chapters
+            .insert("c".into(), Chapter::read(&v, project.profile).unwrap());
+        use QuestValidationIssue::*;
+        assert_eq!(
+            project.validate(),
+            vec![
+                DuplicateId("01".into()),
+                MissingLinkedQuest("02".into(), "missing".into()),
+                DependencyLimit("03".into(), 128),
+                MissingDependency("03".into(), "unknown".into()),
+                MissingTable("".into(), 42)
+            ]
+        );
+        Ok(())
+    }
+    #[test]
+    fn png_paths() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let src = game.join("icon.png");
+        image::RgbaImage::new(1, 1).save(&src).unwrap();
+        let pack = game.join("resourcepacks/ModklinQuests");
+        import_png(game, &src, "test", Profile::V2001)?;
+        assert!(pack.join("pack.mcmeta").is_file());
+        let kube = game.join("kubejs");
+        fs::create_dir(&kube)?;
+        assert_eq!(
+            import_png(game, &src, "test", Profile::V2101)?,
+            "modklin_quests:textures/test.png"
+        );
+        for base in [pack, kube] {
+            assert_eq!(
+                fs::read(base.join("assets/modklin_quests/textures/test.png"))?,
+                fs::read(&src)?
+            )
+        }
+        assert!(import_png(game, &src, "../outside", Profile::V2101).is_err());
+        fs::write(&src, "bad")?;
+        assert!(import_png(game, &src, "test", Profile::V2101).is_err());
+        Ok(())
+    }
+}
