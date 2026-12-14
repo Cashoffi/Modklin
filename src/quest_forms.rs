@@ -31,6 +31,8 @@ fn reward_types(l: &L) -> [(RewardKind, &str); 11] {
     ]
 }
 fn tile(
+    editor: &mut Editor,
+    kind: &str,
     ui: &mut Ui,
     res: &mut Resources,
     selected: bool,
@@ -59,8 +61,13 @@ fn tile(
         ),
         StrokeKind::Inside,
     );
+    if editor.assets.enabled {
+        editor.surface(p, r.shrink(2.), "container_slot", 1.);
+    }
     if let Some(item) = item {
         res.item(p, r.shrink(5.), &item.id)
+    } else if let Some(id) = editor.gui_icon(kind) {
+        p.image(id, r.shrink(5.), UV, Color32::WHITE);
     } else {
         paint(
             p,
@@ -227,27 +234,46 @@ fn quest_combo(ui: &mut Ui, res: &Resources, id: &mut String, except: &str) {
             }
         });
 }
-fn shape_picker(ui: &mut Ui, l: &L, name: &mut String) {
-    ui.horizontal_wrapped(|ui| {
-        for shape in canvas::SHAPES {
-            let (r, response) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
-            let active = name == shape || name.is_empty() && shape == "default";
-            if active {
-                ui.painter().rect_filled(r, 5, ACCENT);
+fn shape_picker(editor: &mut Editor, ui: &mut Ui, l: &L, name: &mut String) {
+    let mut names: Vec<_> = canvas::SHAPES.iter().map(|s| s.to_string()).collect();
+    names.extend(
+        editor
+            .assets
+            .shapes
+            .keys()
+            .filter(|n| !canvas::SHAPES.contains(&n.as_str()))
+            .cloned(),
+    );
+    ComboBox::from_id_salt(ui.next_auto_id())
+        .selected_text(if name.is_empty() {
+            "default"
+        } else {
+            name.as_str()
+        })
+        .show_ui(ui, |ui| {
+            for shape in names {
+                ui.horizontal(|ui| {
+                    let (r, click) = ui.allocate_exact_size(Vec2::splat(24.), Sense::click());
+                    if ui.is_rect_visible(r)
+                        && shape != "none"
+                        && !editor.sprite(ui.painter(), r, &shape, None)
+                    {
+                        canvas::shape(ui.painter(), r, &shape, false);
+                    }
+                    if ui
+                        .selectable_label(
+                            *name == shape || name.is_empty() && shape == "default",
+                            &shape,
+                        )
+                        .clicked()
+                        || click.clicked()
+                    {
+                        *name = shape;
+                        ui.close();
+                    }
+                });
             }
-            if shape == "none" {
-                ui.painter().line_segment(
-                    [r.left_bottom(), r.right_top()],
-                    Stroke::new(1_f32, Color32::GRAY),
-                );
-            } else {
-                canvas::shape(ui.painter(), r.shrink(4.), shape, false)
-            }
-            if response.on_hover_text(shape).clicked() {
-                *name = shape.into()
-            }
-        }
-    });
+        });
     field(ui, l.shape, name);
 }
 impl Editor {
@@ -279,7 +305,13 @@ impl Editor {
                 .enabled(ui.is_enabled())
                 .collapsible(false)
                 .resizable(true)
-                .frame(card())
+                .frame(if self.assets.enabled {
+                    card()
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(2_f32, self.assets.color("quest_view_border")))
+                } else {
+                    card()
+                })
                 .default_pos(area.center() - size * 0.5 - Vec2::splat(10.))
                 .default_size(size)
                 .min_size(vec2(510., 420.).min(max))
@@ -287,6 +319,11 @@ impl Editor {
                 .constrain_to(area)
                 .show(ui.ctx(), |ui| {
                     let bounds = ui.available_rect_before_wrap().intersect(area);
+                    if self.assets.enabled {
+                        self.surface(ui.painter(), bounds.expand(9.), "quest_view_background", 1.);
+                        ui.visuals_mut().override_text_color =
+                            Some(self.assets.color("text_color"));
+                    }
                     ui.allocate_rect(bounds, Sense::hover());
                     close = self.quest(ui, bounds, res, q, &mut doc.lang)
                         || (ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Escape)));
@@ -388,7 +425,7 @@ impl Editor {
                                             ui.selectable_value(&mut group, id, name);
                                         }
                                     });
-                                shape_picker(ui, l, &mut c.default_quest_shape);
+                                shape_picker(self, ui, l, &mut c.default_quest_shape);
                                 tri(ui, l, l.lines, &mut c.default_hide_dependency_lines);
                                 self.collapsed.remove(&group);
                                 doc.move_chapter(&self.chapter, group);
@@ -413,7 +450,13 @@ impl Editor {
                         }
                         Dialog::Issues => {
                             let issues = doc.validate();
-                            if issues.is_empty() {
+                            for path in &self.assets.missing {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    format!("{} · {path}", l.missing_texture),
+                                );
+                            }
+                            if issues.is_empty() && self.assets.missing.is_empty() {
                                 ui.label(l.ok);
                             }
                             for v in issues {
@@ -500,13 +543,32 @@ impl Editor {
         let l = res.l;
         let mut close = false;
         let mut header = child(ui, "quest_header", bounds.with_max_y(bounds.top() + 58.));
+        if self.assets.enabled {
+            header.visuals_mut().override_text_color = Some(self.assets.color("quest_view_title"));
+        }
         header.horizontal_centered(|ui| {
             let (r, icon) = ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
+            if self.assets.enabled {
+                self.surface(ui.painter(), r, "widget_background", 1.);
+            }
             ui.painter().rect(
                 r,
                 7,
-                Color32::from_gray(18),
-                Stroke::new(1_f32, if icon.hovered() { ACCENT } else { LINE }),
+                if self.assets.enabled {
+                    Color32::TRANSPARENT
+                } else {
+                    Color32::from_gray(18)
+                },
+                Stroke::new(
+                    1_f32,
+                    if icon.hovered() {
+                        ACCENT
+                    } else if self.assets.enabled {
+                        self.assets.color("widget_border")
+                    } else {
+                        LINE
+                    },
+                ),
                 StrokeKind::Inside,
             );
             self.icon(res, ui.painter(), r.shrink(5.), q.icon.as_ref());
@@ -593,7 +655,7 @@ impl Editor {
                         ui.ctx().copy_text(q.id.clone())
                     }
                 });
-                shape_picker(ui, l, &mut q.shape);
+                shape_picker(self, ui, l, &mut q.shape);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(l.size);
                     ui.add(DragValue::new(&mut q.size).speed(0.1).range(0.1..=64.));
@@ -678,7 +740,19 @@ impl Editor {
                 rows.with_max_x(rows.center().x - 10.)
             };
             let mut row = child(ui, if reward { "reward_tiles" } else { "task_tiles" }, rect);
-            row.strong(if reward { l.rewards } else { l.tasks });
+            let label = if reward { l.rewards } else { l.tasks };
+            if self.assets.enabled {
+                row.colored_label(
+                    self.assets.color(if reward {
+                        "rewards_text_color"
+                    } else {
+                        "tasks_text_color"
+                    }),
+                    label,
+                );
+            } else {
+                row.strong(label);
+            }
             ScrollArea::horizontal()
                 .id_salt(("tiles", reward))
                 .show(&mut row, |ui| {
@@ -693,6 +767,8 @@ impl Editor {
                                     _ => design::paint_archive,
                                 };
                                 let response = tile(
+                                    self,
+                                    r.kind.name(),
                                     ui,
                                     res,
                                     self.tile == Some(key),
@@ -728,6 +804,8 @@ impl Editor {
                                     _ => design::paint_book,
                                 };
                                 let response = tile(
+                                    self,
+                                    t.kind.name(),
                                     ui,
                                     res,
                                     self.tile == Some(key),
@@ -751,6 +829,8 @@ impl Editor {
                             }
                         }
                         let plus = tile(
+                            self,
+                            "",
                             ui,
                             res,
                             false,

@@ -215,7 +215,7 @@ macro_rules! kinds {
             fn parse(s: &str) -> Self {
                 match s { $($s => Self::$variant,)* _ => Self::Unknown(s.into()) }
             }
-            fn name(&self) -> &str {
+            pub(crate) fn name(&self) -> &str {
                 match self { $(Self::$variant => $s,)* Self::Unknown(s) => s }
             }
         }
@@ -1098,25 +1098,7 @@ pub fn texture(game: &Path, resource: &str) -> Option<image::RgbaImage> {
         .fold(Path::new("assets").join(ns), |dir, part| dir.join(part));
     let read = |base: PathBuf| {
         let file = base.join(&relative);
-        if fs::metadata(&file).ok()?.len() > 32 * 1024 * 1024 {
-            return None;
-        }
-        let mut reader = image::ImageReader::open(file).ok()?;
-        reader.set_format(image::ImageFormat::Png);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(128 * 1024 * 1024);
-        reader.limits(limits);
-        let decoded = reader.decode().ok()?;
-        Some(
-            if decoded.width().max(decoded.height()) > 1536 {
-                decoded.thumbnail(1536, 1536)
-            } else {
-                decoded
-            }
-            .into_rgba8(),
-        )
+        read_png(file)
     };
     read(game.join("kubejs")).or_else(|| {
         fs::read_dir(game.join("resourcepacks"))
@@ -1124,6 +1106,28 @@ pub fn texture(game: &Path, resource: &str) -> Option<image::RgbaImage> {
             .flatten()
             .find_map(|d| read(d.path()))
     })
+}
+
+pub(crate) fn read_png(file: PathBuf) -> Option<image::RgbaImage> {
+    if fs::metadata(&file).ok()?.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(file).ok()?;
+    reader.set_format(image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    Some(
+        if decoded.width().max(decoded.height()) > 1536 {
+            decoded.thumbnail(1536, 1536)
+        } else {
+            decoded
+        }
+        .into_rgba8(),
+    )
 }
 
 pub fn import_png(game: &Path, source: &Path, slug: &str, profile: Profile) -> io::Result<String> {

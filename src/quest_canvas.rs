@@ -433,16 +433,27 @@ impl Editor {
         let origin = rect.center() + self.camera.pan;
         let s = self.camera.scale();
         let pos = |x: f64, y: f64| origin + vec2(x as f32, y as f32) * s;
-        let step = if s >= 42. { s * 0.5 } else { s };
-        let mut x = rect.left() + (origin.x - rect.left()).rem_euclid(step);
-        while x < rect.right() {
-            p.vline(x, rect.y_range(), Stroke::new(0.65_f32, LINE));
-            x += step
+        let ftb = self.assets.enabled;
+        if ftb {
+            self.surface(&p, rect, "background", self.camera.zoom);
         }
-        let mut y = rect.top() + (origin.y - rect.top()).rem_euclid(step);
-        while y < rect.bottom() {
-            p.hline(rect.x_range(), y, Stroke::new(0.65_f32, LINE));
-            y += step
+        if !ftb || self.camera.snap != 2 {
+            let grid = if ftb {
+                Color32::from_white_alpha(32)
+            } else {
+                LINE
+            };
+            let step = if s >= 42. { s * 0.5 } else { s };
+            let mut x = rect.left() + (origin.x - rect.left()).rem_euclid(step);
+            while x < rect.right() {
+                p.vline(x, rect.y_range(), Stroke::new(0.65_f32, grid));
+                x += step
+            }
+            let mut y = rect.top() + (origin.y - rect.top()).rem_euclid(step);
+            while y < rect.bottom() {
+                p.hline(rect.x_range(), y, Stroke::new(0.65_f32, grid));
+                y += step
+            }
         }
         let mut hit = None;
         let mut targets = Vec::new();
@@ -528,7 +539,16 @@ impl Editor {
                 if let Some((start, node)) = positions.get(id.as_str()) {
                     let active = self.camera.selection.contains(Hit::Quest(i))
                         || self.camera.selection.contains(*node);
-                    let color = if active {
+                    let color = if ftb {
+                        self.assets
+                            .color(if self.camera.selection.contains(Hit::Quest(i)) {
+                                "dependency_line_requires_color"
+                            } else if active {
+                                "dependency_line_required_for_color"
+                            } else {
+                                "dependency_line_uncompleted_color"
+                            })
+                    } else if active {
                         Color32::from_rgb(155, 164, 255)
                     } else {
                         Color32::from_gray(128)
@@ -591,15 +611,35 @@ impl Editor {
             .into_iter()
             .find(|s| !s.is_empty() && *s != "default")
             .unwrap_or("circle");
-            shape(
-                &p,
-                r,
-                name,
-                self.camera.selection.contains(h) || self.camera.parent.as_ref() == Some(id),
-            );
-            targets.push((h, r));
             let active = self.camera.selection.contains(h);
-            if active {
+            let selected = active || self.camera.parent.as_ref() == Some(id);
+            let highlight = if selected {
+                Some(ACCENT)
+            } else if response.hover_pos().is_some_and(|pt| r.contains(pt)) && ftb {
+                Some(self.assets.color("hover_text_color"))
+            } else {
+                None
+            };
+            let bare = name == "none";
+            let sprite = ftb && !bare && self.sprite(&p, r, name, highlight);
+            if bare && selected {
+                p.extend(Shape::dashed_line(
+                    &[
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ],
+                    Stroke::new(1.5_f32, ACCENT),
+                    4.,
+                    3.,
+                ));
+            } else if !bare && !sprite {
+                shape(&p, r, name, selected);
+            }
+            targets.push((h, r));
+            if active && !sprite && !bare {
                 p.rect_stroke(
                     r.expand(3.),
                     7,

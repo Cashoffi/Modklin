@@ -19,6 +19,8 @@ use std::{
 mod canvas;
 #[path = "quest_forms.rs"]
 mod forms;
+#[path = "ftb_quests_ui_assets.rs"]
+mod ui_assets;
 use FtbQuestsProfile as Profile;
 const CARD: Color32 = Color32::from_rgb(27, 30, 38);
 const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
@@ -162,6 +164,7 @@ struct Editor {
     preview: usize,
     page: usize,
     aspect: bool,
+    assets: ui_assets::Assets,
     textures: HashMap<String, Option<TextureHandle>>,
     requests: HashSet<String>,
 }
@@ -390,7 +393,15 @@ fn order_menu(ui: &mut Ui, l: &L, i: usize, len: usize) -> Option<usize> {
     }
     None
 }
-type Loaded = Result<(FtbQuests, ChapterFiles, Option<Registries>), String>;
+type Loaded = Result<
+    (
+        FtbQuests,
+        ChapterFiles,
+        Option<Registries>,
+        ui_assets::Assets,
+    ),
+    String,
+>;
 type Saved = (ChapterFiles, Result<FtbQuests, String>);
 type Imported = Result<Option<(Target, String)>, String>;
 type Pixels = Vec<(String, Option<image::RgbaImage>)>;
@@ -427,14 +438,20 @@ impl QuestView {
         };
         self.loading = Some(thread(ctx, move || {
             let (doc, files) = ChapterFiles::open(&game, version).map_err(|e| e.to_string())?;
-            Ok((doc, files, dump_registries::load(&game).ok().flatten()))
+            Ok((
+                doc,
+                files,
+                dump_registries::load(&game).ok().flatten(),
+                ui_assets::Assets::load(&game).unwrap_or_default(),
+            ))
         }));
     }
     fn poll(&mut self, ctx: &Context, t: &Text) {
         let l = t.quests();
         if let Some(result) = ready(&mut self.loading) {
             match result {
-                Ok((doc, files, regs)) => {
+                Ok((doc, files, regs, assets)) => {
+                    self.editor.assets = assets;
                     self.editor.chapter = doc
                         .chapters
                         .iter()
@@ -463,6 +480,7 @@ impl QuestView {
         if let Some(result) = ready(&mut self.importing) {
             match result {
                 Ok(Some((target, path))) => {
+                    self.editor.textures.remove(&path);
                     self.editor
                         .imported(self.doc.as_mut().unwrap(), target, path)
                 }
@@ -477,12 +495,21 @@ impl QuestView {
                     key.clone(),
                     img.map(|img| {
                         ctx.load_texture(
-                            key,
+                            key.clone(),
                             ColorImage::from_rgba_unmultiplied(
                                 [img.width() as usize, img.height() as usize],
                                 img.as_raw(),
                             ),
-                            TextureOptions::NEAREST,
+                            if img.width().max(img.height()) > 128
+                                && !key.starts_with("ftbquests:textures/shapes/")
+                                && !key.starts_with("ftbquests:textures/gui/")
+                                && !key.starts_with("ftbquests:textures/tasks/")
+                                && !key.starts_with("ftblibrary:textures/icons/")
+                            {
+                                TextureOptions::LINEAR
+                            } else {
+                                TextureOptions::NEAREST
+                            },
                         )
                     }),
                 );
@@ -606,7 +633,11 @@ impl QuestView {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(10.);
             if !e.tables && doc.chapters.contains_key(&e.chapter) {
-                e.tools(ui, doc, &mut res)
+                e.tools(ui, doc, &mut res);
+                if e.assets.loaded() {
+                    ui.selectable_value(&mut e.assets.enabled, true, l.ftb_theme);
+                    ui.selectable_value(&mut e.assets.enabled, false, l.modklin_theme);
+                }
             }
             if ui.selectable_label(e.picker, l.picker).clicked() {
                 e.picker = !e.picker
@@ -651,7 +682,11 @@ impl QuestView {
                 }
             });
             if ui
-                .button(format!("{} ({})", l.check, doc.validate().len()))
+                .button(format!(
+                    "{} ({})",
+                    l.check,
+                    doc.validate().len() + e.assets.missing.len()
+                ))
                 .clicked()
             {
                 e.edit(Dialog::Issues)
@@ -791,13 +826,14 @@ impl QuestView {
         }
         if self.images.is_none() && !e.requests.is_empty() {
             let game = self.root.clone();
+            let paths = e.assets.paths.clone();
             let keys = std::mem::take(&mut e.requests);
             self.images = Some(thread(ui.ctx(), move || {
                 keys.into_iter()
                     .filter(|k| !k.is_empty())
                     .take(6)
                     .map(|k| {
-                        let v = texture(&game, &k);
+                        let v = ui_assets::resolve(&game, &paths, &k);
                         (k, v)
                     })
                     .collect()
@@ -1335,6 +1371,20 @@ mod tests {
                 let tmp = tempfile::tempdir()?;
                 let game = tmp.path();
                 std::fs::create_dir(game.join("kubejs"))?;
+                let dump = game.join(".modklin/dump");
+                std::fs::create_dir_all(dump.join("ftbquests_assets"))?;
+                image::RgbaImage::new(16, 16)
+                    .save(dump.join("ftbquests_assets/node.png"))
+                    .unwrap();
+                std::fs::write(
+                    dump.join("ftbquests_ui.json"),
+                    r##"{
+"ftb_quests_present":true,
+"theme_defaults":{"quest_view_background":"#123456","background":"#143658"},
+"shapes":{"circle":{"background":"ftbquests_assets/node.png"},"custom":{"outline":"ftbquests_assets/node.png"}},
+"missing_textures":["demo:textures/missing.png"]
+}"##,
+                )?;
                 let t = lang.text();
                 let l = t.quests();
                 let ctx = Context::default();
@@ -1367,6 +1417,12 @@ mod tests {
                     },
                 };
                 s.click(l.create);
+                assert!(s.view.editor.assets.enabled);
+                assert!(s.view.editor.assets.shapes.contains_key("custom"));
+                s.click(l.modklin_theme);
+                assert!(!s.view.editor.assets.enabled);
+                s.click(l.ftb_theme);
+                assert!(s.view.editor.assets.enabled);
                 s.add(l.group);
                 s.add(l.chapter);
                 let grouped = s.view.editor.chapter.clone();
@@ -1426,6 +1482,21 @@ mod tests {
                 );
                 s.add(l.quest);
                 s.add(l.quest);
+                let sprite = "ftbquests:textures/shapes/circle/background.png";
+                for _ in 0..100 {
+                    s.frame(vec![]);
+                    if s.view.editor.textures.contains_key(sprite) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                let id = s.view.editor.textures[sprite].as_ref().unwrap().id();
+                assert!(
+                    s.frame(vec![])
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape,Shape::Mesh(m) if m.texture_id==id))
+                );
                 s.click(l.connect);
                 s.frame(vec![]);
                 let center = s.view.rects.unwrap().1.center();
@@ -1445,8 +1516,20 @@ mod tests {
                 s.click_at(point);
                 s.click_at(point);
                 assert_eq!(s.view.editor.dialog, Dialog::Quest(key.clone()));
-                s.frame(vec![]);
-                s.frame(vec![]);
+                // Wait for the window's fade-in before comparing exact theme colors.
+                for _ in 0..20 {
+                    s.frame(vec![]);
+                }
+                let themed_window = |out: FullOutput| {
+                    out.shapes.iter().any(
+                    |s| matches!(&s.shape,Shape::Rect(r) if r.fill==Color32::from_rgb(18,52,86))
+                )
+                };
+                assert!(themed_window(s.frame(vec![])));
+                s.click(l.modklin_theme);
+                assert!(!themed_window(s.frame(vec![])));
+                s.click(l.ftb_theme);
+                assert!(themed_window(s.frame(vec![])));
                 let layout = s.view.editor.layout.as_ref().unwrap();
                 assert!(
                     layout.bounds.width() > 640. && layout.bounds.width() < 760.,
