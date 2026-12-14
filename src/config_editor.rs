@@ -1183,12 +1183,20 @@ mod tests {
             let l = &t.loot;
             let mut editor = ConfigEditor::default();
             let mut reg = crate::registry::Registry::default();
+            let mut names = crate::item_names::Languages::default();
+            names.merge("ru_ru", r#"{"item.demo.gem":"Самоцвет"}"#.as_bytes());
+            names.merge("en_us", r#"{"item.demo.gem":"Gemstone"}"#.as_bytes());
+            let gem = if t.russian {
+                "Самоцвет"
+            } else {
+                "Gemstone"
+            };
             reg.entries.push(crate::registry::Entry {
                 kind: crate::registry::Kind::Item,
                 id: "demo:gem".into(),
                 source: "demo".into(),
                 tag_registry: None,
-                names: Default::default(),
+                names: names.names(crate::registry::Kind::Item, "demo:gem", None),
             });
             reg.picker_order = std::array::from_fn(|_| vec![0]);
             editor.registry.index = Some(reg);
@@ -1205,10 +1213,6 @@ mod tests {
                 )
             };
             fn pos(out: &FullOutput, label: &str) -> Option<Pos2> {
-                // After insertion the same ID is also rendered in a text field.
-                if label == "demo:gem" {
-                    return crate::item_picker::item_position(out, label);
-                }
                 // A popup can reuse a label from the underlying native drop row.
                 out.shapes
                     .iter()
@@ -1230,7 +1234,11 @@ mod tests {
                     let mut point = None;
                     for _ in 0..50 {
                         let out = frame(vec![]);
-                        point = pos(&out, label);
+                        point = if label == "demo:gem" {
+                            crate::item_picker::item_position(&out, gem)
+                        } else {
+                            pos(&out, label)
+                        };
                         if point.is_some() {
                             break;
                         }
@@ -1317,9 +1325,24 @@ mod tests {
             };
             let name = on_line(l.condition[0]);
             assert!(
-                on_line(l.not).right() < name.left()
+                on_line(l.when[0]).right() < on_line(l.when[1]).left()
+                    && on_line(l.when[1]).right() < name.left()
                     && name.right() + 4. < on_line("50.0 %").left()
             );
+            click!(l.reset);
+            click!(l.filter_buttons[0]);
+            click!(l.remove_modes[1]);
+            click!("demo:gem");
+            let js = preview(&frame(vec![]));
+            assert!(js.contains("removeLoot") && js.contains("not("), "{js}");
+            click!(l.remove_modes[0]);
+            assert!(preview(&frame(vec![])).contains("removeLoot('demo:gem')"));
+            click!(l.reset);
+            click!(l.filter_buttons[1]);
+            let out = frame(vec![]);
+            for label in l.replace_labels {
+                assert!(pos(&out, label).is_some());
+            }
             click!(l.reset);
             click!(l.swap);
             click!("demo:gem");
@@ -1336,9 +1359,24 @@ mod tests {
             click!(l.reset);
             click!("demo:gem");
             assert!(pos(&frame(vec![]), l.reset).is_some());
+            let out = frame(vec![]);
+            assert!(pos(&out, l.bonuses[0]).is_some());
+            assert!(pos(&out, l.bonuses[1]).is_none());
+            assert!(out.shapes.iter().any(
+                |s| matches!(&s.shape,Shape::Text(x) if x.galley.text()==gem && x.pos.x<1200.)
+            ));
             click!(l.exclude);
             click!(l.tabs[5]);
             assert!(pos(&frame(vec![]), l.new_rule).is_some());
+            for kind in [1, 2] {
+                click!(l.new_rule);
+                click!(l.starters[kind]);
+                click!(&format!("+ {}", l.action[0]));
+                let out = frame(vec![]);
+                assert_eq!(pos(&out, l.bonuses[0]).is_some(), kind == 2);
+                assert!(pos(&out, l.bonuses[1]).is_some());
+                click!(l.remove);
+            }
             click!(l.new_rule);
             click!(l.starters[0]);
             click!(l.query);
@@ -1355,7 +1393,11 @@ mod tests {
             click!(l.add_condition);
             click!(l.condition[2]);
             click!(&format!("+ {}", l.action[1]));
-
+            assert!(pos(&frame(vec![]), l.active_pool).is_some());
+            click!(l.action[1]);
+            assert!(pos(&frame(vec![]), l.active_pool).is_none());
+            click!(l.action[1]);
+            assert!(pos(&frame(vec![]), l.active_pool).is_some());
             click!("demo:gem");
             click!(l.empty);
             click!("LootJS 2 (1.20.1)");

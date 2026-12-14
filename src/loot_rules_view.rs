@@ -61,6 +61,30 @@ fn choice(ui: &mut Ui, key: &str, current: usize, labels: &[&str]) -> usize {
         });
     idx
 }
+fn segments(ui: &mut Ui, value: &mut bool, labels: &[&str; 2]) -> bool {
+    let before = *value;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.;
+        for (i, label) in labels.iter().enumerate() {
+            ui.selectable_value(value, i == 1, *label);
+        }
+    });
+    before != *value
+}
+fn mode_choice(ui: &mut Ui, direct: bool, l: &LootText) -> bool {
+    let mut value = direct;
+    ComboBox::from_id_salt("mode")
+        .selected_text(l.modes[direct as usize])
+        .show_ui(ui, |ui| {
+            for (i, mode) in l.modes.iter().enumerate() {
+                ui.selectable_value(&mut value, i == 1, *mode)
+                    .on_hover_text(l.mode_hints[i]);
+            }
+        })
+        .response
+        .on_hover_text(l.mode_hints[direct as usize]);
+    value
+}
 fn one() -> NumberRange {
     NumberRange { min: 1, max: 1 }
 }
@@ -807,7 +831,7 @@ impl LootView {
                                 ui.checkbox(&mut r.enabled, l.statuses[1]);
                                 self.direct = r.mode == LootMode::DirectTable;
                             }
-                            let next = choice(ui, "mode", self.direct as usize, &l.modes) == 1;
+                            let next = mode_choice(ui, self.direct, l);
                             if self.direct != next {
                                 self.direct = next;
                                 if let Some(i) = self.selected {
@@ -866,6 +890,7 @@ impl LootView {
                     }
                     let had_edits = !r.actions.is_empty() || !r.conditions.is_empty();
                     let mut form = Form {
+                        target_kind: kind(&r.target),
                         l,
                         regs: self.regs.as_ref(),
                         slot: &mut self.slot,
@@ -891,6 +916,7 @@ impl LootView {
                                     .desired_width(f32::INFINITY),
                             );
                             form.target(ui, r);
+                            form.target_kind = kind(&r.target);
                         });
                     }
                     form.conditions(ui, r);
@@ -1028,6 +1054,7 @@ impl LootView {
     }
 }
 struct Form<'a> {
+    target_kind: usize,
     russian: bool,
     l: &'a LootText,
     regs: Option<&'a Registries>,
@@ -1061,14 +1088,16 @@ fn optional_chip(ui: &mut Ui, x: &mut Option<String>, prefix: &str) {
     }
 }
 fn range(ui: &mut Ui, label: &str, r: &mut NumberRange) {
-    ui.label(label);
+    if !label.is_empty() {
+        ui.label(label);
+    }
     ui.add(DragValue::new(&mut r.min).range(0..=i32::MAX));
     ui.label("..");
     ui.add(DragValue::new(&mut r.max).range(0..=i32::MAX));
 }
-fn optional_range(ui: &mut Ui, label: &str, r: &mut Option<NumberRange>) {
+fn optional_range(ui: &mut Ui, label: &str, r: &mut Option<NumberRange>, hint: &str) {
     let mut on = r.is_some();
-    if ui.checkbox(&mut on, label).changed() {
+    if ui.checkbox(&mut on, label).on_hover_text(hint).changed() {
         *r = on.then(one)
     }
     if let Some(r) = r {
@@ -1164,34 +1193,29 @@ impl Form<'_> {
             ))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if let Some((new_id, preserve)) = &mut replacement {
+                    changed |=
+                        self.replacement_pair(ui, span.start, &mut id.to_owned(), new_id, true);
+                    changed |= ui
+                        .checkbox(preserve, l.preserve)
+                        .on_hover_text(l.preserve_hint)
+                        .changed();
+                }
                 ui.horizontal_wrapped(|ui| {
-                    self.slot(ui, Slot::Native, id);
-                    if let Some((new_id, _)) = &replacement {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
-                        design::paint_chevron(ui.painter(), rect, true, Color32::LIGHT_GRAY);
-                        self.slot(ui, Slot::Entry(span.start, None), new_id);
-                    }
-                    let name = resource(self.reg, Kind::Item, id)
-                        .map_or(id, |e| e.display_name(self.russian));
-                    let label = RichText::new(name);
-                    ui.label(if removed {
-                        label.weak().strikethrough()
-                    } else {
-                        label
-                    })
-                    .on_hover_text(id);
-                    if removed {
-                        ui.weak(l.removed);
-                    }
-                    if let Some((new_id, preserve)) = &mut replacement {
-                        changed |= ui
-                            .add(
-                                TextEdit::singleline(new_id)
-                                    .desired_width(125.)
-                                    .hint_text("ID"),
-                            )
-                            .changed();
-                        changed |= ui.checkbox(preserve, l.preserve).changed();
+                    if replacement.is_none() {
+                        self.slot(ui, Slot::Native, id);
+                        let name = resource(self.reg, Kind::Item, id)
+                            .map_or(id, |e| e.display_name(self.russian));
+                        let label = RichText::new(name);
+                        ui.label(if removed {
+                            label.weak().strikethrough()
+                        } else {
+                            label
+                        })
+                        .on_hover_text(id);
+                        if removed {
+                            ui.weak(l.removed);
+                        }
                     }
                     if !removed {
                         ui.horizontal(|ui| {
@@ -1350,9 +1374,92 @@ impl Form<'_> {
         });
     }
 
+    fn item_field(&mut self, ui: &mut Ui, key: Slot, id: &mut String, width: f32) -> bool {
+        let width = width.min(ui.max_rect().width()).max(120.);
+        ui.allocate_ui_with_layout(
+            vec2(width, 36.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                self.slot(ui, key, id);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    if !id.is_empty() {
+                        let name = resource(self.reg, Kind::Item, id)
+                            .or_else(|| resource(self.reg, Kind::Block, id))
+                            .and_then(|e| e.names.display(self.russian))
+                            .unwrap_or_else(|| {
+                                id.split_once(':').map_or(id.as_str(), |(_, path)| path)
+                            });
+                        ui.add(Label::new(RichText::new(name).size(15.).strong()).truncate())
+                            .on_hover_text(name);
+                    }
+                    let filled = !id.is_empty();
+                    let mut edit = TextEdit::singleline(id)
+                        .id_salt("item_id")
+                        .hint_text(self.l.item_hint)
+                        .desired_width(ui.available_width());
+                    if filled {
+                        edit = edit
+                            .font(TextStyle::Small)
+                            .text_color(ui.visuals().weak_text_color())
+                            .frame(false);
+                    }
+                    ui.add(edit).on_hover_text(self.l.item_hint).changed()
+                })
+                .inner
+            },
+        )
+        .inner
+    }
+    fn replacement_pair(
+        &mut self,
+        ui: &mut Ui,
+        i: usize,
+        from: &mut String,
+        to: &mut String,
+        readonly: bool,
+    ) -> bool {
+        let l = self.l;
+        let width = ui.available_width();
+        let stacked = width < 530.;
+        let col = if stacked { width } else { (width - 40.) / 2. };
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            for (j, id) in [from, to].into_iter().enumerate() {
+                if j == 1 && !stacked {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                    design::paint_chevron(ui.painter(), rect, true, Color32::LIGHT_GRAY);
+                }
+                ui.allocate_ui_with_layout(vec2(col, 58.), Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    ui.strong(l.replace_labels[j]);
+                    if j == 0 && readonly {
+                        ui.horizontal(|ui| {
+                            self.slot(ui, Slot::Native, id);
+                            ui.vertical(|ui| {
+                                ui.strong(
+                                    resource(self.reg, Kind::Item, id)
+                                        .map_or(id.as_str(), |e| e.display_name(self.russian)),
+                                );
+                                ui.small(id.as_str());
+                            });
+                        });
+                    } else {
+                        let key = if j == 0 {
+                            Slot::Filter(i)
+                        } else {
+                            Slot::Entry(i, None)
+                        };
+                        changed |= self.item_field(ui, key, id, col);
+                    }
+                });
+            }
+        });
+        changed
+    }
     fn slot(&mut self, ui: &mut Ui, key: Slot, id: &str) {
         let (rect, resp) = ui.allocate_exact_size(
-            Vec2::splat(36.),
+            Vec2::splat(32.),
             if key == Slot::Native {
                 Sense::hover()
             } else {
@@ -1374,7 +1481,11 @@ impl Form<'_> {
             Color32::from_rgb(16, 18, 24),
             Stroke::new(
                 if active { 2_f32 } else { 1_f32 },
-                if active { ACCENT } else { LINE },
+                if active {
+                    ACCENT
+                } else {
+                    Color32::from_gray(100)
+                },
             ),
             StrokeKind::Inside,
         );
@@ -1520,7 +1631,7 @@ impl Form<'_> {
     fn target(&mut self, ui: &mut Ui, r: &mut LootRule) {
         let l = self.l;
         let direct = r.mode == LootMode::DirectTable;
-        if choice(ui, "mode", direct as usize, &l.modes) != direct as usize {
+        if mode_choice(ui, direct, l) != direct {
             r.mode = if direct {
                 LootMode::Modifier
             } else {
@@ -1644,10 +1755,18 @@ impl Form<'_> {
             }
         });
     }
-    fn filter(&mut self, ui: &mut Ui, f: &mut F, key: Slot) {
+    fn filter(&mut self, ui: &mut Ui, f: &mut F, key: Slot, remove: bool) {
         let l = self.l;
         let mut neg = matches!(f, F::Not(_));
-        if ui.checkbox(&mut neg, l.not).changed() {
+        if segments(
+            ui,
+            &mut neg,
+            if remove {
+                &l.remove_modes
+            } else {
+                &l.match_modes
+            },
+        ) {
             let old = std::mem::replace(f, F::Any);
             *f = if let F::Not(inner) = old {
                 *inner
@@ -1689,8 +1808,7 @@ impl Form<'_> {
         }
         match f {
             F::Id(id) => {
-                self.slot(ui, key, id);
-                field(ui, id, "ID");
+                self.item_field(ui, key, id, 320.);
             }
             F::Tag(id) | F::Mod(id) | F::HasComponent(id) => {
                 field(ui, id, "ID");
@@ -1789,7 +1907,7 @@ impl Form<'_> {
                             };
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 9.;
-                                ui.toggle_value(&mut c.negate, l.not);
+                                segments(ui, &mut c.negate, &l.when);
                                 ui.label(l.condition[k]);
                                 if let C::RandomChance { probability } = &mut c.condition {
                                     percent(ui, "", probability);
@@ -1833,7 +1951,7 @@ impl Form<'_> {
                                             ui.add(DragValue::new(max_level));
                                         }
                                         C::MainHand { filter } | C::Tool { filter } => {
-                                            self.filter(ui, filter, Slot::Condition(i))
+                                            self.filter(ui, filter, Slot::Condition(i), false)
                                         }
                                         C::Weather {
                                             raining,
@@ -1906,28 +2024,8 @@ impl Form<'_> {
                 }
             }
             match e {
-                E::Item {
-                    id,
-                    count,
-                    chance,
-                    looting_bonus,
-                    ore_fortune,
-                } => {
-                    self.slot(ui, key, id);
-                    if let Some(name) = resource(self.reg, Kind::Item, id)
-                        .and_then(|e| e.names.display(self.russian))
-                    {
-                        ui.strong(name);
-                    }
-                    field(ui, id, "ID");
-                    range(ui, l.count, count);
-                    let mut p = chance.unwrap_or(1.);
-                    percent(ui, l.chance, &mut p);
-                    if p != chance.unwrap_or(1.) {
-                        *chance = (p < 1.).then_some(p)
-                    }
-                    optional_range(ui, l.bonuses[0], looting_bonus);
-                    ui.checkbox(ore_fortune, l.bonuses[1]);
+                E::Item { id, .. } => {
+                    self.item_field(ui, key, id, 320.);
                 }
                 E::Tag { tag_id, expanded } => {
                     field(ui, tag_id, "ID");
@@ -1939,6 +2037,30 @@ impl Form<'_> {
                 E::Empty => (),
             }
         });
+        if let E::Item {
+            count,
+            chance,
+            looting_bonus,
+            ore_fortune,
+            ..
+        } = e
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| range(ui, l.count, count));
+                let mut p = chance.unwrap_or(1.);
+                ui.horizontal(|ui| percent(ui, l.chance, &mut p));
+                if p != chance.unwrap_or(1.) {
+                    *chance = (p < 1.).then_some(p)
+                }
+                if self.target_kind != 1 {
+                    optional_range(ui, l.bonuses[0], looting_bonus, l.bonus_hints[0]);
+                }
+                if self.target_kind != 0 {
+                    ui.checkbox(ore_fortune, l.bonuses[1])
+                        .on_hover_text(l.bonus_hints[1]);
+                }
+            });
+        }
     }
     fn action(&mut self, ui: &mut Ui, i: usize, a: &mut A) {
         let l = self.l;
@@ -1950,8 +2072,9 @@ impl Form<'_> {
                 entries,
             } => {
                 ui.horizontal_wrapped(|ui| {
-                    range(ui, l.rolls, rolls);
-                    optional_range(ui, l.bonus, bonus_rolls);
+                    ui.label(l.rolls).on_hover_text(l.rolls_hint);
+                    range(ui, "", rolls);
+                    optional_range(ui, l.bonus, bonus_rolls, l.extra_rolls_hint);
                 });
                 let total = entries
                     .iter()
@@ -1961,48 +2084,47 @@ impl Form<'_> {
                 let mut del = None;
                 for (j, e) in entries.iter_mut().enumerate() {
                     ui.push_id(j, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let simple = match &mut e.entry {
-                                E::Item {
-                                    id,
-                                    count,
-                                    chance: None,
-                                    looting_bonus: None,
-                                    ore_fortune: false,
-                                } if !id.is_empty() => {
-                                    self.slot(ui, Slot::Entry(i, Some(j)), id);
-                                    ui.label(
-                                        resource(self.reg, Kind::Item, id)
-                                            .map_or(id.as_str(), |v| v.display_name(self.russian)),
-                                    )
-                                    .on_hover_text(id.as_str());
-                                    range(ui, l.count, count);
-                                    true
+                        let simple = ui
+                            .horizontal_wrapped(|ui| {
+                                let simple = match &mut e.entry {
+                                    E::Item {
+                                        id,
+                                        count,
+                                        chance: None,
+                                        looting_bonus: None,
+                                        ore_fortune: false,
+                                    } if !id.is_empty() => {
+                                        self.item_field(ui, Slot::Entry(i, Some(j)), id, 210.);
+                                        range(ui, l.count, count);
+                                        true
+                                    }
+                                    E::Empty => {
+                                        ui.weak(l.entry[3]);
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                ui.label(l.weight).on_hover_text(l.weight_hint);
+                                ui.add(DragValue::new(&mut e.weight).range(1..=i32::MAX));
+                                ui.colored_label(
+                                    Color32::LIGHT_BLUE,
+                                    format!("{:.2} %", 100. * e.weight as f64 / total),
+                                );
+                                if clear(ui) {
+                                    del = Some(j)
                                 }
-                                E::Empty => {
-                                    ui.weak(l.entry[3]);
-                                    true
+                                if simple {
+                                    ui.menu_button(l.advanced, |ui| {
+                                        ui.set_max_width(360.);
+                                        self.entry(ui, &mut e.entry, Slot::Entry(i, Some(j)));
+                                    });
                                 }
-                                _ => false,
-                            };
-                            ui.label(l.weight);
-                            ui.add(DragValue::new(&mut e.weight).range(1..=i32::MAX));
-                            ui.colored_label(
-                                Color32::LIGHT_BLUE,
-                                format!("{:.2} %", 100. * e.weight as f64 / total),
-                            );
-                            if clear(ui) {
-                                del = Some(j)
-                            }
-                            if simple {
-                                ui.menu_button(l.advanced, |ui| {
-                                    ui.set_max_width(360.);
-                                    self.entry(ui, &mut e.entry, Slot::Entry(i, Some(j)));
-                                });
-                            } else {
-                                self.entry(ui, &mut e.entry, Slot::Entry(i, Some(j)));
-                            }
-                        });
+                                simple
+                            })
+                            .inner;
+                        if !simple {
+                            self.entry(ui, &mut e.entry, Slot::Entry(i, Some(j)));
+                        }
                     });
                 }
                 if let Some(j) = del {
@@ -2026,7 +2148,7 @@ impl Form<'_> {
                 });
             }
             A::RemoveLoot { filter } => {
-                ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i)));
+                ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i), true));
             }
             A::ReplaceLoot {
                 filter,
@@ -2034,27 +2156,20 @@ impl Form<'_> {
                 preserve_count,
             } => {
                 if let (F::Id(from), E::Item { id: to, .. }) = (&mut *filter, &mut *replacement) {
-                    ui.horizontal_wrapped(|ui| {
-                        self.slot(ui, Slot::Filter(i), from);
-                        ui.add(
-                            TextEdit::singleline(from)
-                                .desired_width(125.)
-                                .hint_text("ID"),
-                        );
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
-                        design::paint_chevron(ui.painter(), rect, true, Color32::LIGHT_GRAY);
-                        self.slot(ui, Slot::Entry(i, None), to);
-                        ui.add(TextEdit::singleline(to).desired_width(125.).hint_text("ID"));
-                        ui.checkbox(preserve_count, l.preserve);
-                    });
+                    self.replacement_pair(ui, i, from, to, false);
+                    ui.checkbox(preserve_count, l.preserve)
+                        .on_hover_text(l.preserve_hint);
                     ui.collapsing(l.advanced, |ui| {
-                        ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i)));
+                        ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i), false));
                         self.entry(ui, replacement, Slot::Entry(i, None));
                     });
                 } else {
-                    ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i)));
+                    ui.strong(l.replace_labels[0]);
+                    ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i), false));
+                    ui.strong(l.replace_labels[1]);
                     self.entry(ui, replacement, Slot::Entry(i, None));
-                    ui.checkbox(preserve_count, l.preserve);
+                    ui.checkbox(preserve_count, l.preserve)
+                        .on_hover_text(l.preserve_hint);
                 }
             }
             A::DropExperience { amount } => {
@@ -2078,7 +2193,13 @@ impl Form<'_> {
                     {
                         continue;
                     }
-                    if ui.button(format!("+ {s}")).clicked() {
+                    let button = if matches!(i, 2 | 3) {
+                        ui.button(l.filter_buttons[i - 2])
+                            .on_hover_text(l.filter_hint)
+                    } else {
+                        ui.button(format!("+ {s}"))
+                    };
+                    if button.clicked() {
                         let action = match i {
                             0 => A::AddEntry(item(String::new())),
                             1 => A::AddWeightedPool {
@@ -2136,9 +2257,13 @@ impl Form<'_> {
                         .scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
                             card()
                                 .fill(Color32::from_rgb(34, 37, 46))
-                                .stroke(Stroke::new(1_f32, if active { ACCENT } else { LINE }))
+                                .stroke(Stroke::new(
+                                    if active { 2_f32 } else { 1_f32 },
+                                    if active { ACCENT } else { LINE },
+                                ))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
+                                    ui.spacing_mut().item_spacing = vec2(8., 9.);
                                     let k = match a {
                                         A::AddEntry(_) => 0,
                                         A::AddWeightedPool { .. } => 1,
@@ -2150,16 +2275,27 @@ impl Form<'_> {
                                         A::RemoveReference { .. } => 7,
                                     };
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.strong(l.action[k]);
-                                        if k == 1
-                                            && ui
-                                                .selectable_label(
-                                                    active,
-                                                    if active { l.active_pool } else { l.pool },
+                                        if k == 1 {
+                                            if ui
+                                                .add(
+                                                    Label::new(RichText::new(l.action[k]).strong())
+                                                        .sense(Sense::click()),
                                                 )
                                                 .clicked()
-                                        {
-                                            *self.slot = (!active).then_some(Slot::Pool(i));
+                                            {
+                                                *self.slot = (!active).then_some(Slot::Pool(i));
+                                            }
+                                            if active {
+                                                Frame::new()
+                                                    .fill(ACCENT.gamma_multiply(0.25))
+                                                    .corner_radius(6)
+                                                    .inner_margin(Margin::symmetric(7, 3))
+                                                    .show(ui, |ui| {
+                                                        ui.small(l.active_pool);
+                                                    });
+                                            }
+                                        } else {
+                                            ui.strong(l.action[k]);
                                         }
                                         if clear(ui) {
                                             remove = Some(i)
