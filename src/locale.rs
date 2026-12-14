@@ -7,6 +7,8 @@ pub enum Language {
 pub struct QuestText {
     pub title: &'static str,
     pub create: &'static str,
+    pub no_chapters: &'static str,
+    pub first_chapter: &'static str,
     pub chapters: &'static str,
     pub tables: &'static str,
     pub chapter: &'static str,
@@ -156,6 +158,8 @@ impl Text {
 const QUEST_RU: QuestText = QuestText {
     title: "Редактор FTB Quests",
     create: "Создать структуру квестов",
+    no_chapters: "В сборке пока нет глав",
+    first_chapter: "+ Создать первую главу",
     chapters: "Главы",
     tables: "Таблицы наград",
     chapter: "Глава",
@@ -300,6 +304,8 @@ const QUEST_RU: QuestText = QuestText {
 const QUEST_EN: QuestText = QuestText {
     title: "FTB Quests editor",
     create: "Create quest structure",
+    no_chapters: "This modpack has no chapters yet",
+    first_chapter: "+ Create first chapter",
     chapters: "Chapters",
     tables: "Reward tables",
     chapter: "Chapter",

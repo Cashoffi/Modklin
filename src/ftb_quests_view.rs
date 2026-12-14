@@ -685,9 +685,38 @@ impl QuestView {
         } else if doc.chapters.contains_key(&e.chapter) {
             e.canvas(&mut b, doc, &mut res)
         } else {
-            b.centered_and_justified(|ui| {
-                if ui.button(l.create).clicked() {
-                    e.add_chapter(doc, l)
+            b.painter().rect_filled(center, 8, CARD);
+            let initialized = self.files.initialized;
+            let size = vec2(304., if initialized { 104. } else { 66. }).min(center.size());
+            let panel = Rect::from_center_size(center.center(), size);
+            b.painter().rect(
+                panel,
+                10,
+                Color32::from_rgb(35, 39, 50),
+                Stroke::new(1_f32, LINE),
+                StrokeKind::Inside,
+            );
+            let mut empty = child(&mut b, "empty_quests", panel.shrink(8.));
+            empty.vertical_centered(|ui| {
+                ui.add_space(8.);
+                if initialized {
+                    ui.label(RichText::new(l.no_chapters).strong());
+                    ui.add_space(4.);
+                }
+                let label = if initialized {
+                    l.first_chapter
+                } else {
+                    l.create
+                };
+                if ui
+                    .add(
+                        Button::new(RichText::new(label).color(Color32::WHITE))
+                            .fill(ACCENT)
+                            .min_size(vec2(0., 30.)),
+                    )
+                    .clicked()
+                {
+                    e.add_chapter(doc, l);
                 }
             });
         }
@@ -1509,6 +1538,16 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(4))
                 }
                 assert!(s.view.saved, "{}", s.view.error);
+                s.view.editor.tables = false;
+                s.view.doc.as_mut().unwrap().chapters.clear();
+                let output = s.frame(vec![]);
+                assert!(
+                    output.shapes.iter().any(
+                        |s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==l.no_chapters)
+                    )
+                );
+                s.click(l.first_chapter);
+                assert_eq!(s.view.doc.as_ref().unwrap().chapters.len(), 1);
                 let doc = FtbQuests::load(game, VersionProfile::default())?;
                 let c = &doc.chapters[&chapter];
                 let q = &c.quests[0];

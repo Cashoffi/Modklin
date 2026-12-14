@@ -574,17 +574,19 @@ fn invalid(s: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s.into())
 }
 fn read_file<T: Codec>(path: &Path, p: Profile) -> io::Result<T> {
-    let text = fs::read_to_string(&path)?;
+    let text = file_io("read", path, || fs::read_to_string(path))?;
     let v = snbt::parse(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
     T::read(&v, p).ok_or_else(|| invalid(format!("invalid {}", path.display())))
 }
 fn read_dir<T: Codec>(path: &Path, p: Profile) -> io::Result<BTreeMap<String, T>> {
     let mut files = BTreeMap::new();
-    if !path.try_exists()? {
+    if !file_io("read", path, || path.try_exists())? {
         return Ok(files);
     }
-    for entry in fs::read_dir(path)? {
-        let path = entry?.path();
+    for entry in file_io("read", path, || fs::read_dir(path))? {
+        let path = entry
+            .map_err(|err| io::Error::new(err.kind(), describe_error("read", path, &err)))?
+            .path();
         if path.extension().is_some_and(|s| s == "snbt") {
             let name = path
                 .file_stem()
@@ -619,7 +621,14 @@ fn blocked(e: &io::Error) -> bool {
         io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
     ) || matches!(e.raw_os_error(), Some(32 | 5))
 }
-fn file_io<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+fn describe_error(op: &str, path: &Path, err: &io::Error) -> String {
+    let code = err
+        .raw_os_error()
+        .map(|n| format!(" [raw_os_error={n}]"))
+        .unwrap_or_default();
+    format!("{op} {}: {err}{code}", path.display())
+}
+fn file_io<T>(op_name: &str, path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut retries = 0;
     loop {
         match op() {
@@ -629,16 +638,15 @@ fn file_io<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<
                 retries += 1;
             }
             Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("{} · {e}", path.display()),
-                ));
+                return Err(io::Error::new(e.kind(), describe_error(op_name, path, &e)));
             }
         }
     }
 }
 fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    file_io(path, || {
+    let mut rename_error = None;
+    file_io("write", path, || {
+        rename_error = None;
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent)?;
         let mut tmp = tempfile::Builder::new()
@@ -648,11 +656,22 @@ fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
         match tmp.persist(path) {
             Ok(_) => Ok(()),
             Err(e) if blocked(&e.error) => {
+                rename_error = Some(e.error);
                 drop(e.file);
                 fs::write(path, bytes)
             }
-            Err(e) => Err(e.error),
+            Err(e) => Err(io::Error::new(
+                e.error.kind(),
+                describe_error("rename", path, &e.error),
+            )),
         }
+    })
+    .map_err(|err| match rename_error {
+        Some(rename) => io::Error::new(
+            err.kind(),
+            format!("{}; {err}", describe_error("rename", path, &rename)),
+        ),
+        None => err,
     })
 }
 fn export_text<T: Codec>(
@@ -691,7 +710,7 @@ impl FtbQuests {
         let mut project = Self {
             profile: p,
             data: read_file(&root.join("data.snbt"), p)?,
-            groups: if groups.try_exists()? {
+            groups: if file_io("read", &groups, || groups.try_exists())? {
                 read_file(&groups, p)?
             } else {
                 ChapterGroups::default()
@@ -945,80 +964,120 @@ impl FtbQuests {
             }
         }
         self.localize();
-        let save = |path: PathBuf, value: V| persist(&path, format!("{value}\n").as_bytes());
-        save(root.join("data.snbt"), self.data.write(p))?;
-        save(root.join("chapter_groups.snbt"), self.groups.write(p))?;
+        persist(
+            &root.join("data.snbt"),
+            format!("{}\n", self.data.write(p)).as_bytes(),
+        )?;
+        files.initialized = true;
+        persist(
+            &root.join("chapter_groups.snbt"),
+            format!("{}\n", self.groups.write(p)).as_bytes(),
+        )?;
+        let mut stale: std::collections::BTreeSet<_> = files.originals.keys().cloned().collect();
+        let mut save = |dir: &str, name: &str, value: V| -> io::Result<()> {
+            let relative = Path::new(dir).join(format!("{name}.snbt"));
+            let bytes = format!("{value}\n").into_bytes();
+            persist(&root.join(&relative), &bytes)?;
+            stale.remove(&relative);
+            files.originals.insert(relative, bytes);
+            Ok(())
+        };
         for (name, c) in &self.chapters {
-            let bytes = format!("{}\n", c.write(p)).into_bytes();
-            persist(&root.join("chapters").join(format!("{name}.snbt")), &bytes)?;
-            // Record completed writes even if a later file fails.
-            files.0.insert(name.clone(), bytes);
+            save("chapters", name, c.write(p))?
         }
         for (name, t) in &self.reward_tables {
-            save(
-                root.join("reward_tables").join(format!("{name}.snbt")),
-                t.write(p),
-            )?
+            save("reward_tables", name, t.write(p))?
         }
         for (name, l) in &self.lang {
-            save(root.join("lang").join(format!("{name}.snbt")), l.write(p))?
+            save("lang", name, l.write(p))?
+        }
+        // Only remove files we opened or wrote, after every replacement succeeded.
+        for relative in stale {
+            let path = root.join(&relative);
+            verify_original(&path, &files.originals[&relative], "delete")?;
+            remove_if_present(&path)?;
+            files.originals.remove(&relative);
         }
         Ok(())
     }
 }
 
-/// A chapter may only be removed if the same file was opened and is unchanged.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    file_io("delete", path, || match fs::remove_file(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    })
+}
+fn verify_original(path: &Path, original: &[u8], operation: &str) -> io::Result<()> {
+    match file_io("read", path, || fs::read(path)) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+        Ok(bytes) if bytes != original => Err(invalid(format!(
+            "{operation} {}: file changed on disk since opening",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct ChapterFiles(BTreeMap<String, Vec<u8>>);
+pub struct ChapterFiles {
+    pub initialized: bool,
+    originals: BTreeMap<PathBuf, Vec<u8>>,
+}
 impl ChapterFiles {
     pub fn open(game: &Path, version: VersionProfile) -> io::Result<(FtbQuests, Self)> {
         let root = quest_root(game);
-        let doc = if root.join("data.snbt").try_exists()? {
+        let data = root.join("data.snbt");
+        let initialized = file_io("read", &data, || data.try_exists())?;
+        let doc = if initialized {
             FtbQuests::load(game, version)?
-        } else if root.try_exists()? && fs::read_dir(&root)?.next().is_some() {
-            return Err(invalid(root.join("data.snbt").display().to_string()));
         } else {
+            if file_io("read", &root, || root.try_exists())?
+                && file_io("read", &root, || fs::read_dir(&root)?.next().transpose())?.is_some()
+            {
+                return Err(invalid(format!(
+                    "read {}: missing data.snbt in non-empty quest directory",
+                    data.display()
+                )));
+            }
             let mut doc = FtbQuests::new(version.into());
             doc.data.version = 13;
             doc
         };
-        let files = Self::snapshot(&root, &doc)?;
-        Ok((doc, files))
-    }
-    fn snapshot(root: &Path, doc: &FtbQuests) -> io::Result<Self> {
-        let mut files = BTreeMap::new();
-        for name in doc.chapters.keys() {
+        let mut originals = BTreeMap::new();
+        for (dir, name) in doc
+            .chapters
+            .keys()
+            .map(|n| ("chapters", n))
+            .chain(doc.reward_tables.keys().map(|n| ("reward_tables", n)))
+            .chain(doc.lang.keys().map(|n| ("lang", n)))
+        {
             check_name(name)?;
-            files.insert(
-                name.clone(),
-                fs::read(root.join("chapters").join(format!("{name}.snbt")))?,
-            );
+            let relative = Path::new(dir).join(format!("{name}.snbt"));
+            let path = root.join(&relative);
+            match file_io("read", &path, || fs::read(&path)) {
+                // Localization can create en_us in memory before its first save.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => {
+                    originals.insert(relative, result?);
+                }
+            }
         }
-        Ok(Self(files))
+        Ok((
+            doc,
+            Self {
+                initialized,
+                originals,
+            },
+        ))
     }
     pub fn save(&mut self, game: &Path, doc: &mut FtbQuests) -> io::Result<()> {
         let root = quest_root(game);
-        let mut removed = vec![];
-        for (name, original) in &self.0 {
-            let path = root.join("chapters").join(format!("{name}.snbt"));
-            let current = match file_io(&path, || fs::read(&path)) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                result => result?,
-            };
-            if current != *original {
-                return Err(invalid(path.display().to_string()));
-            }
-            if !doc.chapters.contains_key(name) {
-                removed.push((name.clone(), path))
-            }
+        for (relative, original) in &self.originals {
+            verify_original(&root.join(relative), original, "save")?;
         }
-        doc.write_files(game, self)?;
-        for (name, path) in removed {
-            file_io(&path, || fs::remove_file(&path))?;
-            self.0.remove(&name);
-        }
-        self.0.retain(|name, _| doc.chapters.contains_key(name));
-        Ok(())
+        doc.write_files(game, self)
     }
 }
 
@@ -1358,6 +1417,18 @@ mod tests {
         persist(&path, b"retry")?;
         unlock.join().unwrap();
         assert_eq!(fs::read(&path)?, b"retry");
+        let no_delete = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)?;
+        let err = remove_if_present(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("delete") && err.contains("raw_os_error=") && err.contains("data.snbt"),
+            "{err}"
+        );
+        drop(no_delete);
+        remove_if_present(&path)?;
+        remove_if_present(&path)?;
         Ok(())
     }
     #[test]
@@ -1425,6 +1496,55 @@ mod tests {
         fs::remove_file(lang)?;
         files.save(game, &mut doc)?;
         assert!(!old.exists());
+        Ok(())
+    }
+    #[test]
+    fn save_after_deleting_all_chapters() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path();
+        let root = quest_root(game);
+        let v = version("1.21.1");
+        let (mut doc, mut files) = ChapterFiles::open(game, v)?;
+        assert!(!files.initialized);
+        doc.chapters.insert("first".into(), Chapter::default());
+        doc.set_translation("ru_ru", "message", V::String("Текст".into()));
+        files.save(game, &mut doc)?;
+        let first = root.join("chapters").join("first.snbt");
+        assert!(first.is_file());
+        doc.chapters.insert("second".into(), Chapter::default());
+        doc.chapters.remove("second");
+        doc.chapters.clear();
+        files.save(game, &mut doc)?;
+        assert!(!first.exists());
+        remove_if_present(&first)?;
+        assert!(root.join("data.snbt").is_file());
+        assert!(root.join("chapter_groups.snbt").is_file());
+        assert!(root.join("lang").join("ru_ru.snbt").is_file());
+        let (empty, opened) = ChapterFiles::open(game, v)?;
+        assert!(opened.initialized && empty.chapters.is_empty());
+        assert_eq!(doc.lang, empty.lang);
+        Ok(())
+    }
+    #[test]
+    fn remove_only_tracked_tables_and_languages() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path();
+        let root = quest_root(game);
+        let v = version("1.21.1");
+        let (mut doc, mut files) = ChapterFiles::open(game, v)?;
+        doc.reward_tables
+            .insert("old".into(), RewardTable::default());
+        doc.set_translation("de_de", "message", V::String("Hallo".into()));
+        files.save(game, &mut doc)?;
+        let (mut doc, mut files) = ChapterFiles::open(game, v)?;
+        let external = root.join("lang").join("external.snbt");
+        fs::write(&external, b"{}")?;
+        doc.reward_tables.clear();
+        doc.lang.clear();
+        files.save(game, &mut doc)?;
+        assert!(!root.join("reward_tables").join("old.snbt").exists());
+        assert!(!root.join("lang").join("de_de.snbt").exists());
+        assert!(external.is_file());
         Ok(())
     }
     #[test]
