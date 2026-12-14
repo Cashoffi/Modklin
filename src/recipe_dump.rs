@@ -97,7 +97,10 @@ fn read(path: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
         .ok_or(std::io::ErrorKind::FileTooLarge)?;
     Ok(bytes)
 }
-fn parse<T: serde::de::DeserializeOwned>(path: &Path, budget: &mut u64) -> Result<T, String> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    budget: &mut u64,
+) -> Result<T, String> {
     let bytes = read(path, budget).map_err(|e| format!("{} — {e}", path.display()))?;
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         .map_err(|e| format!("{} — {e}", path.display()))

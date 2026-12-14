@@ -206,6 +206,7 @@ pub struct ConfigEditor {
     browser_tab: BrowserTab,
     registry: RegistryView,
     recipe_view: recipe_view::RecipeView,
+    pub tags: recipe_view::tag_view::TagView,
     recipe_visible: bool,
     recipe_registry_requested: bool,
     syncing_recipes: bool,
@@ -941,7 +942,7 @@ impl ConfigEditor {
             return;
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
-        if !self.recipe_visible {
+        if !self.recipe_visible && !self.tags.open {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
             ui.add_space(12.);
@@ -951,9 +952,15 @@ impl ConfigEditor {
             {
                 self.recipe_visible = true;
             }
+            if ui
+                .add(Button::new(t.tag_editor).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.tags.open = true;
+            }
         }
 
-        if self.recipe_visible {
+        if self.recipe_visible || self.tags.open {
             if !ui.visuals().dark_mode {
                 *ui.visuals_mut() = crate::design::visuals(false);
                 crate::design::surface(ui);
@@ -994,6 +1001,22 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
+            if self.tags.open {
+                self.tags.start(root);
+                if self.tags.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    &assets,
+                    mode,
+                ) {
+                    self.tags.open = false;
+                    self.recipe_registry_requested = false;
+                }
+                return;
+            }
             let header_action =
                 self.recipe_view
                     .show_header(ui, t, self.registry.index.as_ref(), &assets);

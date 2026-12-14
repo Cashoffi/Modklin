@@ -57,6 +57,25 @@ impl<'a> ItemPickerWidget<'a> {
     }
 
     pub fn show_with_actions(self, ui: &mut Ui, t: &Text, recipe_actions: bool) -> Selection<'a> {
+        self.render(ui, t, recipe_actions, None, false)
+    }
+    pub fn tag_browser(
+        self,
+        ui: &mut Ui,
+        t: &Text,
+        extra: &'a Registry,
+        fluid: bool,
+    ) -> Selection<'a> {
+        self.render(ui, t, true, Some(extra), fluid)
+    }
+    fn render(
+        self,
+        ui: &mut Ui,
+        t: &Text,
+        recipe_actions: bool,
+        extra: Option<&'a Registry>,
+        fluid: bool,
+    ) -> Selection<'a> {
         let state_id = ui.make_persistent_id(self.id);
         let favorites_id = Id::new("recipe_item_favorites");
         let mut state =
@@ -66,7 +85,7 @@ impl<'a> ItemPickerWidget<'a> {
                 .unwrap_or_default()
         });
         let mut reset = false;
-        let compact = self.id == "recipe_items";
+        let compact = self.id == "recipe_items" || extra.is_some();
         let top = ui.cursor().top();
         let wide = ui.available_width() >= 410.;
         let sort = |ui: &mut Ui, alphabetical: &mut bool| {
@@ -149,7 +168,7 @@ impl<'a> ItemPickerWidget<'a> {
         } else {
             HashMap::new()
         };
-        let order = if state.alphabetical {
+        let order = if !compact && state.alphabetical {
             1 + usize::from(t.russian)
         } else {
             0
@@ -157,12 +176,14 @@ impl<'a> ItemPickerWidget<'a> {
         let mut seen = HashSet::new();
         let matches: Vec<_> = self.registry.picker_order[order]
             .iter()
-            .filter_map(|&index| {
-                let entry = &self.registry.entries[index];
+            .map(|&index| &self.registry.entries[index])
+            .filter(|entry| extra.is_none() || entry.kind == Kind::Item)
+            .chain(extra.into_iter().flat_map(|r| r.entries.iter()))
+            .filter(|entry| {
                 if entry.kind == Kind::Tag
                     && (!self.tags || tag_query.is_none() && state.filter != 4)
                 {
-                    return None;
+                    return false;
                 }
                 let namespace = entry
                     .id
@@ -177,7 +198,7 @@ impl<'a> ItemPickerWidget<'a> {
                     _ => true,
                 };
                 if !allowed {
-                    return None;
+                    return false;
                 }
                 let matched = if let Some(query) = mod_query {
                     namespace.contains(query)
@@ -189,7 +210,7 @@ impl<'a> ItemPickerWidget<'a> {
                 } else {
                     entry.search_score(&needle).is_some()
                 };
-                (matched && seen.insert(entry.id.as_str())).then_some(entry)
+                matched && seen.insert(entry.id.as_str())
             })
             .collect();
         let width = ui.available_width();
@@ -248,7 +269,13 @@ impl<'a> ItemPickerWidget<'a> {
                             Stroke::new(stroke_w, border),
                             StrokeKind::Inside,
                         );
-                        if let Some(Some(texture)) = self.textures.get(&entry.id) {
+                        let fluid_key;
+                        if let Some(Some(texture)) = self.textures.get(if fluid {
+                            fluid_key = format!("fluid/{}", entry.id);
+                            &fluid_key
+                        } else {
+                            &entry.id
+                        }) {
                             ui.painter().image(
                                 texture.id(),
                                 rect.shrink(5.),
@@ -317,7 +344,9 @@ impl<'a> ItemPickerWidget<'a> {
                         response.on_hover_ui(|ui| {
                             ui.strong(entry.display_name(t.russian));
                             ui.label(&entry.id);
-                            ui.colored_label(accent, source_label(self.files, &entry.source));
+                            if !entry.source.is_empty() {
+                                ui.colored_label(accent, source_label(self.files, &entry.source));
+                            }
                         });
                     }
                 });

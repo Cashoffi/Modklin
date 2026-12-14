@@ -46,6 +46,7 @@ mod report;
 mod starter_kit;
 mod starter_kit_view;
 mod station_layouts;
+mod tags;
 mod tooltip_view;
 mod tooltips;
 mod trade_view;
@@ -295,6 +296,9 @@ impl Modklin {
                 }
                 if changed_project || !watch {
                     self.configs.load_dump(project.source.clone());
+                    self.configs
+                        .tags
+                        .start(project.prism_game.as_ref().unwrap_or(&project.source));
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);
