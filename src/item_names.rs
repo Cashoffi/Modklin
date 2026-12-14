@@ -60,6 +60,29 @@ pub struct Languages {
 }
 
 impl Languages {
+    /// Keep entity translations even when a mob has no matching loot table.
+    pub fn into_entity_names(self) -> BTreeMap<String, Names> {
+        let mut entities = BTreeMap::<String, Names>::new();
+        for (russian, dictionary) in [(false, self.english), (true, self.russian)] {
+            for (key, display) in dictionary {
+                let Some(suffix) = key.strip_prefix("entity.") else {
+                    continue;
+                };
+                let names = entities.entry(suffix.to_owned()).or_default();
+                let name = Name {
+                    search: normalize(&display),
+                    display,
+                };
+                if russian {
+                    names.russian = Some(name)
+                } else {
+                    names.english = Some(name)
+                }
+            }
+        }
+        entities
+    }
+
     pub fn merge(&mut self, language: &str, reader: impl Read) {
         let Some(Value::Object(entries)) = read_json(reader, MAX_LANGUAGE_BYTES) else {
             return;

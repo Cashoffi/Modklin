@@ -59,6 +59,7 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Registry {
+    pub(crate) entity_names: BTreeMap<String, Names>,
     pub entries: Vec<Entry>,
     pub(crate) picker_order: [Vec<usize>; 3],
     pub asset_sources: Arc<BTreeMap<String, Vec<Arc<str>>>>,
@@ -297,6 +298,7 @@ impl Builder {
         let english = alphabetical(false);
         let russian = alphabetical(true);
         self.report.picker_order = [emi, english, russian];
+        self.report.entity_names = self.languages.into_entity_names();
         self.report
     }
 }

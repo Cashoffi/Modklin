@@ -2,6 +2,7 @@ use super::{Availability, ItemPickerWidget, ProjectFile, RecipeView, Registry, S
 use crate::{
     design,
     dump_registries::Registries,
+    item_names,
     locale::{Text, WorldgenText as Labels},
     project::Project,
     registry::Kind,
@@ -129,12 +130,6 @@ impl WorldgenView {
             match result {
                 Ok((rules, c)) => {
                     self.rules = rules;
-                    self.mob.selected = c
-                        .registries
-                        .as_ref()
-                        .and_then(|r| r.entities.first())
-                        .map(|e| e.id.clone())
-                        .unwrap_or_default();
                     self.ore.selected = c
                         .features
                         .iter()
@@ -257,7 +252,17 @@ impl WorldgenView {
         } else {
             0.
         };
-        let mut left = child(ui, "wg_left", body.with_max_x(body.left() + 280.));
+        let column = body.with_max_x(body.left() + 280.);
+        let split = column.bottom() - 62.;
+        let mut left = child(ui, "wg_left", column.with_max_y(split));
+        let mut manual = child(ui, "wg_manual", column.with_min_y(split));
+        manual.separator();
+        manual.label(l.open_id);
+        if self.ores {
+            manual_id(&mut manual, l, &mut self.ore, l.feature_id);
+        } else {
+            manual_id(&mut manual, l, &mut self.mob, l.entity_id);
+        }
         let mut center = child(
             ui,
             "wg_center",
@@ -383,7 +388,7 @@ impl WorldgenView {
             }
             view.load_icons(ui.ctx(), assets, visible);
         } else {
-            let tag = mob_list(&mut left, t, &mut self.mob, &self.catalog, &self.rules);
+            let tag = mob_list(&mut left, t, &mut self.mob, &self.catalog, &self.rules, reg);
             let selected = self.mob.selected.clone();
             let action = ScrollArea::vertical()
                 .id_salt(("wg_mob", &selected))
@@ -392,6 +397,7 @@ impl WorldgenView {
                         ui,
                         l,
                         &selected,
+                        entity_names(reg, &selected).and_then(|n| n.display(t.russian)),
                         self.catalog.registries.as_ref(),
                         &mut self.rules.mobs,
                     )
@@ -563,13 +569,16 @@ fn ore_ids(a: &O) -> &[String] {
 fn category(cat: &str) -> usize {
     match cat.to_ascii_lowercase().as_str() {
         "monster" => 1,
-        "creature" => 2,
-        s if s.contains("water") || s == "axolotls" => 3,
+        "creature" | "ambient" => 2,
+        "water_creature" | "water_ambient" | "underground_water_creature" | "axolotls" => 3,
         _ => 4,
     }
 }
-fn filters(ui: &mut Ui, t: &Text, b: &mut Browser, labels: &[&str], n: usize) {
-    field(ui, &mut b.query, t.recipe_search_name);
+fn entity_names<'a>(reg: &'a Registry, id: &str) -> Option<&'a item_names::Names> {
+    reg.entity_names.get(&id.replace([':', '/'], "."))
+}
+fn filters(ui: &mut Ui, t: &Text, b: &mut Browser, hint: &str, labels: &[&str], n: usize) {
+    field(ui, &mut b.query, hint);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.;
         for (i, s) in labels.iter().enumerate() {
@@ -577,13 +586,15 @@ fn filters(ui: &mut Ui, t: &Text, b: &mut Browser, labels: &[&str], n: usize) {
         }
         ui.selectable_value(&mut b.filter, labels.len(), format!("{} ({n})", t.wg.edits));
     });
+}
+fn manual_id(ui: &mut Ui, l: &Labels, b: &mut Browser, hint: &str) {
     ui.horizontal(|ui| {
         let input = ui.add(
             TextEdit::singleline(&mut b.manual)
-                .hint_text(t.wg.manual)
+                .hint_text(hint)
                 .desired_width(ui.available_width() - 58.),
         );
-        if ui.small_button(t.wg.id).clicked()
+        if ui.small_button(l.id).clicked()
             || input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
         {
             b.selected = b.manual.trim().to_owned();
@@ -638,16 +649,25 @@ fn row(ui: &mut Ui, selected: &mut String, id: &str, name: &str, detail: &str, b
     );
     response.on_hover_text(id);
 }
-fn mob_list(ui: &mut Ui, t: &Text, b: &mut Browser, c: &Catalog, rules: &WorldgenPatchset) -> bool {
+fn mob_list(
+    ui: &mut Ui,
+    t: &Text,
+    b: &mut Browser,
+    c: &Catalog,
+    rules: &WorldgenPatchset,
+    registry: &Registry,
+) -> bool {
     let l = &t.wg;
     let mut edits = BTreeMap::<String, usize>::new();
     for id in rules.mobs.iter().flat_map(|r| mob_ids(&r.action)) {
         *edits.entry(id).or_default() += 1
     }
+    let previous_filter = b.filter;
     filters(
         ui,
         t,
         b,
+        l.mob_search,
         &[l.all, l.monster, l.peace, l.water, l.other],
         rules.mobs.len(),
     );
@@ -680,20 +700,35 @@ fn mob_list(ui: &mut Ui, t: &Text, b: &mut Browser, c: &Catalog, rules: &Worldge
                 }
             });
     });
-    let needle = b.query.to_lowercase();
+    let needle = item_names::normalize(&b.query);
     let mut rows = Vec::new();
     for e in reg.into_iter().flat_map(|r| &r.entities) {
         let count = edits.remove(&e.id).unwrap_or_default();
-        if (b.filter == 0 || b.filter == category(&e.category) || b.filter == 5 && count > 0)
-            && (e.id.contains(&needle) || e.name.to_lowercase().contains(&needle))
+        let group = category(&e.category);
+        let visible = match b.filter {
+            0 => group != 4,
+            5 => count > 0,
+            filter => filter == group,
+        };
+        if !visible {
+            continue;
+        }
+        let names = entity_names(registry, &e.id);
+        if e.id.contains(&needle)
+            || names.is_some_and(|n| n.score(&needle).is_some())
+            || item_names::normalize(&e.name).contains(&needle)
         {
-            rows.push((&e.id, &e.name, e.category.as_str(), count))
+            let name = names.and_then(|n| n.display(t.russian)).unwrap_or(&e.name);
+            rows.push((&e.id, name, e.category.as_str(), count))
         }
     }
     for (id, n) in &edits {
-        if id.contains(&needle) && (b.filter == 0 || b.filter == 5) {
-            rows.push((id, id, "", *n))
+        if (b.filter == 0 && reg.is_none() || b.filter == 5) && id.contains(&needle) {
+            rows.push((id, id.as_str(), "", *n))
         }
+    }
+    if b.filter != previous_filter && !rows.iter().any(|(id, ..)| **id == b.selected) {
+        b.selected.clear();
     }
     if b.selected.is_empty()
         && let Some(r) = rows.first()
@@ -723,7 +758,14 @@ fn mob_list(ui: &mut Ui, t: &Text, b: &mut Browser, c: &Catalog, rules: &Worldge
 }
 fn ore_list(ui: &mut Ui, t: &Text, b: &mut Browser, c: &Catalog, rules: &WorldgenPatchset) -> bool {
     let l = &t.wg;
-    filters(ui, t, b, &[l.standard, l.features, l.own], rules.ores.len());
+    filters(
+        ui,
+        t,
+        b,
+        l.ore_search,
+        &[l.standard, l.features, l.own],
+        rules.ores.len(),
+    );
     let new = ui.add(primary(l.new)).clicked();
     let mut entries = BTreeMap::new();
     for (id, o) in &c.features {
@@ -809,6 +851,7 @@ fn mob_form(
     ui: &mut Ui,
     l: &Labels,
     selected: &str,
+    translated: Option<&str>,
     reg: Option<&Registries>,
     rules: &mut Vec<MobSpawnRule>,
 ) -> Option<M> {
@@ -820,7 +863,7 @@ fn mob_form(
     let name = reg
         .and_then(|r| r.entities.iter().find(|e| e.id == selected))
         .map_or(selected, |e| &e.name);
-    ui.heading(name);
+    ui.heading(translated.unwrap_or(name));
     ui.horizontal_wrapped(|ui| {
         ui.weak(selected);
         if ui.button(l.reset).clicked() {

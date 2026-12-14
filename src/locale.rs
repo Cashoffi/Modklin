@@ -5,6 +5,11 @@ pub enum Language {
 }
 
 pub struct WorldgenText {
+    pub mob_search: &'static str,
+    pub ore_search: &'static str,
+    pub open_id: &'static str,
+    pub entity_id: &'static str,
+    pub feature_id: &'static str,
     pub id: &'static str,
     pub partial: &'static str,
     pub title: &'static str,
@@ -1351,6 +1356,11 @@ const ENGLISH: Text = Text {
     recipe_export_unavailable: "Complete the recipe. Standalone JSON requires a known Minecraft version and a supported result count.",
     tag_editor: "Tag editor",
     wg: WorldgenText {
+        mob_search: "Search mobs by name or ID",
+        ore_search: "Search ores or features by ID",
+        open_id: "Open by ID manually",
+        entity_id: "mod:entity_id",
+        feature_id: "mod:feature_id",
         id: "ID",
         partial: "Some feature sources could not be read",
         title: "Mob spawns and ores",
@@ -2218,6 +2228,11 @@ const RUSSIAN: Text = Text {
     recipe_export_unavailable: "Заполните рецепт. Для отдельного JSON нужна известная версия Minecraft и допустимое количество результата.",
     tag_editor: "Редактор тегов",
     wg: WorldgenText {
+        mob_search: "Поиск моба по имени или ID",
+        ore_search: "Поиск руды или фичи по ID",
+        open_id: "Открыть по ID вручную",
+        entity_id: "mod:entity_id",
+        feature_id: "mod:feature_id",
         id: "ID",
         partial: "Не все источники фич удалось прочитать",
         title: "Спавн мобов и руды",

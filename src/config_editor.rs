@@ -1199,12 +1199,20 @@ mod tests {
                 if !manual {
                     fs::write(
                         dump.join("registries.json"),
-                        r#"{"source":"integrated_server","entities":[{"id":"demo:mob","name":"Mob","category":"monster"}],"entity_tags":{},"biomes":[],"biome_tags":{},"dimensions":[],"structures":[],"placed_features":["demo:custom"],"loot_tables":[],"advancements":[],"mob_effects":[],"enchantments":[]}"#,
+                        r#"{"source":"integrated_server","entities":[
+                            {"id":"demo:seat","name":"Seat","category":"misc"},
+                            {"id":"minecraft:wolf","name":"Canis","category":"creature"},
+                            {"id":"demo:bat","name":"Bat","category":"ambient"}
+                        ],"entity_tags":{},"biomes":[],"biome_tags":{},"dimensions":[],"structures":[],"placed_features":["demo:custom"],"loot_tables":[],"advancements":[],"mob_effects":[],"enchantments":[]}"#,
                     )?;
                 }
                 let project = crate::project::open(tmp.path().into())?;
                 let mut editor = ConfigEditor::default();
                 let mut reg = crate::registry::Registry::default();
+                let mut languages = crate::item_names::Languages::default();
+                languages.merge("ru_ru", r#"{"entity.minecraft.wolf":"Волк"}"#.as_bytes());
+                languages.merge("en_us", br#"{"entity.minecraft.wolf":"Wolf"}"#.as_slice());
+                reg.entity_names = languages.into_entity_names();
                 for i in 0..180 {
                     reg.entries.push(crate::registry::Entry {
                         id: format!("demo:ore{i:03}"),
@@ -1286,15 +1294,35 @@ mod tests {
                 }
                 click!(l.title);
                 if manual {
-                    click!(l.manual);
-                    frame(vec![Event::Text("demo:mob".into())]);
+                    click!(l.entity_id);
+                    frame(vec![Event::Text("minecraft:wolf".into())]);
                     click!(l.id);
                     assert!(position(&frame(vec![]), l.missing).is_some());
+                } else {
+                    let name = if t.russian { "Волк" } else { "Wolf" };
+                    click!(l.all);
+                    let out = frame(vec![]);
+                    assert!(position(&out, "Seat").is_none());
+                    assert!(position(&out, "Bat").is_some());
+                    assert!(position(&out, "minecraft:wolf").is_some());
+                    let search = position(&out, l.mob_search).unwrap();
+                    let manual = position(&out, l.entity_id).unwrap();
+                    assert!(manual.y > position(&out, "Bat").unwrap().y && manual.y > search.y);
+                    click!(l.other);
+                    assert!(position(&frame(vec![]), "Seat").is_some());
+                    click!(l.all);
+                    click!(l.mob_search);
+                    let query = if size.x == 1200. { "Волк" } else { "Wolf" };
+                    frame(vec![Event::Text(query.into())]);
+                    let out = frame(vec![]);
+                    assert!(position(&out, "Bat").is_none());
+                    assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.pos.x<530. && x.galley.text()==name)));
                 }
                 click!(l.add);
                 click!(l.ores);
+                assert!(position(&frame(vec![]), l.ore_search).is_some());
                 if manual {
-                    click!(l.manual);
+                    click!(l.feature_id);
                     frame(vec![Event::Text("demo:custom".into())]);
                     click!(l.id);
                 }
@@ -1314,7 +1342,7 @@ mod tests {
                 let rules = WorldgenPatchset::load(&game).unwrap();
                 assert_eq!(rules.mobs.len(), 1);
                 assert!(
-                    matches!(&rules.mobs[0].action,MobSpawnAction::AddSpawn{entity_id,..} if entity_id=="demo:mob")
+                    matches!(&rules.mobs[0].action,MobSpawnAction::AddSpawn{entity_id,..} if entity_id=="minecraft:wolf")
                 );
                 assert_eq!(rules.ores.len(), 2);
                 assert!(
