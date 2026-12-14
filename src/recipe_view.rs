@@ -22,6 +22,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[path = "recipe_browser.rs"]
 mod browser;
+#[path = "loot_rules_view.rs"]
+pub mod loot_rules_view;
 #[path = "tag_view.rs"]
 pub mod tag_view;
 type Icons = (String, Option<Icon>);

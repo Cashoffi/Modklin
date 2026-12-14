@@ -24,9 +24,7 @@ mod item_properties_view;
 mod item_sort;
 mod jar;
 mod locale;
-#[allow(dead_code)]
 mod loot_export;
-#[allow(dead_code)]
 mod loot_rules;
 mod loot_table_view;
 mod loot_tables;
@@ -302,6 +300,9 @@ impl Modklin {
                 }
                 if changed_project || !watch {
                     self.configs.load_dump(project.source.clone());
+                    self.configs
+                        .loot
+                        .start(project.prism_game.as_ref().unwrap_or(&project.source));
                     self.configs
                         .tags
                         .start(project.prism_game.as_ref().unwrap_or(&project.source));

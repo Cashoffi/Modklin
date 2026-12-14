@@ -53,6 +53,13 @@ pub fn exporter(profile: &VersionProfile, manual: Option<Version>) -> &'static d
     }
 }
 type Js = Result<String, &'static str>;
+fn require_id(id: &str) -> Result<(), &'static str> {
+    if id.trim().trim_start_matches(['#', '@']).is_empty() {
+        Err("Missing ID")
+    } else {
+        Ok(())
+    }
+}
 fn quote(s: &str) -> String {
     let json = serde_json::to_string(s).unwrap();
     format!(
@@ -152,10 +159,14 @@ impl Version {
             LootTarget::Entity { ids, tag: t } | LootTarget::Block { ids, tag: t, .. } => {
                 let mut args = strings(ids);
                 if let Some(t) = t {
+                    require_id(t)?;
                     args.push(tag(t))
                 }
                 let name = if let LootTarget::Block { regex, .. } = target {
                     if let Some(re) = regex {
+                        if re.trim().is_empty() {
+                            return Err("Empty selector");
+                        }
                         args.push(format!("new RegExp({})", quote(re)))
                     }
                     if old {
@@ -178,6 +189,9 @@ impl Version {
             } => {
                 let mut args = strings(ids);
                 if let Some(re) = regex {
+                    if re.trim().is_empty() {
+                        return Err("Empty selector");
+                    }
                     args.push(format!("new RegExp({})", quote(re)))
                 }
                 if let Some(m) = mod_id {
@@ -233,6 +247,12 @@ impl Version {
     }
     fn filter(self, f: &ItemFilterSpec) -> Js {
         use ItemFilterSpec::*;
+        match f {
+            Id(id) | Tag(id) | Mod(id) | HasComponent(id) | HasEnchantment { id, .. } => {
+                require_id(id)?
+            }
+            _ => (),
+        }
         let old = self == Self::V2;
         Ok(match f {
             Any => if old {
@@ -275,6 +295,9 @@ impl Version {
     }
 
     fn condition(self, c: &LootConditionRule) -> Js {
+        if let LootCondition::DamageSourceTag { tag_id } = &c.condition {
+            require_id(tag_id)?;
+        }
         use LootCondition::*;
         let old = self == Self::V2;
         let mut standalone = false;
@@ -373,6 +396,12 @@ impl Version {
 
     fn entry(self, entry: &LootEntrySpec, weighted: bool) -> Js {
         use LootEntrySpec::*;
+        match entry {
+            Item { id, .. } | Tag { tag_id: id, .. } | TableReference { table_id: id } => {
+                require_id(id)?
+            }
+            Empty => (),
+        }
         let old = self == Self::V2;
         match entry {
             Item {
@@ -428,6 +457,9 @@ impl Version {
     }
     fn action(self, a: &LootActionRule, direct: bool, conditions: &str) -> Js {
         use LootActionRule::*;
+        if let RemoveTag { tag_id: id } | RemoveReference { table_id: id } = a {
+            require_id(id)?;
+        }
         let old = self == Self::V2;
         if direct && !conditions.is_empty() && !matches!(a, AddEntry(_) | AddWeightedPool { .. }) {
             return Err("DirectTable conditions require entries or pools");
@@ -560,6 +592,23 @@ mod tests {
                     }],
                 },
             ],
+        }
+    }
+    #[test]
+    fn incomplete_slots_do_not_export_empty_ids() {
+        let mut r = rule();
+        let mut e = item();
+        if let LootEntrySpec::Item { id, .. } = &mut e {
+            id.clear()
+        }
+        r.actions.push(AddEntry(e));
+        let project = LootPatchset { rules: vec![r] };
+        for out in [
+            LootJsV2Exporter.export(&project),
+            LootJsV3Exporter.export(&project),
+        ] {
+            assert!(out.script.is_empty());
+            assert_eq!(out.warnings[0].message, "Missing ID");
         }
     }
     #[test]

@@ -207,6 +207,7 @@ pub struct ConfigEditor {
     registry: RegistryView,
     recipe_view: recipe_view::RecipeView,
     pub tags: recipe_view::tag_view::TagView,
+    pub loot: recipe_view::loot_rules_view::LootView,
     recipe_visible: bool,
     recipe_registry_requested: bool,
     syncing_recipes: bool,
@@ -942,7 +943,7 @@ impl ConfigEditor {
             return;
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
-        if !self.recipe_visible && !self.tags.open {
+        if !self.recipe_visible && !self.tags.open && !self.loot.open {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
             ui.add_space(12.);
@@ -958,9 +959,15 @@ impl ConfigEditor {
             {
                 self.tags.open = true;
             }
+            if ui
+                .add(Button::new(t.loot.title).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.loot.open = true;
+            }
         }
 
-        if self.recipe_visible || self.tags.open {
+        if self.recipe_visible || self.tags.open || self.loot.open {
             if !ui.visuals().dark_mode {
                 *ui.visuals_mut() = crate::design::visuals(false);
                 crate::design::surface(ui);
@@ -1001,6 +1008,22 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
+            if self.loot.open {
+                self.loot.start(root);
+                if self.loot.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    &assets,
+                    mode,
+                ) {
+                    self.loot.open = false;
+                    self.recipe_registry_requested = false;
+                }
+                return;
+            }
             if self.tags.open {
                 self.tags.start(root);
                 if self.tags.show(
@@ -1131,6 +1154,148 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::{fs, time::Duration};
+    #[test]
+    fn loot_tools_in_both_languages() -> io::Result<()> {
+        use crate::loot_rules::*;
+        for language in [Language::Russian, Language::English] {
+            let tmp = tempfile::tempdir()?;
+            let game = tmp.path().join("minecraft");
+            fs::create_dir_all(game.join("mods"))?;
+            if language == Language::Russian {
+                let dump = game.join(".modklin/dump");
+                fs::create_dir_all(&dump)?;
+                fs::write(
+                    dump.join("registries.json"),
+                    r#"{"source":"integrated_server","entities":[{"id":"demo:mob","name":"Зомби","category":"monster"}],"entity_tags":{},"biomes":[],"biome_tags":{},"dimensions":[],"structures":[],"placed_features":[],"loot_tables":[],"advancements":[],"mob_effects":[],"enchantments":[]}"#,
+                )?;
+            }
+            fs::write(tmp.path().join("mmc-pack.json"), br#"{"components":[]}"#)?;
+            let project = crate::project::open(tmp.path().into())?;
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let t = language.text();
+            let l = &t.loot;
+            let mut editor = ConfigEditor::default();
+            let mut reg = crate::registry::Registry::default();
+            reg.entries.push(crate::registry::Entry {
+                kind: crate::registry::Kind::Item,
+                id: "demo:gem".into(),
+                source: "demo".into(),
+                tag_registry: None,
+                names: Default::default(),
+            });
+            reg.picker_order = std::array::from_fn(|_| vec![0]);
+            editor.registry.index = Some(reg);
+            let mut frame = |events| {
+                ctx.run(
+                    RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1650., 1350.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| editor.show_tools(ui, t, &project));
+                    },
+                )
+            };
+            fn pos(out: &FullOutput, label: &str) -> Option<Pos2> {
+                // After insertion the same ID is also rendered in a text field.
+                if label == "demo:gem" {
+                    return crate::item_picker::item_position(out, label);
+                }
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(x) if x.galley.text() == label => {
+                            Some(x.pos + x.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| crate::item_picker::item_position(out, label))
+            }
+            macro_rules! click {
+                ($label:expr) => {{
+                    let label = $label;
+                    let mut point = None;
+                    for _ in 0..50 {
+                        let out = frame(vec![]);
+                        point = pos(&out, label);
+                        if point.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let pos = point.unwrap_or_else(|| panic!("Missing {label}"));
+                    for pressed in [true, false] {
+                        frame(vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::default(),
+                            },
+                        ]);
+                    }
+                }};
+            }
+            frame(vec![]);
+            click!(l.title);
+            click!(l.new_rule);
+            click!(l.starters[0]);
+            click!(l.query);
+            if language == Language::Russian {
+                frame(vec![Event::Text("зом".into())]);
+                click!("Зомби  demo:mob");
+            } else {
+                frame(vec![Event::Text("demo:mob".into())]);
+                click!(l.add);
+            }
+            click!(l.add_condition);
+            click!(l.condition[2]);
+            click!(&format!("+ {}", l.action[1]));
+            click!(l.slot);
+            click!("demo:gem");
+            click!("demo:gem");
+            click!(l.empty);
+            click!("LootJS 2 (1.20.1)");
+            let out = frame(vec![]);
+            assert!(
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,Shape::Text(x) if x.galley.text().contains(t.loot_warning("LootJS 2 supports only item entries in this exporter"))))
+            );
+            click!("LootJS 3 (1.21+)");
+            click!(l.save);
+            let script = game.join("kubejs/server_scripts/modklin-loot.js");
+            for _ in 0..100 {
+                frame(vec![]);
+                if script.is_file() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let p = LootPatchset::load(&game)?;
+            assert_eq!(p.rules.len(), 1);
+            assert!(
+                matches!(&p.rules[0].actions[..],[
+                LootActionRule::AddWeightedPool{entries,..},
+                LootActionRule::AddEntry(LootEntrySpec::Item{id,..})
+            ] if id=="demo:gem" && entries.len()==2),
+                "{p:?}"
+            );
+            let js = fs::read_to_string(script)?;
+            assert!(
+                js.contains("addEntityModifier('demo:mob').killedByPlayer().pool("),
+                "{js}"
+            );
+            assert!(
+                js.contains("LootEntry.of('demo:gem')") && js.contains("LootEntry.empty()"),
+                "{js}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn archive_picker_shows_full_name_beside_a_narrow_panel() -> io::Result<()> {
