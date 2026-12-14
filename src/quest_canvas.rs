@@ -7,14 +7,116 @@ enum Hit {
     Image(usize),
     Resize(usize),
 }
+
+// Index within the current chapter, so even legacy images without IDs are distinct.
+// Insertion appends, removal and chapter switches reset all sets.
+#[derive(Default)]
+struct Selection {
+    selected_quests: HashSet<usize>,
+    selected_links: HashSet<usize>,
+    selected_images: HashSet<usize>,
+}
+impl Selection {
+    fn len(&self) -> usize {
+        self.selected_quests.len() + self.selected_links.len() + self.selected_images.len()
+    }
+    fn contains(&self, h: Hit) -> bool {
+        match h {
+            Hit::Quest(i) => self.selected_quests.contains(&i),
+            Hit::Link(i) => self.selected_links.contains(&i),
+            Hit::Image(i) | Hit::Resize(i) => self.selected_images.contains(&i),
+        }
+    }
+    fn select(&mut self, h: Hit, toggle: bool) {
+        let (set, key) = match h {
+            Hit::Quest(i) => (&mut self.selected_quests, i),
+            Hit::Link(i) => (&mut self.selected_links, i),
+            Hit::Image(i) | Hit::Resize(i) => (&mut self.selected_images, i),
+        };
+        if !toggle || !set.remove(&key) {
+            set.insert(key);
+        }
+    }
+    fn members(&self, c: &Chapter) -> Vec<(Hit, [f64; 2])> {
+        c.quests
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (Hit::Quest(i), [q.x, q.y]))
+            .chain(
+                c.quest_links
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| (Hit::Link(i), [q.x, q.y])),
+            )
+            .chain(
+                c.images
+                    .iter()
+                    .enumerate()
+                    .map(|(i, q)| (Hit::Image(i), [q.x, q.y])),
+            )
+            .filter(|(h, _)| self.contains(*h))
+            .collect()
+    }
+    fn align(&self, c: &mut Chapter, axis: usize) {
+        let nodes = self.members(c);
+        let value = nodes.iter().map(|(_, xy)| xy[axis]).sum::<f64>() / nodes.len().max(1) as f64;
+        for (h, mut xy) in nodes {
+            xy[axis] = value;
+            place(c, h, xy)
+        }
+    }
+    fn delete(&mut self, c: &mut Chapter) {
+        fn remove<T>(items: &mut Vec<T>, selected: &HashSet<usize>) {
+            let mut index = 0;
+            items.retain(|_| {
+                let keep = !selected.contains(&index);
+                index += 1;
+                keep
+            });
+        }
+        remove(&mut c.quests, &self.selected_quests);
+        remove(&mut c.quest_links, &self.selected_links);
+        remove(&mut c.images, &self.selected_images);
+        *self = Self::default()
+    }
+}
+fn place(c: &mut Chapter, h: Hit, [x, y]: [f64; 2]) {
+    match h {
+        Hit::Quest(i) => {
+            c.quests[i].x = x;
+            c.quests[i].y = y
+        }
+        Hit::Link(i) => {
+            c.quest_links[i].x = x;
+            c.quest_links[i].y = y
+        }
+        Hit::Image(i) if !c.images[i].position_locked => {
+            c.images[i].x = x;
+            c.images[i].y = y
+        }
+        _ => {}
+    }
+}
+enum Gesture {
+    Box(Pos2, bool),
+    Move {
+        origin: Pos2,
+        anchor: [f64; 2],
+        nodes: Vec<(Hit, [f64; 2])>,
+    },
+    Resize(usize, Pos2, [f64; 2]),
+    Pan(Pos2, Vec2),
+}
 pub(super) struct Camera {
     pub pan: Vec2,
     pub zoom: f32,
     pub snap: usize,
     pub linking: bool,
     pub parent: Option<String>,
-    pub selected: String,
-    drag: Option<(Hit, Pos2, [f64; 2])>,
+    selection: Selection,
+    drag: Option<Gesture>,
+    secondary: Option<(Pos2, Vec2)>,
+    suppress_menu: bool,
     menu: Option<(Option<Hit>, [f64; 2])>,
 }
 impl Default for Camera {
@@ -25,13 +127,26 @@ impl Default for Camera {
             snap: 0,
             linking: false,
             parent: None,
-            selected: String::new(),
+            selection: Selection::default(),
+            secondary: None,
+            suppress_menu: false,
             drag: None,
             menu: None,
         }
     }
 }
 impl Camera {
+    pub(super) fn clear(&mut self) {
+        self.selection = Selection::default()
+    }
+    pub(super) fn select_image(&mut self, index: usize) {
+        self.clear();
+        self.selection.selected_images.insert(index);
+    }
+    #[cfg(test)]
+    pub(super) fn count(&self) -> usize {
+        self.selection.len()
+    }
     fn scale(&self) -> f32 {
         64. * self.zoom
     }
@@ -56,21 +171,6 @@ impl Camera {
         let [dx, dy] = self.world(delta);
         let (x, y) = (self.round(start[0] + dx), self.round(start[1] + dy));
         match hit {
-            Hit::Quest(i) => {
-                c.quests[i].x = x;
-                c.quests[i].y = y
-            }
-            Hit::Link(i) => {
-                c.quest_links[i].x = x;
-                c.quest_links[i].y = y
-            }
-            Hit::Image(i) => {
-                let im = &mut c.images[i];
-                if !im.position_locked {
-                    im.x = x;
-                    im.y = y
-                }
-            }
             Hit::Resize(i) => {
                 let im = &mut c.images[i];
                 if im.position_locked {
@@ -86,6 +186,7 @@ impl Camera {
                     self.round(start[1] + dy * factor).max(0.1)
                 }
             }
+            _ => place(c, hit, [x, y]),
         }
     }
 }
@@ -204,7 +305,8 @@ impl Editor {
             x += 1.
         }
         let id = res.id();
-        self.camera.selected = id.clone();
+        self.camera.clear();
+        self.camera.selection.selected_quests.insert(c.quests.len());
         c.quests.push(Quest {
             id,
             x,
@@ -212,34 +314,96 @@ impl Editor {
             ..Default::default()
         });
     }
-    fn duplicate(&mut self, doc: &mut FtbQuests, res: &mut Resources, i: usize) {
+
+    fn duplicate(&mut self, doc: &mut FtbQuests, res: &mut Resources) {
         let c = doc.chapters.get_mut(&self.chapter).unwrap();
-        let mut q = c.quests[i].clone();
-        q.x += 1.;
-        q.y += 1.;
+        let sel = &mut self.camera.selection;
+        let mut quests: Vec<_> = c
+            .quests
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| sel.selected_quests.contains(i))
+            .map(|(_, q)| q.clone())
+            .collect();
+        let mut links: Vec<_> = c
+            .quest_links
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| sel.selected_links.contains(i))
+            .map(|(_, q)| q.clone())
+            .collect();
+        let mut images: Vec<_> = c
+            .images
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| sel.selected_images.contains(i))
+            .map(|(_, q)| q.clone())
+            .collect();
+        sel.selected_quests = (c.quests.len()..c.quests.len() + quests.len()).collect();
+        sel.selected_links = (c.quest_links.len()..c.quest_links.len() + links.len()).collect();
+        sel.selected_images = (c.images.len()..c.images.len() + images.len()).collect();
+        let mut copies = HashMap::new();
         let mut renew = |kind: &str, id: &mut String| {
-            let old = format!("{kind}.{id}.");
-            *id = res.id();
-            for fields in doc.lang.values_mut() {
-                let copies: Vec<_> = fields
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        k.strip_prefix(&old)
-                            .map(|key| (format!("{kind}.{id}.{key}"), v.clone()))
-                    })
-                    .collect();
-                fields.extend(copies);
+            let new = res.id();
+            copies.insert(format!("{kind}.{id}"), format!("{kind}.{new}"));
+            std::mem::replace(id, new)
+        };
+        let mut remap = HashMap::new();
+        for q in &mut quests {
+            let old = renew("quest", &mut q.id);
+            if !old.is_empty() {
+                remap.insert(old, q.id.clone());
+            }
+            q.x += 1.;
+            q.y += 1.;
+            for t in &mut q.tasks {
+                renew("task", &mut t.id);
+            }
+            for r in &mut q.rewards {
+                renew("reward", &mut r.id);
+            }
+        }
+        let redirect = |id: &mut String| {
+            if let Some(new) = remap.get(id) {
+                id.clone_from(new)
             }
         };
-        renew("quest", &mut q.id);
-        for t in &mut q.tasks {
-            renew("task", &mut t.id)
+        for q in &mut quests {
+            for id in &mut q.dependencies {
+                redirect(id)
+            }
         }
-        for r in &mut q.rewards {
-            renew("reward", &mut r.id)
+        for a in &mut links {
+            renew("quest_link", &mut a.id);
+            a.x += 1.;
+            a.y += 1.;
+            redirect(&mut a.linked_quest);
         }
-        self.camera.selected = q.id.clone();
-        c.quests.push(q);
+        for im in &mut images {
+            renew("image", &mut im.id);
+            im.x += 1.;
+            im.y += 1.;
+            redirect(&mut im.dependency);
+            if let Some(V::String(action)) = &mut im.click_action
+                && let Some(id) = action.strip_prefix("open_quest:")
+                && let Some(new) = remap.get(id)
+            {
+                *action = format!("open_quest:{new}")
+            }
+        }
+        for fields in doc.lang.values_mut() {
+            let translated: Vec<_> = fields
+                .iter()
+                .filter_map(|(k, v)| {
+                    let (prefix, field) = k.rsplit_once('.')?;
+                    Some((format!("{}.{field}", copies.get(prefix)?), v.clone()))
+                })
+                .collect();
+            fields.extend(translated);
+        }
+        c.quests.extend(quests);
+        c.quest_links.extend(links);
+        c.images.extend(images);
     }
     pub(super) fn canvas(&mut self, ui: &mut Ui, doc: &mut FtbQuests, res: &mut Resources) {
         let l = res.l;
@@ -281,6 +445,7 @@ impl Editor {
             y += step
         }
         let mut hit = None;
+        let mut targets = Vec::new();
         let mut hover = String::new();
         let mut order: Vec<_> = (0..c.images.len()).collect();
         order.sort_by_key(|i| c.images[*i].order);
@@ -326,7 +491,8 @@ impl Editor {
             if r.contains(center + rot.inverse() * (hit_point - center)) {
                 hit = Some(Hit::Image(i))
             }
-            if self.camera.selected == im.id {
+            targets.push((Hit::Image(i), Rect::from_points(&pts)));
+            if self.camera.selection.selected_images.contains(&i) {
                 p.add(Shape::closed_line(pts.to_vec(), Stroke::new(2_f32, ACCENT)));
                 if !im.position_locked {
                     let handle = Rect::from_center_size(pts[2], Vec2::splat(13.));
@@ -340,14 +506,16 @@ impl Editor {
         let positions: HashMap<_, _> = c
             .quests
             .iter()
-            .map(|q| (q.id.as_str(), pos(q.x, q.y)))
+            .enumerate()
+            .map(|(i, q)| (q.id.as_str(), (pos(q.x, q.y), Hit::Quest(i))))
             .chain(
                 c.quest_links
                     .iter()
-                    .map(|a| (a.linked_quest.as_str(), pos(a.x, a.y))),
+                    .enumerate()
+                    .map(|(i, a)| (a.linked_quest.as_str(), (pos(a.x, a.y), Hit::Link(i)))),
             )
             .collect();
-        for q in &c.quests {
+        for (i, q) in c.quests.iter().enumerate() {
             if q.hide_dependency_lines
                 .or(c.default_hide_dependency_lines)
                 .or(doc.data.default_hide_dependency_lines)
@@ -357,8 +525,9 @@ impl Editor {
             }
             let end = pos(q.x, q.y);
             for id in &q.dependencies {
-                if let Some(start) = positions.get(id.as_str()) {
-                    let active = self.camera.selected == q.id || self.camera.selected == *id;
+                if let Some((start, node)) = positions.get(id.as_str()) {
+                    let active = self.camera.selection.contains(Hit::Quest(i))
+                        || self.camera.selection.contains(*node);
                     let color = if active {
                         Color32::from_rgb(155, 164, 255)
                     } else {
@@ -409,7 +578,7 @@ impl Editor {
                 )
             }))
         {
-            let r = Rect::from_center_size(at, Vec2::splat((size as f32 * s * 0.76).max(8.)));
+            let r = Rect::from_center_size(at, Vec2::splat((size as f32 * s * 0.75).max(8.)));
             if !r.intersects(rect) {
                 continue;
             }
@@ -426,8 +595,41 @@ impl Editor {
                 &p,
                 r,
                 name,
-                self.camera.selected == *id || self.camera.parent.as_ref() == Some(id),
+                self.camera.selection.contains(h) || self.camera.parent.as_ref() == Some(id),
             );
+            targets.push((h, r));
+            let active = self.camera.selection.contains(h);
+            if active {
+                p.rect_stroke(
+                    r.expand(3.),
+                    7,
+                    Stroke::new(2_f32, ACCENT),
+                    StrokeKind::Outside,
+                );
+            }
+            if self.camera.zoom >= 0.75
+                && let Some(q) = q
+            {
+                let title = label(&doc.lang, &self.locale, "quest", &q.id, &q.title);
+                if title != q.id {
+                    let mut job = text::LayoutJob::simple_singleline(
+                        title.replace('\n', " "),
+                        FontId::proportional(11.),
+                        if active {
+                            Color32::WHITE
+                        } else {
+                            Color32::LIGHT_GRAY
+                        },
+                    );
+                    job.wrap.max_width = (s - 4.).clamp(44., 145.);
+                    job.wrap.max_rows = 1;
+                    job.wrap.break_anywhere = true;
+                    let galley = p.layout_job(job);
+                    let at = r.center_bottom() + vec2(-galley.size().x / 2., 5.);
+                    p.rect_filled(Rect::from_min_size(at, galley.size()).expand(1.), 3, CARD);
+                    p.galley(at, galley, Color32::WHITE);
+                }
+            }
             let icon = r.shrink(r.width() * 0.22);
             if let Some(q) = q {
                 if q.icon.is_none()
@@ -455,79 +657,186 @@ impl Editor {
         if !hover.is_empty() {
             response.clone().on_hover_text(hover);
         }
+
         let c = doc.chapters.get_mut(&self.chapter).unwrap();
+        let cam = &mut self.camera;
+        let shift = ui.input(|i| i.modifiers.shift);
+        let pointer = ui.input(|i| i.pointer.latest_pos()).unwrap_or(point);
+        if response.hovered() && ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary)) {
+            cam.secondary = Some((pointer, cam.pan));
+            cam.suppress_menu = false;
+        }
+        if let Some((press, pan)) = cam.secondary {
+            let delta = pointer - press;
+            if delta.length() > 4. || cam.suppress_menu {
+                cam.suppress_menu = true;
+                cam.pan = pan + delta
+            }
+            if !ui.input(|i| i.pointer.secondary_down()) {
+                cam.secondary = None
+            }
+        }
+        if response.dragged_by(PointerButton::Middle) {
+            cam.pan += response.drag_delta()
+        }
         if response.drag_started_by(PointerButton::Primary) {
-            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(point);
-            let start = match hit {
-                Some(Hit::Quest(i)) => {
-                    let q = &c.quests[i];
-                    Some(([q.x, q.y], &q.id))
+            let press = hit_point;
+            cam.drag = Some(if ui.input(|i| i.key_down(Key::Space)) {
+                Gesture::Pan(press, cam.pan)
+            } else if let Some(Hit::Resize(i)) = hit {
+                let im = &c.images[i];
+                Gesture::Resize(i, press, [im.width, im.height])
+            } else if let Some(h) = hit {
+                if !cam.selection.contains(h) {
+                    if !shift {
+                        cam.clear()
+                    }
+                    cam.selection.select(h, false)
                 }
-                Some(Hit::Link(i)) => {
-                    let q = &c.quest_links[i];
-                    Some(([q.x, q.y], &q.id))
+                let nodes = cam.selection.members(c);
+                let anchor = nodes.iter().find(|(k, _)| *k == h).unwrap().1;
+                Gesture::Move {
+                    origin: press,
+                    anchor,
+                    nodes,
                 }
-                Some(Hit::Image(i)) => {
-                    let q = &c.images[i];
-                    Some(([q.x, q.y], &q.id))
-                }
-                Some(Hit::Resize(i)) => {
-                    let q = &c.images[i];
-                    Some(([q.width, q.height], &q.id))
-                }
-                None => None,
-            };
-            if let Some((xy, id)) = start {
-                self.camera.selected = id.clone();
-                self.camera.drag = Some((hit.unwrap(), origin, xy))
-            }
+            } else {
+                Gesture::Box(press, shift)
+            });
         }
-        if response.dragged_by(PointerButton::Middle)
-            || response.dragged_by(PointerButton::Secondary)
-        {
-            self.camera.pan += response.drag_delta()
-        }
-        if let Some((h, origin, start)) = self.camera.drag {
-            if response.dragged_by(PointerButton::Primary) {
-                self.camera
-                    .move_node(c, h, start, point - origin, ui.input(|i| i.modifiers.shift))
-            }
-            if !ui.input(|i| i.pointer.primary_down()) {
-                self.camera.drag = None
-            }
-        }
-        if response.clicked() {
-            match hit {
-                Some(Hit::Quest(i)) => {
-                    let q = &mut c.quests[i];
-                    self.camera.selected = q.id.clone();
-                    if self.camera.linking {
-                        if let Some(id) = self.camera.parent.take() {
-                            toggle(q, &id)
-                        } else {
-                            self.camera.parent = Some(q.id.clone())
+        let released = !ui.input(|i| i.pointer.primary_down());
+        if let Some(gesture) = &cam.drag {
+            match gesture {
+                Gesture::Pan(start, pan) => cam.pan = *pan + (pointer - *start),
+                Gesture::Box(start, additive) => {
+                    let region = Rect::from_two_pos(*start, rect.clamp(pointer));
+                    p.rect(
+                        region,
+                        2,
+                        Color32::from_rgba_unmultiplied(99, 102, 241, 38),
+                        Stroke::new(1.5_f32, ACCENT),
+                        StrokeKind::Inside,
+                    );
+                    if released {
+                        if !additive {
+                            cam.selection = Selection::default()
                         }
-                    } else if response.double_clicked() {
-                        self.edit(Dialog::Quest(q.id.clone()))
+                        for (h, bounds) in targets {
+                            if region.intersects(bounds) {
+                                cam.selection.select(h, false)
+                            }
+                        }
                     }
                 }
-                Some(Hit::Link(i)) => self.camera.selected = c.quest_links[i].id.clone(),
-                Some(Hit::Image(i)) => {
-                    self.camera.selected = c.images[i].id.clone();
-                    self.edit(Dialog::Image(c.images[i].id.clone()))
+                Gesture::Resize(i, start, size) => {
+                    cam.move_node(c, Hit::Resize(*i), *size, pointer - *start, shift)
                 }
-                _ => self.camera.selected.clear(),
+                Gesture::Move {
+                    origin,
+                    anchor,
+                    nodes,
+                } => {
+                    let [dx, dy] = cam.world(pointer - *origin);
+                    let dx = cam.round(anchor[0] + dx) - anchor[0];
+                    let dy = cam.round(anchor[1] + dy) - anchor[1];
+                    for &(h, [x, y]) in nodes {
+                        place(c, h, [x + dx, y + dy])
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+            if released {
+                cam.drag = None
             }
         }
-        if response.secondary_clicked() {
-            self.camera.menu = Some((hit, self.camera.world(point - origin)))
+        if response.clicked() && !ui.input(|i| i.key_down(Key::Space)) {
+            if !shift {
+                cam.clear()
+            }
+            if let Some(h) = hit {
+                cam.selection.select(h, shift)
+            }
+            if !shift {
+                match hit {
+                    Some(Hit::Quest(i)) => {
+                        let q = &mut c.quests[i];
+                        if cam.linking {
+                            if let Some(id) = cam.parent.take() {
+                                toggle(q, &id)
+                            } else {
+                                cam.parent = Some(q.id.clone())
+                            }
+                        } else if response.double_clicked() {
+                            self.edit(Dialog::Quest(q.id.clone()))
+                        }
+                    }
+                    Some(Hit::Image(i)) => self.edit(Dialog::Image(c.images[i].id.clone())),
+                    _ => {}
+                }
+            }
         }
-        let mut duplicate = None;
+        let cam = &mut self.camera;
+        if self.dialog == Dialog::None
+            && ui.is_enabled()
+            && !ui.ctx().wants_keyboard_input()
+            && !response.context_menu_opened()
+        {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                cam.clear();
+                cam.drag = None;
+                cam.parent = None;
+                cam.linking = false
+            }
+            if cam.drag.is_none() {
+                if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::A)) {
+                    cam.selection.selected_quests = (0..c.quests.len()).collect();
+                    cam.selection.selected_links = (0..c.quest_links.len()).collect();
+                    cam.selection.selected_images = (0..c.images.len()).collect();
+                }
+                if ui.input(|i| i.key_pressed(Key::Delete)) {
+                    cam.selection.delete(c);
+                    cam.parent = None;
+                }
+            }
+        }
+        if response.secondary_clicked() && !cam.suppress_menu {
+            if let Some(h) = hit
+                && !cam.selection.contains(h)
+            {
+                cam.clear();
+                cam.selection.select(h, false)
+            }
+            cam.menu = Some((hit, cam.world(point - origin)));
+        }
+        if cam.suppress_menu {
+            return;
+        }
+        let mut duplicate = false;
         let mut create = None;
         response.context_menu(|ui| {
             let Some((hit, at)) = self.camera.menu else {
                 return;
             };
+            if hit.is_some() && self.camera.selection.len() > 1 {
+                let sel = &mut self.camera.selection;
+                if ui.button(l.align_y).clicked() {
+                    sel.align(c, 1);
+                    ui.close()
+                }
+                if ui.button(l.align_x).clicked() {
+                    sel.align(c, 0);
+                    ui.close()
+                }
+                if ui.button(l.duplicate_group).clicked() {
+                    duplicate = true;
+                    ui.close()
+                }
+                if ui.button(l.delete_group).clicked() {
+                    sel.delete(c);
+                    ui.close()
+                }
+                return;
+            }
             match hit {
                 None => {
                     if add(ui, l.here) {
@@ -558,17 +867,17 @@ impl Editor {
                         ui.close()
                     }
                     if ui.button(l.copy).clicked() {
-                        duplicate = Some(i);
+                        duplicate = true;
                         ui.close()
                     }
                     if ui.button(l.remove).clicked() {
-                        c.quests.remove(i);
+                        self.camera.selection.delete(c);
                         ui.close()
                     }
                 }
                 Some(Hit::Link(i)) if i < c.quest_links.len() => {
                     if ui.button(l.remove).clicked() {
-                        c.quest_links.remove(i);
+                        self.camera.selection.delete(c);
                         ui.close()
                     }
                 }
@@ -598,15 +907,15 @@ impl Editor {
                         ui.close()
                     }
                     if ui.button(l.remove).clicked() {
-                        c.images.remove(i);
+                        self.camera.selection.delete(c);
                         ui.close()
                     }
                 }
                 _ => {}
             }
         });
-        if let Some(i) = duplicate {
-            self.duplicate(doc, res, i)
+        if duplicate {
+            self.duplicate(doc, res)
         }
         if let Some(at) = create {
             self.new_quest(doc, res, at)
@@ -640,4 +949,24 @@ fn snapped_movement_and_resize() {
     assert_eq!(q.dependencies, vec!["p"]);
     toggle(q, "p");
     assert!(q.dependencies.is_empty());
+}
+#[test]
+fn legacy_selection_is_local_and_preserves_offsets() {
+    let mut c = Chapter::default();
+    c.images = vec![QuestImage::default(), QuestImage::default()];
+    c.quests.push(Quest {
+        x: 2.,
+        y: 4.,
+        ..Default::default()
+    });
+    let mut selection = Selection::default();
+    selection.select(Hit::Image(1), false);
+    selection.select(Hit::Quest(0), false);
+    selection.align(&mut c, 0);
+    selection.align(&mut c, 1);
+    assert_eq!((c.images[1].x, c.images[1].y), (1., 2.));
+    assert_eq!((c.images[0].x, c.images[0].y), (0., 0.));
+    selection.delete(&mut c);
+    assert_eq!(c.images.len(), 1);
+    assert!(c.quests.is_empty());
 }

@@ -153,6 +153,9 @@ struct Editor {
     png: Option<Target>,
     camera: canvas::Camera,
     properties: bool,
+    tile: Option<forms::Tile>,
+    #[cfg(test)]
+    layout: Option<forms::TestLayout>,
     preview: usize,
     page: usize,
     aspect: bool,
@@ -215,6 +218,7 @@ impl Editor {
     }
     fn slot(&mut self, ui: &mut Ui, res: &mut Resources, target: Target, icon: Option<&QuestIcon>) {
         let (r, response) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, res.l.item));
         let active = response.hovered() || self.target.as_ref() == Some(&target);
         ui.painter().rect(
             r,
@@ -231,6 +235,7 @@ impl Editor {
     }
     fn edit(&mut self, d: Dialog) {
         self.dialog = d;
+        self.tile = None;
         self.properties = false;
         self.page = 0;
         self.target = None;
@@ -294,7 +299,7 @@ impl Editor {
             Target::Insert([x, y]) => {
                 let id = snbt::new_id(&mut ids);
                 c.images.push(QuestImage {
-                    id: id.clone(),
+                    id,
                     image: path,
                     x,
                     y,
@@ -302,7 +307,7 @@ impl Editor {
                     height: 3.,
                     ..Default::default()
                 });
-                self.camera.selected = id;
+                self.camera.select_image(c.images.len() - 1);
             }
             Target::Picture(id) => {
                 if let Some(i) = c.images.iter_mut().find(|i| i.id == id) {
@@ -555,7 +560,9 @@ impl QuestView {
             }
         }
         let mut save = false;
+        ui.add_space(5.);
         ui.horizontal_wrapped(|ui| {
+            ui.add_space(6.);
             if !e.tables && doc.chapters.contains_key(&e.chapter) {
                 e.tools(ui, doc, &mut res)
             }
@@ -615,7 +622,7 @@ impl QuestView {
                 .clicked();
         });
         ui.add_space(5.);
-        let area = ui.available_rect_before_wrap();
+        let area = ui.available_rect_before_wrap().shrink2(vec2(5., 2.));
         let left = area.with_max_x(area.left() + 248.);
         let right = e.picker.then(|| area.with_min_x(area.right() - 330.));
         let center = area
@@ -973,9 +980,13 @@ mod tests {
     }
     impl Screen {
         fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+            self.input(events, Modifiers::NONE)
+        }
+        fn input(&mut self, events: Vec<Event>, modifiers: Modifiers) -> FullOutput {
             let size = self.size;
             self.ctx.run(
                 RawInput {
+                    modifiers,
                     events,
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                     ..Default::default()
@@ -1022,6 +1033,32 @@ mod tests {
                 },
             )
         }
+
+        fn drag(&mut self, start: Pos2, end: Pos2) {
+            self.frame(vec![Event::PointerMoved(start)]);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![button(start, true)]);
+            self.frame(vec![Event::PointerMoved(start.lerp(end, 0.5))]);
+            self.frame(vec![Event::PointerMoved(end)]);
+            self.frame(vec![button(end, false)]);
+            self.frame(vec![]);
+        }
+        fn key(&mut self, key: Key) {
+            for pressed in [true, false] {
+                self.frame(vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
         fn click_at(&mut self, pos: Pos2) {
             self.frame(vec![Event::PointerMoved(pos)]);
             for pressed in [true, false] {
@@ -1036,7 +1073,7 @@ mod tests {
         fn click(&mut self, name: &str) {
             for _ in 0..50 {
                 let out = self.frame(vec![]);
-                if let Some(p) = out.shapes.iter().find_map(|s| match &s.shape {
+                if let Some(p) = out.shapes.iter().rev().find_map(|s| match &s.shape {
                     Shape::Text(x)
                         if x.galley.text() == name
                             && s.clip_rect.contains(x.pos + x.galley.size() * 0.5) =>
@@ -1054,6 +1091,88 @@ mod tests {
         }
         fn add(&mut self, name: &str) {
             self.click(&format!("+ {name}"))
+        }
+        fn mixed_selection(&mut self, chapter: &str) {
+            let l = self.t.quests();
+            let c = self
+                .view
+                .doc
+                .as_mut()
+                .unwrap()
+                .chapters
+                .get_mut(chapter)
+                .unwrap();
+            c.quest_links.push(QuestLink {
+                id: "00000000000000BA".into(),
+                linked_quest: c.quests[0].id.clone(),
+                x: -1.,
+                ..Default::default()
+            });
+            c.images[0].dependency = c.quests[1].id.clone();
+            self.frame(vec![]);
+            self.frame(vec![]);
+            let center = self.view.rects.unwrap().1.center();
+            self.drag(center - vec2(102., 38.), center + vec2(104., 98.));
+            assert_eq!(self.view.editor.camera.count(), 4);
+            for expected in [3, 4] {
+                self.frame(vec![Event::PointerMoved(center)]);
+                for pressed in [true, false] {
+                    self.input(
+                        vec![Event::PointerButton {
+                            pos: center,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::SHIFT,
+                        }],
+                        Modifiers::SHIFT,
+                    );
+                }
+                assert_eq!(self.view.editor.camera.count(), expected);
+            }
+            self.key(Key::Escape);
+            assert_eq!(self.view.editor.camera.count(), 0);
+            for pressed in [true, false] {
+                self.input(
+                    vec![Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::CTRL,
+                    }],
+                    Modifiers::CTRL,
+                );
+            }
+            assert_eq!(self.view.editor.camera.count(), 4);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton {
+                    pos: center,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+            self.click(l.duplicate_group);
+            let doc = self.view.doc.as_ref().unwrap();
+            let c = &doc.chapters[chapter];
+            assert_eq!(
+                (c.quests.len(), c.quest_links.len(), c.images.len()),
+                (4, 2, 2)
+            );
+            let copy = &c.quests[2];
+            assert_eq!(c.quests[3].dependencies, vec![copy.id.clone()]);
+            assert_eq!(c.quest_links[1].linked_quest, copy.id);
+            assert_eq!(c.images[1].dependency, c.quests[3].id);
+            assert_ne!(copy.tasks[0].id, c.quests[0].tasks[0].id);
+            assert!(forms::description(copy, &doc.lang, "en_us", doc.profile).contains("Hello"));
+            assert!(doc.validate().is_empty());
+            self.frame(vec![]);
+            self.key(Key::Delete);
+            let c = &self.view.doc.as_ref().unwrap().chapters[chapter];
+            assert_eq!(
+                (c.quests.len(), c.quest_links.len(), c.images.len()),
+                (2, 1, 1)
+            );
         }
     }
     #[test]
@@ -1098,6 +1217,26 @@ mod tests {
                 assert!(!game.join("config").exists());
                 s.add(l.quest);
                 s.add(l.quest);
+
+                s.frame(vec![]);
+                let center = s.view.rects.unwrap().1.center();
+                s.drag(center - vec2(40., 40.), center + vec2(99., 42.));
+                assert_eq!(s.view.editor.camera.count(), 2);
+                s.drag(center, center + vec2(33., 65.));
+                let chapter = s.view.editor.chapter.clone();
+                let c = &s.view.doc.as_ref().unwrap().chapters[&chapter];
+                assert_eq!(
+                    c.quests.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>(),
+                    vec![(0.5, 1.), (1.5, 1.)]
+                );
+                s.key(Key::Delete);
+                assert!(
+                    s.view.doc.as_ref().unwrap().chapters[&chapter]
+                        .quests
+                        .is_empty()
+                );
+                s.add(l.quest);
+                s.add(l.quest);
                 s.click(l.connect);
                 s.frame(vec![]);
                 let center = s.view.rects.unwrap().1.center();
@@ -1119,9 +1258,24 @@ mod tests {
                 assert_eq!(s.view.editor.dialog, Dialog::Quest(key.clone()));
                 s.frame(vec![]);
                 s.frame(vec![]);
-                s.add(l.reward);
+                let layout = s.view.editor.layout.as_ref().unwrap();
+                assert!(
+                    layout.bounds.width() > 640. && layout.bounds.width() < 760.,
+                    "{:?}",
+                    layout.bounds
+                );
+                assert_eq!(layout.description.width(), layout.bounds.width());
+                assert!(
+                    (0.44..0.51).contains(&(layout.description.height() / layout.bounds.height()))
+                );
+                assert!(
+                    layout.add_task.x < layout.bounds.center().x
+                        && layout.add_reward.x > layout.bounds.center().x
+                );
+                s.click_at(layout.add_reward);
                 s.click(l.item);
-                s.add(l.task);
+                s.frame(vec![]);
+                s.click_at(s.view.editor.layout.as_ref().unwrap().add_task);
                 s.click(l.item);
                 let doc = s.view.doc.as_mut().unwrap();
                 let q = &mut doc.chapters.get_mut(&chapter).unwrap().quests[0];
@@ -1130,8 +1284,20 @@ mod tests {
                 let task = q.tasks[0].id.clone();
                 let reward = q.rewards[0].id.clone();
                 for (id, item) in [(task, "minecraft:apple"), (reward, "minecraft:stick")] {
-                    s.view.editor.target = Some(Target::Item(id));
-                    s.view.editor.picker = true;
+                    s.frame(vec![]);
+                    s.frame(vec![]);
+                    let layout = s.view.editor.layout.as_ref().unwrap();
+                    let (tile, pos) = if item == "minecraft:apple" {
+                        (forms::Tile::Task(0), layout.first_task.unwrap())
+                    } else {
+                        (forms::Tile::Reward(0), layout.first_reward.unwrap())
+                    };
+                    s.click_at(pos);
+                    assert_eq!(s.view.editor.tile, Some(tile));
+                    let out = s.frame(vec![]);
+                    let slot = crate::item_picker::item_position(&out, l.item).unwrap();
+                    s.click_at(slot);
+                    assert_eq!(s.view.editor.target, Some(Target::Item(id)));
                     s.frame(vec![]);
                     assert!(s.view.rects.unwrap().2.is_some());
                     let output = s.frame(vec![]);
@@ -1168,6 +1334,7 @@ mod tests {
                     path.clone(),
                 );
                 assert!(texture(game, &path).is_some());
+                s.mixed_selection(&chapter);
                 s.frame(vec![]);
                 s.click(l.tables);
                 s.add(l.table);

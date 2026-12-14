@@ -1,4 +1,121 @@
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Tile {
+    Task(usize),
+    Reward(usize),
+}
+#[cfg(test)]
+pub(super) struct TestLayout {
+    pub bounds: Rect,
+    pub add_task: Pos2,
+    pub add_reward: Pos2,
+    pub description: Rect,
+    pub first_task: Option<Pos2>,
+    pub first_reward: Option<Pos2>,
+}
+fn reward_types(l: &L) -> [(RewardKind, &str); 11] {
+    use RewardKind::*;
+    [
+        (Item, l.item),
+        (Xp, l.xp),
+        (XpLevels, l.levels),
+        (Choice, l.choice),
+        (Random, l.random),
+        (Loot, l.drop),
+        (AllTable, l.all),
+        (Command, l.command),
+        (Advancement, l.advancement),
+        (Gamestage, "GameStage"),
+        (Toast, l.toast),
+    ]
+}
+fn tile(
+    ui: &mut Ui,
+    res: &mut Resources,
+    selected: bool,
+    item: Option<&QuestItemStack>,
+    name: &str,
+    count: Option<i64>,
+    paint: fn(&Painter, Rect, Color32),
+) -> Response {
+    let (r, response) = ui.allocate_exact_size(Vec2::splat(42.), Sense::click());
+    let p = ui.painter();
+    p.rect(
+        r,
+        6,
+        if selected {
+            Color32::from_rgb(46, 45, 79)
+        } else {
+            Color32::from_rgb(18, 21, 29)
+        },
+        Stroke::new(
+            if selected { 2_f32 } else { 1. },
+            if selected || response.hovered() {
+                ACCENT
+            } else {
+                LINE
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    if let Some(item) = item {
+        res.item(p, r.shrink(5.), &item.id)
+    } else {
+        paint(
+            p,
+            r.shrink(10.),
+            if selected {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(179, 185, 217)
+            },
+        )
+    }
+    if let Some(n) = count {
+        let label = if n > 9999 {
+            format!("{}k", n / 1000)
+        } else {
+            n.to_string()
+        };
+        let galley = p.layout_no_wrap(label, FontId::proportional(11.), Color32::WHITE);
+        let at = r.right_bottom() - galley.size() - vec2(4., 2.);
+        p.rect_filled(
+            Rect::from_min_size(at, galley.size()).expand(1.),
+            3,
+            Color32::from_black_alpha(205),
+        );
+        p.galley(at, galley, Color32::WHITE);
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(name)
+}
+fn plus(p: &Painter, r: Rect, color: Color32) {
+    p.hline(r.x_range(), r.center().y, Stroke::new(2_f32, color));
+    p.vline(r.center().x, r.y_range(), Stroke::new(2_f32, color));
+}
+fn task_label<'a>(l: &'a L, t: &'a Task) -> &'a str {
+    tasks(l)
+        .into_iter()
+        .find(|(k, _)| *k == t.kind)
+        .map(|(_, n)| n)
+        .unwrap_or_else(|| match &t.kind {
+            TaskKind::Unknown(s) => s,
+            _ => "custom",
+        })
+}
+fn reward_label<'a>(l: &'a L, r: &'a Reward) -> &'a str {
+    reward_types(l)
+        .into_iter()
+        .find(|(k, _)| *k == r.kind)
+        .map(|(_, name)| name)
+        .unwrap_or_else(|| match &r.kind {
+            RewardKind::Unknown(s) => s,
+            RewardKind::Custom => "custom",
+            _ => "currency",
+        })
+}
 use QuestValidationIssue as Issue;
 fn string(v: Option<&V>) -> String {
     match v {
@@ -142,6 +259,43 @@ impl Editor {
         res: &mut Resources,
     ) -> Option<usize> {
         let l = res.l;
+
+        if let Dialog::Quest(id) = &self.dialog {
+            let id = id.clone();
+            let Some(q) = doc
+                .chapters
+                .get_mut(&self.chapter)
+                .and_then(|c| c.quests.iter_mut().find(|q| q.id == id))
+            else {
+                self.edit(Dialog::None);
+                return None;
+            };
+            let max = (area.size() - Vec2::splat(28.)).max(vec2(300., 320.));
+            let size = vec2(718., 558.).min(max);
+            let mut close = false;
+            Window::new(l.quest)
+                .id(Id::new(("ftb_quest", self.picker)))
+                .title_bar(false)
+                .enabled(ui.is_enabled())
+                .collapsible(false)
+                .resizable(true)
+                .frame(card())
+                .default_pos(area.center() - size * 0.5 - Vec2::splat(10.))
+                .default_size(size)
+                .min_size(vec2(510., 420.).min(max))
+                .max_size(max)
+                .constrain_to(area)
+                .show(ui.ctx(), |ui| {
+                    let bounds = ui.available_rect_before_wrap().intersect(area);
+                    ui.allocate_rect(bounds, Sense::hover());
+                    close = self.quest(ui, bounds, res, q, &mut doc.lang)
+                        || (ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Escape)));
+                });
+            if close {
+                self.edit(Dialog::None)
+            }
+            return None;
+        }
         let mut open = true;
         let mut done = false;
         let mut reset = None;
@@ -157,11 +311,7 @@ impl Editor {
             Dialog::Delete => l.remove,
             Dialog::None => return None,
         };
-        let w = (area.width() - 48.).min(if matches!(d, Dialog::Quest(_)) {
-            1000.
-        } else {
-            470.
-        });
+        let w = (area.width() - 48.).min(470.);
         let h = (area.height() - 82.).min(760.);
         let start = pos2(area.center().x - w * 0.5 - 8., area.top() + 8.);
         Window::new(caption)
@@ -184,15 +334,7 @@ impl Editor {
                     .max_height(h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| match &d {
-                        Dialog::Quest(id) => {
-                            if let Some(q) = doc
-                                .chapters
-                                .get_mut(&self.chapter)
-                                .and_then(|c| c.quests.iter_mut().find(|q| q.id == *id))
-                            {
-                                self.quest(ui, res, q, &mut doc.lang)
-                            }
-                        }
+                        Dialog::Quest(_) => unreachable!(),
                         Dialog::Chapter => {
                             if let Some(c) = doc.chapters.get_mut(&self.chapter) {
                                 self.icon_row(ui, res, &c.id, c.icon.as_ref());
@@ -341,139 +483,352 @@ impl Editor {
             ui.weak(&self.locale);
         });
     }
-    fn quest(&mut self, ui: &mut Ui, res: &mut Resources, q: &mut Quest, lang: &mut Lang) {
+
+    fn quest(
+        &mut self,
+        ui: &mut Ui,
+        bounds: Rect,
+        res: &mut Resources,
+        q: &mut Quest,
+        lang: &mut Lang,
+    ) -> bool {
         let l = res.l;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.properties, false, l.content);
-            ui.selectable_value(&mut self.properties, true, l.props);
-            ui.weak(&q.id);
-        });
-        ui.separator();
-        if self.properties {
-            shape_picker(ui, l, &mut q.shape);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(l.size);
-                ui.add(DragValue::new(&mut q.size).speed(0.1).range(0.1..=64.));
-                num(ui, "X", &mut q.x);
-                num(ui, "Y", &mut q.y);
-            });
-            ui.heading(l.deps);
-            q.dependencies.retain_mut(|id| {
-                ui.horizontal_wrapped(|ui| {
-                    quest_combo(ui, res, id, &q.id);
-                    !ui.button(l.remove).clicked()
-                })
-                .inner
-                    && !id.is_empty()
-            });
-            ui.menu_button(l.dep, |ui| {
-                for (id, name) in &res.quests {
-                    if *id != q.id && !q.dependencies.contains(id) && ui.button(name).clicked() {
-                        q.dependencies.push(id.clone());
-                        ui.close()
-                    }
-                }
-            });
-            select(
-                ui,
-                l.requirement,
-                &mut q.dependency_requirement,
-                &[
-                    "all_completed",
-                    "one_completed",
-                    "one_started",
-                    "all_started",
-                ],
+        let mut close = false;
+        let mut header = child(ui, "quest_header", bounds.with_max_y(bounds.top() + 58.));
+        header.horizontal_centered(|ui| {
+            let (r, icon) = ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
+            ui.painter().rect(
+                r,
+                7,
+                Color32::from_gray(18),
+                Stroke::new(1_f32, if icon.hovered() { ACCENT } else { LINE }),
+                StrokeKind::Inside,
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(l.minimum);
-                ui.add(DragValue::new(&mut q.min_required_dependencies).range(0..=127));
-            });
-            for (label, v) in [
-                (l.lines, &mut q.hide_dependency_lines),
-                (l.hidden, &mut q.hide_until_deps_complete),
-                (l.visible, &mut q.hide_until_deps_visible),
-                (l.repeat, &mut q.can_repeat),
-                (l.optional, &mut q.optional),
-                (l.invisible, &mut q.invisible),
-            ] {
-                tri(ui, l, label, v)
-            }
-            if q.can_repeat == Some(true) {
-                let mut n = q.repeat_cooldown.unwrap_or(0);
-                if num(ui, l.cooldown, &mut n) {
-                    q.repeat_cooldown = Some(n.max(0))
+            self.icon(res, ui.painter(), r.shrink(5.), q.icon.as_ref());
+            Popup::menu(&icon.on_hover_text(l.icon)).show(|ui| {
+                if ui.button(l.item).clicked() {
+                    self.picker = true;
+                    self.target = Some(Target::Icon(q.id.clone()));
+                    ui.close()
                 }
-            }
-            return;
-        }
-        self.icon_row(ui, res, &q.id, q.icon.as_ref());
-        title(
-            ui,
-            l.name,
-            "quest",
-            &q.id,
-            &mut q.title,
-            lang,
-            &self.locale,
-            res.profile,
-        );
-        title(
-            ui,
-            l.sub,
-            "quest_subtitle",
-            &q.id,
-            &mut q.subtitle,
-            lang,
-            &self.locale,
-            res.profile,
-        );
-        ui.separator();
-        ui.columns(2, |cols| {
-            let ui = &mut cols[0];
-            ui.spacing_mut().text_edit_width = ui.available_width().min(120.);
-            ui.heading(l.tasks);
-            ui.menu_button(format!("+ {}", l.task), |ui| {
-                for (kind, name) in tasks(l) {
-                    if ui.button(name).clicked() {
-                        q.tasks.push(Task {
-                            id: res.id(),
-                            kind,
-                            ..Default::default()
-                        });
-                        ui.close()
+                if ui.add_enabled(res.writable, Button::new("PNG…")).clicked() {
+                    self.png = Some(Target::Icon(q.id.clone()));
+                    ui.close()
+                }
+            });
+            let width = (ui.available_width()
+                - if res.profile == Profile::V2101 {
+                    224.
+                } else {
+                    146.
+                })
+            .max(100.);
+            ui.allocate_ui_with_layout(vec2(width, 54.), Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 1.;
+                for (field, inline, hint, size) in [
+                    ("title", &mut q.title, l.quest_title, 20.),
+                    ("quest_subtitle", &mut q.subtitle, l.sub, 14.),
+                ] {
+                    let key = format!("quest.{}.{field}", q.id);
+                    let mut s = if res.profile == Profile::V2001 {
+                        inline.clone().unwrap_or_default()
+                    } else {
+                        string(localized(lang, &self.locale, &key))
+                    };
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut s)
+                                .id_salt((&q.id, &self.locale, field))
+                                .font(FontId::proportional(size))
+                                .hint_text(hint)
+                                .frame(false)
+                                .desired_width(width - 10.),
+                        )
+                        .changed()
+                    {
+                        if res.profile == Profile::V2001 {
+                            *inline = Some(s)
+                        } else {
+                            translate(lang, &self.locale, key, V::String(s))
+                        }
                     }
                 }
             });
-            let mut remove = None;
-            for (i, t) in q.tasks.iter_mut().enumerate() {
-                ui.push_id(("task", i), |ui| {
-                    card().show(ui, |ui| {
-                        let name = tasks(l)
-                            .into_iter()
-                            .find(|(k, _)| *k == t.kind)
-                            .map(|(_, n)| n)
-                            .unwrap_or_else(|| match &t.kind {
-                                TaskKind::Unknown(s) => s,
-                                _ => "custom",
-                            });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.strong(name);
-                            if ui.small_button(l.remove).clicked() {
-                                remove = Some(i)
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (r, response) = ui.allocate_exact_size(Vec2::splat(24.), Sense::click());
+                design::paint_clear(
+                    ui.painter(),
+                    r.shrink(3.),
+                    if response.hovered() {
+                        Color32::WHITE
+                    } else {
+                        Color32::LIGHT_GRAY
+                    },
+                );
+                close = response.on_hover_text(l.close).clicked();
+                if ui.selectable_label(self.properties, l.properties).clicked() {
+                    self.properties = !self.properties
+                }
+                if res.profile == Profile::V2101 {
+                    ui.selectable_value(&mut self.locale, "en_us".into(), "EN");
+                    ui.selectable_value(&mut self.locale, "ru_ru".into(), "RU");
+                }
+            });
+        });
+        let body = bounds.with_min_y(bounds.top() + 64.);
+        ui.painter()
+            .hline(bounds.x_range(), body.top() - 4., Stroke::new(1_f32, LINE));
+        if self.properties {
+            let mut pane = child(ui, "quest_props", body);
+            ScrollArea::vertical().show(&mut pane, |ui| {
+                ui.heading(l.props);
+                ui.horizontal(|ui| {
+                    ui.monospace(&q.id);
+                    if ui.button(l.copy_id).clicked() {
+                        ui.ctx().copy_text(q.id.clone())
+                    }
+                });
+                shape_picker(ui, l, &mut q.shape);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(l.size);
+                    ui.add(DragValue::new(&mut q.size).speed(0.1).range(0.1..=64.));
+                    num(ui, "X", &mut q.x);
+                    num(ui, "Y", &mut q.y);
+                });
+                ui.heading(l.deps);
+                q.dependencies.retain_mut(|id| {
+                    ui.horizontal_wrapped(|ui| {
+                        quest_combo(ui, res, id, &q.id);
+                        !ui.button(l.remove).clicked()
+                    })
+                    .inner
+                        && !id.is_empty()
+                });
+                ui.menu_button(l.dep, |ui| {
+                    for (id, name) in &res.quests {
+                        if *id != q.id && !q.dependencies.contains(id) && ui.button(name).clicked()
+                        {
+                            q.dependencies.push(id.clone());
+                            ui.close()
+                        }
+                    }
+                });
+                select(
+                    ui,
+                    l.requirement,
+                    &mut q.dependency_requirement,
+                    &[
+                        "all_completed",
+                        "one_completed",
+                        "one_started",
+                        "all_started",
+                    ],
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(l.minimum);
+                    ui.add(DragValue::new(&mut q.min_required_dependencies).range(0..=127));
+                });
+                for (label, v) in [
+                    (l.lines, &mut q.hide_dependency_lines),
+                    (l.hidden, &mut q.hide_until_deps_complete),
+                    (l.visible, &mut q.hide_until_deps_visible),
+                    (l.repeat, &mut q.can_repeat),
+                    (l.optional, &mut q.optional),
+                    (l.invisible, &mut q.invisible),
+                ] {
+                    tri(ui, l, label, v)
+                }
+                if q.can_repeat == Some(true) {
+                    let mut n = q.repeat_cooldown.unwrap_or(0);
+                    if num(ui, l.cooldown, &mut n) {
+                        q.repeat_cooldown = Some(n.max(0))
+                    }
+                }
+            });
+            return close;
+        }
+        let split = bounds.bottom() - bounds.height() * 0.47;
+        let upper = body.with_max_y(split - 6.);
+        let desc = body.with_min_y(split + 7.);
+        ui.painter()
+            .hline(bounds.x_range(), split, Stroke::new(1_f32, LINE));
+        let rows = upper.with_max_y(upper.top() + 76.);
+        ui.painter()
+            .vline(rows.center().x, rows.y_range(), Stroke::new(1_f32, LINE));
+        #[cfg(test)]
+        {
+            self.layout = Some(TestLayout {
+                bounds,
+                description: desc,
+                add_task: Pos2::ZERO,
+                add_reward: Pos2::ZERO,
+                first_task: None,
+                first_reward: None,
+            });
+        }
+        for reward in [false, true] {
+            let rect = if reward {
+                rows.with_min_x(rows.center().x + 10.)
+            } else {
+                rows.with_max_x(rows.center().x - 10.)
+            };
+            let mut row = child(ui, if reward { "reward_tiles" } else { "task_tiles" }, rect);
+            row.strong(if reward { l.rewards } else { l.tasks });
+            ScrollArea::horizontal()
+                .id_salt(("tiles", reward))
+                .show(&mut row, |ui| {
+                    ui.horizontal(|ui| {
+                        if reward {
+                            for (i, r) in q.rewards.iter().enumerate() {
+                                let key = Tile::Reward(i);
+                                let paint = match r.kind {
+                                    RewardKind::Xp | RewardKind::XpLevels => design::paint_bolt,
+                                    RewardKind::Command => design::paint_pencil,
+                                    RewardKind::Item => design::paint_diamond,
+                                    _ => design::paint_archive,
+                                };
+                                let response = tile(
+                                    ui,
+                                    res,
+                                    self.tile == Some(key),
+                                    r.item.as_ref(),
+                                    reward_label(l, r),
+                                    r.count.or(r.xp.or(r.levels).map(i64::from)).or_else(|| {
+                                        (r.kind == RewardKind::Item).then_some(
+                                            r.item.as_ref().map_or(1, |s| i64::from(s.count)),
+                                        )
+                                    }),
+                                    paint,
+                                );
+                                #[cfg(test)]
+                                if i == 0 {
+                                    self.layout.as_mut().unwrap().first_reward =
+                                        Some(response.rect.center())
+                                }
+                                if response.clicked() {
+                                    self.tile = Some(key);
+                                    self.target = None
+                                }
+                            }
+                        } else {
+                            for (i, t) in q.tasks.iter().enumerate() {
+                                let key = Tile::Task(i);
+                                let paint = match t.kind {
+                                    TaskKind::Xp => design::paint_bolt,
+                                    TaskKind::Item => design::paint_diamond,
+                                    TaskKind::Kill => design::paint_clear,
+                                    TaskKind::Observation => design::paint_search,
+                                    TaskKind::Fluid => design::paint_bucket,
+                                    TaskKind::Location => design::paint_folder,
+                                    _ => design::paint_book,
+                                };
+                                let response = tile(
+                                    ui,
+                                    res,
+                                    self.tile == Some(key),
+                                    t.item.as_ref(),
+                                    task_label(l, t),
+                                    t.count
+                                        .or(t.value)
+                                        .or(t.amount)
+                                        .or_else(|| (t.kind == TaskKind::Item).then_some(1)),
+                                    paint,
+                                );
+                                #[cfg(test)]
+                                if i == 0 {
+                                    self.layout.as_mut().unwrap().first_task =
+                                        Some(response.rect.center())
+                                }
+                                if response.clicked() {
+                                    self.tile = Some(key);
+                                    self.target = None
+                                }
+                            }
+                        }
+                        let plus = tile(
+                            ui,
+                            res,
+                            false,
+                            None,
+                            if reward { l.reward } else { l.task },
+                            None,
+                            plus,
+                        );
+                        #[cfg(test)]
+                        if reward {
+                            self.layout.as_mut().unwrap().add_reward = plus.rect.center()
+                        } else {
+                            self.layout.as_mut().unwrap().add_task = plus.rect.center()
+                        }
+                        Popup::menu(&plus).show(|ui| {
+                            if reward {
+                                for (kind, name) in reward_types(l) {
+                                    if ui.button(name).clicked() {
+                                        self.tile = Some(Tile::Reward(q.rewards.len()));
+                                        q.rewards.push(Reward {
+                                            id: res.id(),
+                                            kind,
+                                            ..Default::default()
+                                        });
+                                        self.target = None;
+                                        ui.close()
+                                    }
+                                }
+                            } else {
+                                for (kind, name) in tasks(l) {
+                                    if ui.button(name).clicked() {
+                                        self.tile = Some(Tile::Task(q.tasks.len()));
+                                        q.tasks.push(Task {
+                                            id: res.id(),
+                                            kind,
+                                            ..Default::default()
+                                        });
+                                        self.target = None;
+                                        ui.close()
+                                    }
+                                }
                             }
                         });
-                        self.task(ui, res, t);
                     });
                 });
+        }
+        if let Some(selected) = self.tile {
+            let mut pane = child(ui, "tile_properties", upper.with_min_y(rows.bottom() + 4.));
+            let mut remove = false;
+            ScrollArea::vertical()
+                .id_salt((&q.id, selected))
+                .auto_shrink([false, true])
+                .show(&mut pane, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(match selected {
+                            Tile::Task(i) => task_label(l, &q.tasks[i]),
+                            Tile::Reward(i) => reward_label(l, &q.rewards[i]),
+                        });
+                        if ui.small_button(l.remove).clicked() {
+                            remove = true
+                        }
+                    });
+                    ui.push_id(selected, |ui| match selected {
+                        Tile::Task(i) => self.task(ui, res, &mut q.tasks[i]),
+                        Tile::Reward(i) => self.reward_fields(ui, res, &mut q.rewards[i], None),
+                    });
+                });
+            if remove {
+                match selected {
+                    Tile::Task(i) => {
+                        q.tasks.remove(i);
+                    }
+                    Tile::Reward(i) => {
+                        q.rewards.remove(i);
+                    }
+                }
+                self.tile = None;
+                self.target = None
             }
-            if let Some(i) = remove {
-                q.tasks.remove(i);
-            }
-            ui.heading(l.rewards);
-            self.rewards(ui, res, &mut q.rewards, None);
-            self.description_ui(&mut cols[1], res, q, lang)
-        });
+        }
+        let mut lower = child(ui, "description", desc);
+        self.description_ui(&mut lower, res, q, lang);
+        close
     }
     fn image_form(
         &mut self,
@@ -590,10 +945,19 @@ impl Editor {
         item: &mut Option<QuestItemStack>,
     ) {
         let mut id = item.as_ref().map(|s| s.id.clone()).unwrap_or_default();
-        self.slot(ui, res, target, item.clone().map(QuestIcon::Item).as_ref());
-        if field(ui, "ID", &mut id) {
-            item.get_or_insert_with(|| QuestItemStack::new("")).id = id
-        }
+        ui.horizontal(|ui| {
+            self.slot(ui, res, target, item.clone().map(QuestIcon::Item).as_ref());
+            if ui
+                .add(
+                    TextEdit::singleline(&mut id)
+                        .hint_text("ID")
+                        .desired_width(ui.available_width().min(330.)),
+                )
+                .changed()
+            {
+                item.get_or_insert_with(|| QuestItemStack::new("")).id = id
+            }
+        });
     }
     fn task(&mut self, ui: &mut Ui, res: &mut Resources, t: &mut Task) {
         use TaskKind::*;
@@ -601,19 +965,22 @@ impl Editor {
         let regs = res.regs;
         match t.kind {
             Item => {
-                self.item_form(ui, res, Target::Item(t.id.clone()), &mut t.item);
-                count(ui, l, &mut t.count);
-                tri(ui, l, l.consume, &mut t.consume_items);
-                tri(ui, l, l.craft, &mut t.only_from_crafting);
-                ui.label(l.matching);
-                ui.horizontal_wrapped(|ui| {
-                    for (v, s) in [
-                        (MatchComponents::None, "none"),
-                        (MatchComponents::Fuzzy, "fuzzy"),
-                        (MatchComponents::Strict, "strict"),
-                    ] {
-                        ui.selectable_value(&mut t.match_components, Some(v), s);
-                    }
+                ui.columns(2, |cols| {
+                    let ui = &mut cols[0];
+                    self.item_form(ui, res, Target::Item(t.id.clone()), &mut t.item);
+                    count(ui, l, &mut t.count);
+                    ui.label(l.matching);
+                    ui.horizontal_wrapped(|ui| {
+                        for (v, s) in [
+                            (MatchComponents::None, "none"),
+                            (MatchComponents::Fuzzy, "fuzzy"),
+                            (MatchComponents::Strict, "strict"),
+                        ] {
+                            ui.selectable_value(&mut t.match_components, Some(v), s);
+                        }
+                    });
+                    tri(&mut cols[1], l, l.consume, &mut t.consume_items);
+                    tri(&mut cols[1], l, l.craft, &mut t.only_from_crafting);
                 });
             }
             Kill => {
@@ -793,21 +1160,8 @@ impl Editor {
         rewards: &mut Vec<Reward>,
         empty: Option<f32>,
     ) {
-        use RewardKind::*;
         let l = res.l;
-        let options = [
-            (Item, l.item),
-            (Xp, l.xp),
-            (XpLevels, l.levels),
-            (Choice, l.choice),
-            (Random, l.random),
-            (Loot, l.drop),
-            (AllTable, l.all),
-            (Command, l.command),
-            (Advancement, l.advancement),
-            (Gamestage, "GameStage"),
-            (Toast, l.toast),
-        ];
+        let options = reward_types(l);
         ui.menu_button(format!("+ {}", l.reward), |ui| {
             for (kind, name) in &options {
                 if ui.button(*name).clicked() {
@@ -825,15 +1179,7 @@ impl Editor {
         for (i, r) in rewards.iter_mut().enumerate() {
             ui.push_id(("reward", i), |ui| {
                 card().show(ui, |ui| {
-                    let name = options
-                        .iter()
-                        .find(|(k, _)| *k == r.kind)
-                        .map(|(_, n)| *n)
-                        .unwrap_or_else(|| match &r.kind {
-                            Unknown(s) => s,
-                            Custom => "custom",
-                            _ => "currency",
-                        });
+                    let name = reward_label(l, r);
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(name);
                         if ui.small_button(l.remove).clicked() {
@@ -850,61 +1196,72 @@ impl Editor {
                             );
                         });
                     }
-                    match r.kind {
-                        Item => {
-                            let target = if empty.is_some() {
-                                Target::TableItem(self.table.clone(), i)
-                            } else {
-                                Target::Item(r.id.clone())
-                            };
-                            self.item_form(ui, res, target, &mut r.item);
-                            count(ui, l, &mut r.count)
-                        }
-                        Xp | XpLevels => {
-                            let value = if r.kind == Xp {
-                                &mut r.xp
-                            } else {
-                                &mut r.levels
-                            };
-                            let mut n = value.unwrap_or(1);
-                            if num(ui, l.count, &mut n) {
-                                *value = Some(n)
-                            }
-                        }
-                        Choice | Random | Loot | AllTable => {
-                            let name = res
-                                .tables
-                                .iter()
-                                .find(|(id, _)| Some(*id) == r.table_id)
-                                .map_or(l.table, |(_, n)| n.as_str());
-                            ComboBox::from_id_salt("table")
-                                .selected_text(name)
-                                .truncate()
-                                .width(ui.available_width().min(250.))
-                                .show_ui(ui, |ui| {
-                                    for (id, name) in &res.tables {
-                                        ui.selectable_value(&mut r.table_id, Some(*id), name);
-                                    }
-                                });
-                        }
-                        Command => {
-                            field(ui, l.command, &mut r.command);
-                        }
-                        Advancement => advancement(ui, res, &mut r.advancement),
-                        Gamestage => {
-                            field(ui, "GameStage", &mut r.stage);
-                        }
-                        Toast => {
-                            field(ui, l.toast, &mut r.message);
-                        }
-                        _ => {}
-                    }
+                    self.reward_fields(ui, res, r, empty.map(|_| i));
                 });
             });
         }
         if let Some(i) = remove {
             self.target = None;
             rewards.remove(i);
+        }
+    }
+    fn reward_fields(
+        &mut self,
+        ui: &mut Ui,
+        res: &mut Resources,
+        r: &mut Reward,
+        table: Option<usize>,
+    ) {
+        use RewardKind::*;
+        let l = res.l;
+        match r.kind {
+            Item => {
+                let target = if let Some(i) = table {
+                    Target::TableItem(self.table.clone(), i)
+                } else {
+                    Target::Item(r.id.clone())
+                };
+                self.item_form(ui, res, target, &mut r.item);
+                count(ui, l, &mut r.count)
+            }
+            Xp | XpLevels => {
+                let value = if r.kind == Xp {
+                    &mut r.xp
+                } else {
+                    &mut r.levels
+                };
+                let mut n = value.unwrap_or(1);
+                if num(ui, l.count, &mut n) {
+                    *value = Some(n)
+                }
+            }
+            Choice | Random | Loot | AllTable => {
+                let name = res
+                    .tables
+                    .iter()
+                    .find(|(id, _)| Some(*id) == r.table_id)
+                    .map_or(l.table, |(_, n)| n.as_str());
+                ComboBox::from_id_salt("table")
+                    .selected_text(name)
+                    .truncate()
+                    .width(ui.available_width().min(250.))
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &res.tables {
+                            ui.selectable_value(&mut r.table_id, Some(*id), name);
+                        }
+                    });
+            }
+            Command => {
+                field(ui, l.command, &mut r.command);
+            }
+            Advancement => advancement(ui, res, &mut r.advancement),
+            Gamestage => {
+                field(ui, "GameStage", &mut r.stage);
+            }
+            Toast => {
+                field(ui, l.toast, &mut r.message);
+            }
+            _ => {}
         }
     }
     fn thumbnail(&mut self, ui: &mut Ui, path: &str) {
@@ -918,18 +1275,18 @@ impl Editor {
     }
     fn description_ui(&mut self, ui: &mut Ui, res: &Resources, q: &mut Quest, lang: &mut Lang) {
         let l = res.l;
-        ui.heading(l.description);
-        ui.horizontal_wrapped(|ui| {
-            for (i, name) in [l.editor, l.preview, l.both].iter().enumerate() {
-                ui.selectable_value(&mut self.preview, i, *name);
-            }
-        });
+
         let mut text = description(q, lang, &self.locale, res.profile);
-        if self.preview != 1 {
-            let id = ui.make_persistent_id(("description", &q.id, &self.locale));
-            let mut insert = None;
-            ui.horizontal_wrapped(|ui| {
-                for s in ["&a", "&b", "&e", "&c", "&6", "&7", "&l", "&o", "&r"] {
+        let mut insert = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4., 3.);
+            for (i, name) in [(1, l.preview), (0, l.editor), (2, l.both)] {
+                ui.selectable_value(&mut self.preview, i, name);
+            }
+            if self.preview != 1 {
+                for s in [
+                    "&a", "&b", "&e", "&c", "&6", "&7", "&l", "&o", "&n", "&m", "&r",
+                ] {
                     if ui
                         .small_button(
                             RichText::new(s)
@@ -949,58 +1306,102 @@ impl Editor {
                 if add(ui, l.pagebreak) {
                     insert = Some("\n{@pagebreak}\n")
                 }
-            });
-            if let Some(s) = insert {
-                let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                let at = state
-                    .cursor
-                    .char_range()
-                    .map_or(text.chars().count(), |r| r.primary.index);
-                let byte = text.char_indices().nth(at).map_or(text.len(), |(n, _)| n);
-                text.insert_str(byte, s);
-                state
-                    .cursor
-                    .set_char_range(Some(text::CCursorRange::one(text::CCursor::new(
-                        at + s.chars().count(),
-                    ))));
-                state.store(ui.ctx(), id);
             }
-            let response = ui.add(
-                TextEdit::multiline(&mut text)
-                    .id(id)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(6),
-            );
-            if insert.is_some() {
-                response.request_focus();
-            }
-            if response.changed() || insert.is_some() {
-                set_description(q, lang, &self.locale, res.profile, &text)
-            }
+        });
+        let area = ui.available_rect_before_wrap();
+        let bottom = if self.preview == 0 {
+            area.bottom()
+        } else {
+            area.bottom() - 29.
+        };
+        let region = area.with_max_y(bottom);
+        if self.preview != 1 {
+            let id = ui.make_persistent_id(("description", &q.id, &self.locale));
+            let edit = if self.preview == 2 {
+                region.with_max_y(region.center().y - 3.)
+            } else {
+                region
+            };
+            let mut top = child(ui, "description_edit", edit);
+            ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, false])
+                .show(&mut top, |ui| {
+                    if let Some(s) = insert {
+                        let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                        let at = state
+                            .cursor
+                            .char_range()
+                            .map_or(text.chars().count(), |r| r.primary.index);
+                        let byte = text.char_indices().nth(at).map_or(text.len(), |(n, _)| n);
+                        text.insert_str(byte, s);
+                        state.cursor.set_char_range(Some(text::CCursorRange::one(
+                            text::CCursor::new(at + s.chars().count()),
+                        )));
+                        state.store(ui.ctx(), id);
+                    }
+                    let response = ui.add(
+                        TextEdit::multiline(&mut text)
+                            .hint_text(l.description)
+                            .id(id)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(1)
+                            .min_size(vec2(
+                                ui.available_width() - 10.,
+                                (edit.height() - 10.).max(20.),
+                            )),
+                    );
+                    #[cfg(test)]
+                    assert!(
+                        response.rect.width() >= edit.width() - 28.,
+                        "{:?} {:?}",
+                        response.rect,
+                        edit
+                    );
+                    if insert.is_some() {
+                        response.request_focus();
+                    }
+                    if response.changed() || insert.is_some() {
+                        set_description(q, lang, &self.locale, res.profile, &text)
+                    }
+                });
         }
         if self.preview != 0 {
             let pages: Vec<_> = text.split("{@pagebreak}").collect();
             self.page = self.page.min(pages.len() - 1);
-            ui.horizontal_wrapped(|ui| {
+
+            let preview = if self.preview == 2 {
+                region.with_min_y(region.center().y + 3.)
+            } else {
+                region
+            };
+            let mut pane = child(ui, "description_preview", preview);
+            ScrollArea::vertical()
+                .id_salt((&q.id, &self.locale, self.page))
+                .auto_shrink([false, false])
+                .show(&mut pane, |ui| {
+                    let mut rest = pages[self.page];
+                    while let Some((before, after)) = rest.split_once("{image:") {
+                        let Some((path, tail)) = after.split_once('}') else {
+                            break;
+                        };
+                        preview_text(ui, before);
+                        self.thumbnail(ui, path.trim());
+                        rest = tail;
+                    }
+                    preview_text(ui, rest);
+                });
+            let mut footer = child(ui, "description_pages", area.with_min_y(bottom + 4.));
+            footer.horizontal_centered(|ui| {
+                ui.add_space((area.width() * 0.5 - 62.).max(0.));
                 if page_button(ui, false, self.page > 0) {
                     self.page -= 1
                 }
-                ui.label(format!("{} {}/{}", l.page, self.page + 1, pages.len()));
+                ui.label(format!("{} / {}", self.page + 1, pages.len()))
+                    .on_hover_text(l.page);
                 if page_button(ui, true, self.page + 1 < pages.len()) {
                     self.page += 1
                 }
-            });
-            card().show(ui, |ui| {
-                let mut rest = pages[self.page];
-                while let Some((before, after)) = rest.split_once("{image:") {
-                    let Some((path, tail)) = after.split_once('}') else {
-                        break;
-                    };
-                    preview_text(ui, before);
-                    self.thumbnail(ui, path.trim());
-                    rest = tail;
-                }
-                preview_text(ui, rest);
             });
         }
     }
