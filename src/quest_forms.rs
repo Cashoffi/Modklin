@@ -357,7 +357,7 @@ impl Editor {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .fixed_pos(start)
+            .default_pos(start)
             .fixed_size(vec2(w, h))
             .constrain_to(area)
             .show(ui.ctx(), |ui| {
@@ -542,7 +542,27 @@ impl Editor {
     ) -> bool {
         let l = res.l;
         let mut close = false;
-        let mut header = child(ui, "quest_header", bounds.with_max_y(bounds.top() + 58.));
+        // Leave drag handling to Window so text selection and resizing stay independent.
+        let grip = bounds.with_max_y(bounds.top() + 16.);
+        let handle = ui.interact(grip, ui.id().with("quest_grip"), Sense::hover());
+        let color = if handle.contains_pointer() {
+            handle.on_hover_cursor(CursorIcon::Grab);
+            ACCENT
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.painter().rect_filled(
+            Rect::from_center_size(grip.center(), vec2(56., 4.)),
+            2,
+            color,
+        );
+        let mut header = child(
+            ui,
+            "quest_header",
+            bounds
+                .with_min_y(grip.bottom())
+                .with_max_y(grip.bottom() + 58.),
+        );
         if self.assets.enabled {
             header.visuals_mut().override_text_color = Some(self.assets.color("quest_view_title"));
         }
@@ -642,7 +662,7 @@ impl Editor {
                 }
             });
         });
-        let body = bounds.with_min_y(bounds.top() + 64.);
+        let body = bounds.with_min_y(grip.bottom() + 64.);
         ui.painter()
             .hline(bounds.x_range(), body.top() - 4., Stroke::new(1_f32, LINE));
         if self.properties {

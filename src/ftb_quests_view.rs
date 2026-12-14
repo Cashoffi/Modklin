@@ -1526,6 +1526,15 @@ mod tests {
                 )
                 };
                 assert!(themed_window(s.frame(vec![])));
+                let before = s.view.editor.layout.as_ref().unwrap().bounds;
+                let grip = before.center_top() + vec2(0., 8.);
+                s.drag(grip, grip + vec2(36., 0.));
+                let after = s.view.editor.layout.as_ref().unwrap().bounds;
+                assert!(
+                    (after.left() - before.left() - 36.).abs() < 2.,
+                    "{before:?} -> {after:?}"
+                );
+                assert_eq!(before.size(), after.size());
                 s.click(l.modklin_theme);
                 assert!(!themed_window(s.frame(vec![])));
                 s.click(l.ftb_theme);
