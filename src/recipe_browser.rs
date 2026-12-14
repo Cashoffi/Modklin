@@ -69,6 +69,7 @@ pub(super) struct Browser {
     pub station_query: String,
     pub show_readonly: bool,
     pub status_filter: StatusFilter,
+    pub unlisted: Vec<String>,
     pub hide_removed: bool,
 }
 fn managed(r: &recipe_dump::Recipe) -> bool {
@@ -287,6 +288,17 @@ impl Browser {
         self.navigate(item, true);
     }
 
+    pub fn select_status(&mut self, status: StatusFilter) {
+        self.status_filter = status;
+        self.query.clear();
+        self.station_query.clear();
+        self.uses = None;
+        self.page = 0;
+        if status == StatusFilter::Removed {
+            self.hide_removed = false;
+        }
+    }
+
     pub fn apply_status_filter(
         &mut self,
         my_recipes: &[CustomRecipeEntry],
@@ -302,6 +314,8 @@ impl Browser {
             None
         };
         let uses = self.uses.unwrap_or(true);
+        let mut represented = HashSet::new();
+        self.unlisted.clear();
         self.pages.clear();
         for (i, c) in d.categories.iter().enumerate() {
             if excluded(c) {
@@ -315,6 +329,9 @@ impl Browser {
                 .filter(|(_, r)| self.show_readonly || managed(r))
                 .filter(|(_, r)| {
                     let (resolved, st) = display_status(r, registry, my_recipes);
+                    if st != RecipeStatus::Normal {
+                        represented.insert(resolved.clone());
+                    }
                     let query_ok = if let Some(id) = &item_filter {
                         let matches = |s: &Slot| {
                             s.output() != uses
@@ -368,6 +385,34 @@ impl Browser {
                 self.pages.push((i, pages));
             }
         }
+        // A fresh dump can already reflect the script, so removed recipes
+        // may no longer have a station. Keep their project entries reachable.
+        if item_filter.is_none() {
+            for entry in my_recipes.iter().filter(|e| e.enabled) {
+                let id = patch_target(entry);
+                let matches = match self.status_filter {
+                    StatusFilter::Removed => entry.kind == CustomRecipeKind::Remove,
+                    StatusFilter::New => {
+                        entry.kind == CustomRecipeKind::Add
+                            && !entry.payload.as_ref().is_some_and(|p| p.replaces)
+                    }
+                    StatusFilter::Modified => {
+                        entry.kind == CustomRecipeKind::Add
+                            && entry.payload.as_ref().is_some_and(|p| p.replaces)
+                            && entry_status(id, my_recipes) == RecipeStatus::Modified
+                    }
+                    _ => false,
+                };
+                if matches
+                    && !represented.contains(id)
+                    && (q.is_empty()
+                        || id.to_lowercase().contains(&q)
+                        || entry.title.to_lowercase().contains(&q))
+                {
+                    self.unlisted.push(id.to_owned());
+                }
+            }
+        }
         if let Some(cid) = keep_cat
             && let Some(pos) = self
                 .pages
@@ -377,6 +422,7 @@ impl Browser {
             self.category = pos;
         } else {
             self.category = 0;
+            self.page = 0;
         }
         if let Some((_, list)) = self.pages.get(self.category) {
             self.page = self.page.min(list.len().saturating_sub(1));
@@ -487,6 +533,28 @@ pub(super) fn resolved_recipe_id(raw: &str, registry: Option<&Registry>) -> Stri
     }
     trimmed.to_owned()
 }
+pub(super) fn patch_target(entry: &CustomRecipeEntry) -> &str {
+    match entry.kind {
+        CustomRecipeKind::Remove => entry
+            .remove_filter
+            .as_ref()
+            .and_then(RemoveFilter::exact_id)
+            .unwrap_or_else(|| {
+                entry
+                    .id
+                    .strip_prefix("remove:id: ")
+                    .or_else(|| entry.id.strip_prefix("remove:"))
+                    .unwrap_or(&entry.id)
+            }),
+        CustomRecipeKind::Add => entry
+            .payload
+            .as_ref()
+            .map(|p| p.id.trim())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&entry.id),
+    }
+}
+
 pub(super) fn matches_removed_recipe(entry: &CustomRecipeEntry, recipe_id: &str) -> bool {
     if entry.kind != CustomRecipeKind::Remove {
         return false;
@@ -610,7 +678,7 @@ impl RecipeView {
         let d = b.data.clone().unwrap();
         if b.pages.is_empty() {
             ui.add_space(20.);
-            ui.weak(t.no_matches);
+            ui.weak(t.recipe_no_matches);
             return;
         }
         b.category = b.category.min(b.pages.len().saturating_sub(1));
