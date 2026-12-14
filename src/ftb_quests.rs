@@ -549,7 +549,9 @@ impl Codec for Fluid {
         }
     }
 }
-const ROOT: &str = "config/ftbquests/quests";
+fn quest_root(game: &Path) -> PathBuf {
+    game.join("config").join("ftbquests").join("quests")
+}
 #[derive(Clone, Debug)]
 pub struct FtbQuests {
     pub profile: Profile,
@@ -611,13 +613,47 @@ fn check_name(s: &str) -> io::Result<()> {
     }
     Ok(())
 }
+fn blocked(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+    ) || matches!(e.raw_os_error(), Some(32 | 5))
+}
+fn file_io<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut retries = 0;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if retries < 5 && blocked(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(50 + 20 * retries));
+                retries += 1;
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{} · {e}", path.display()),
+                ));
+            }
+        }
+    }
+}
 fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().unwrap();
-    fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.persist(path)?;
-    Ok(())
+    file_io(path, || {
+        let parent = path.parent().unwrap();
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::Builder::new()
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        tmp.write_all(bytes)?;
+        match tmp.persist(path) {
+            Ok(_) => Ok(()),
+            Err(e) if blocked(&e.error) => {
+                drop(e.file);
+                fs::write(path, bytes)
+            }
+            Err(e) => Err(e.error),
+        }
+    })
 }
 fn export_text<T: Codec>(
     lang: &mut BTreeMap<String, Fields>,
@@ -649,7 +685,7 @@ impl FtbQuests {
         }
     }
     pub fn load(game: &Path, version: VersionProfile) -> io::Result<Self> {
-        let root = game.join(ROOT);
+        let root = quest_root(game);
         let p = Profile::from(version);
         let groups = root.join("chapter_groups.snbt");
         let mut project = Self {
@@ -826,8 +862,34 @@ impl FtbQuests {
     }
 
     /// Explicit save. Keep generated entry IDs on the model for subsequent saves.
+    pub fn reindex(&mut self) {
+        for (i, g) in self.groups.chapter_groups.iter_mut().enumerate() {
+            g.order_index = i as i32;
+        }
+        let mut chapters: Vec<_> = self.chapters.values_mut().collect();
+        chapters.sort_by_key(|c| c.order_index);
+        let mut counts = BTreeMap::new();
+        for c in chapters {
+            let index = counts.entry(&c.group).or_insert(0);
+            c.order_index = *index;
+            *index += 1;
+        }
+    }
+    pub fn move_chapter(&mut self, key: &str, group: String) {
+        if let Some(c) = self.chapters.get_mut(key)
+            && c.group != group
+        {
+            c.group = group;
+            c.order_index = i32::MAX;
+            self.reindex();
+        }
+    }
+    #[allow(dead_code)]
     pub fn save(&mut self, game: &Path) -> io::Result<()> {
-        let root = game.join(ROOT);
+        self.write_files(game, &mut ChapterFiles::default())
+    }
+    fn write_files(&mut self, game: &Path, files: &mut ChapterFiles) -> io::Result<()> {
+        let root = quest_root(game);
         let p = self.profile;
         self.check_profile()?;
         for name in self
@@ -887,13 +949,19 @@ impl FtbQuests {
         save(root.join("data.snbt"), self.data.write(p))?;
         save(root.join("chapter_groups.snbt"), self.groups.write(p))?;
         for (name, c) in &self.chapters {
-            save(root.join(format!("chapters/{name}.snbt")), c.write(p))?
+            let bytes = format!("{}\n", c.write(p)).into_bytes();
+            persist(&root.join("chapters").join(format!("{name}.snbt")), &bytes)?;
+            // Record completed writes even if a later file fails.
+            files.0.insert(name.clone(), bytes);
         }
         for (name, t) in &self.reward_tables {
-            save(root.join(format!("reward_tables/{name}.snbt")), t.write(p))?
+            save(
+                root.join("reward_tables").join(format!("{name}.snbt")),
+                t.write(p),
+            )?
         }
         for (name, l) in &self.lang {
-            save(root.join(format!("lang/{name}.snbt")), l.write(p))?
+            save(root.join("lang").join(format!("{name}.snbt")), l.write(p))?
         }
         Ok(())
     }
@@ -904,7 +972,7 @@ impl FtbQuests {
 pub struct ChapterFiles(BTreeMap<String, Vec<u8>>);
 impl ChapterFiles {
     pub fn open(game: &Path, version: VersionProfile) -> io::Result<(FtbQuests, Self)> {
-        let root = game.join(ROOT);
+        let root = quest_root(game);
         let doc = if root.join("data.snbt").try_exists()? {
             FtbQuests::load(game, version)?
         } else if root.try_exists()? && fs::read_dir(&root)?.next().is_some() {
@@ -923,28 +991,34 @@ impl ChapterFiles {
             check_name(name)?;
             files.insert(
                 name.clone(),
-                fs::read(root.join(format!("chapters/{name}.snbt")))?,
+                fs::read(root.join("chapters").join(format!("{name}.snbt")))?,
             );
         }
         Ok(Self(files))
     }
-    pub fn save(&self, game: &Path, doc: &mut FtbQuests) -> io::Result<Self> {
-        let root = game.join(ROOT);
+    pub fn save(&mut self, game: &Path, doc: &mut FtbQuests) -> io::Result<()> {
+        let root = quest_root(game);
         let mut removed = vec![];
         for (name, original) in &self.0 {
-            let path = root.join(format!("chapters/{name}.snbt"));
-            if fs::read(&path)? != *original {
+            let path = root.join("chapters").join(format!("{name}.snbt"));
+            let current = match file_io(&path, || fs::read(&path)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            if current != *original {
                 return Err(invalid(path.display().to_string()));
             }
             if !doc.chapters.contains_key(name) {
-                removed.push(path)
+                removed.push((name.clone(), path))
             }
         }
-        doc.save(game)?;
-        for path in removed {
-            fs::remove_file(path)?
+        doc.write_files(game, self)?;
+        for (name, path) in removed {
+            file_io(&path, || fs::remove_file(&path))?;
+            self.0.remove(&name);
         }
-        Self::snapshot(&root, doc)
+        self.0.retain(|name, _| doc.chapters.contains_key(name));
+        Ok(())
     }
 }
 
@@ -960,7 +1034,9 @@ pub fn texture(game: &Path, resource: &str) -> Option<image::RgbaImage> {
     {
         return None;
     }
-    let relative = Path::new("assets").join(ns).join(path);
+    let relative = path
+        .split('/')
+        .fold(Path::new("assets").join(ns), |dir, part| dir.join(part));
     let read = |base: PathBuf| {
         let file = base.join(&relative);
         if fs::metadata(&file).ok()?.len() > 32 * 1024 * 1024 {
@@ -1006,7 +1082,7 @@ pub fn import_png(game: &Path, source: &Path, slug: &str, profile: Profile) -> i
     let base = if kube.is_dir() {
         kube
     } else {
-        let pack = game.join("resourcepacks/ModklinQuests");
+        let pack = game.join("resourcepacks").join("ModklinQuests");
         let meta = pack.join("pack.mcmeta");
         if !meta.try_exists()? {
             let format = match profile {
@@ -1019,7 +1095,11 @@ pub fn import_png(game: &Path, source: &Path, slug: &str, profile: Profile) -> i
         }
         pack
     };
-    let path = base.join(format!("assets/modklin_quests/textures/{slug}.png"));
+    let path = base
+        .join("assets")
+        .join("modklin_quests")
+        .join("textures")
+        .join(format!("{slug}.png"));
     persist(&path, &bytes)?;
     Ok(format!("modklin_quests:textures/{slug}.png"))
 }
@@ -1029,7 +1109,7 @@ mod tests {
     use super::*;
     fn fixture() -> io::Result<tempfile::TempDir> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().join(ROOT);
+        let root = quest_root(dir.path());
         for name in ["chapters", "lang", "reward_tables"] {
             fs::create_dir_all(root.join(name))?
         }
@@ -1039,7 +1119,7 @@ mod tests {
             "{chapter_groups:[{id:'01' title:'Group'}]}",
         )?;
         fs::write(
-            root.join("reward_tables/test.snbt"),
+            root.join("reward_tables").join("test.snbt"),
             "{id:'00000000000000A1' title:'Loot' rewards:[{weight:2f item:'minecraft:apple'}]}",
         )?;
         Ok(dir)
@@ -1051,8 +1131,8 @@ mod tests {
     fn modern_tree() -> io::Result<()> {
         let dir = fixture()?;
         let game = dir.path();
-        let root = game.join(ROOT);
-        let path = root.join("chapters/main.snbt");
+        let root = quest_root(game);
+        let path = root.join("chapters").join("main.snbt");
         fs::write(
             &path,
             r#"{
@@ -1075,8 +1155,11 @@ mod tests {
  }]
  }"#,
         )?;
-        fs::write(root.join("lang/en_us.snbt"), "{quest.05.title:'English'}")?;
-        fs::write(root.join("lang/de_de.snbt"), "{foo:['Hallo']}")?;
+        fs::write(
+            root.join("lang").join("en_us.snbt"),
+            "{quest.05.title:'English'}",
+        )?;
+        fs::write(root.join("lang").join("de_de.snbt"), "{foo:['Hallo']}")?;
         let mut project = FtbQuests::load(game, version("1.21.1"))?;
         project.set_translation("ru_ru", "quest.05.title", V::String("Название".into()));
         assert_eq!(project.profile, Profile::V2101);
@@ -1146,7 +1229,7 @@ mod tests {
     fn legacy_tree() -> io::Result<()> {
         let dir = fixture()?;
         let game = dir.path();
-        let path = game.join(ROOT).join("chapters/old.snbt");
+        let path = quest_root(game).join("chapters").join("old.snbt");
         fs::write(
             &path,
             r#"{id:'a' title:'Old' quests:[{id:'b' title:'Q' subtitle:'Sub' description:['Line']
@@ -1217,7 +1300,7 @@ mod tests {
         let game = dir.path();
         let src = game.join("icon.png");
         image::RgbaImage::new(1, 1).save(&src).unwrap();
-        let pack = game.join("resourcepacks/ModklinQuests");
+        let pack = game.join("resourcepacks").join("ModklinQuests");
         import_png(game, &src, "test", Profile::V2001)?;
         assert!(pack.join("pack.mcmeta").is_file());
         let kube = game.join("kubejs");
@@ -1228,7 +1311,12 @@ mod tests {
         );
         for base in [pack, kube] {
             assert_eq!(
-                fs::read(base.join("assets/modklin_quests/textures/test.png"))?,
+                fs::read(
+                    base.join("assets")
+                        .join("modklin_quests")
+                        .join("textures")
+                        .join("test.png")
+                )?,
                 fs::read(&src)?
             )
         }
@@ -1238,14 +1326,115 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_and_temp_cleanup() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("data.snbt");
+        persist(&path, b"old")?;
+        // Allow reads and writes but deny replacement while the file is open.
+        let shared = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)?;
+        persist(&path, b"updated")?;
+        drop(shared);
+        assert_eq!(fs::read(&path)?, b"updated");
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)?;
+        let err = persist(&path, b"blocked").unwrap_err().to_string();
+        assert!(
+            err.contains("os error 32") && err.contains("data.snbt"),
+            "{err}"
+        );
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+        let unlock = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(locked);
+        });
+        persist(&path, b"retry")?;
+        unlock.join().unwrap();
+        assert_eq!(fs::read(&path)?, b"retry");
+        Ok(())
+    }
+    #[test]
+    fn save_again_after_missing_directory_and_group_move() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path();
+        let root = quest_root(game);
+        let (mut doc, mut files) = ChapterFiles::open(game, version("1.21.1"))?;
+        for id in ["01", "02"] {
+            doc.groups.chapter_groups.push(ChapterGroup {
+                id: id.into(),
+                ..Default::default()
+            });
+        }
+        for (key, id, group) in [("a", "03", "01"), ("b", "04", "01"), ("c", "05", "02")] {
+            doc.chapters.insert(
+                key.into(),
+                Chapter {
+                    id: id.into(),
+                    filename: key.into(),
+                    group: group.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        for (locale, title) in [("ru_ru", "Начало"), ("en_us", "Start")] {
+            doc.set_translation(locale, "chapter.03.title", V::String(title.into()));
+        }
+        doc.reindex();
+        files.save(game, &mut doc)?;
+        files.save(game, &mut doc)?;
+        fs::remove_dir_all(root.join("chapters"))?;
+        doc.move_chapter("a", "02".into());
+        files.save(game, &mut doc)?;
+        let loaded = FtbQuests::load(game, version("1.21.1"))?;
+        assert_eq!(loaded.chapters["a"].group, "02");
+        assert_eq!(loaded.chapters["a"].order_index, 1);
+        assert_eq!(loaded.chapters["b"].order_index, 0);
+        assert_eq!(loaded.chapters["c"].order_index, 0);
+        assert_eq!(loaded.lang, doc.lang);
+        Ok(())
+    }
+    #[test]
+    fn retry_after_partial_save_keeps_old_chapter() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path();
+        let root = quest_root(game);
+        let (mut doc, mut files) = ChapterFiles::open(game, version("1.21.1"))?;
+        for key in ["old", "keep"] {
+            doc.chapters.insert(key.into(), Chapter::default());
+        }
+        files.save(game, &mut doc)?;
+        doc.chapters.remove("old");
+        doc.chapters.get_mut("keep").unwrap().order_index = 7;
+        doc.set_translation("en_us", "test", V::String("test".into()));
+        let lang = root.join("lang");
+        fs::write(&lang, b"blocked")?;
+        let error = files.save(game, &mut doc).unwrap_err().to_string();
+        assert!(
+            error.contains(&lang.display().to_string()) && error.contains("os error"),
+            "{error}"
+        );
+        let old = root.join("chapters").join("old.snbt");
+        assert!(old.is_file());
+        fs::remove_file(lang)?;
+        files.save(game, &mut doc)?;
+        assert!(!old.exists());
+        Ok(())
+    }
     #[test]
     fn remove_only_unchanged_chapter() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let game = tmp.path();
-        let (mut doc, snapshot) = ChapterFiles::open(game, version("1.21.1"))?;
+        let (mut doc, mut opened) = ChapterFiles::open(game, version("1.21.1"))?;
         doc.chapters.insert("start".into(), Chapter::default());
-        let opened = snapshot.save(game, &mut doc)?;
-        let path = game.join(ROOT).join("chapters/start.snbt");
+        opened.save(game, &mut doc)?;
+        let path = quest_root(game).join("chapters").join("start.snbt");
         let original = fs::read(&path)?;
         doc.chapters.clear();
         fs::write(&path, "{external:true}")?;

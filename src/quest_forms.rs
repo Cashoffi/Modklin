@@ -308,7 +308,7 @@ impl Editor {
             Dialog::Issues => l.check,
             Dialog::Language => l.newlang,
             Dialog::Reload(_) => l.profile,
-            Dialog::Delete => l.remove,
+            Dialog::Delete => l.delete_chapter,
             Dialog::None => return None,
         };
         let w = (area.width() - 48.).min(470.);
@@ -369,25 +369,29 @@ impl Editor {
                                         translate(&mut doc.lang, &self.locale, key, list(&sub))
                                     }
                                 }
-                                ui.label(l.group);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.selectable_value(&mut c.group, String::new(), l.ungrouped);
-                                    for g in &doc.groups.chapter_groups {
-                                        ui.selectable_value(
-                                            &mut c.group,
-                                            g.id.clone(),
-                                            label(
-                                                &doc.lang,
-                                                &self.locale,
-                                                "chapter_group",
-                                                &g.id,
-                                                &g.title,
-                                            ),
-                                        );
-                                    }
-                                });
+                                let mut group = c.group.clone();
+                                let choices = group_choices(
+                                    &doc.groups.chapter_groups,
+                                    &doc.lang,
+                                    &self.locale,
+                                    l,
+                                );
+                                ComboBox::from_label(l.group)
+                                    .selected_text(
+                                        choices
+                                            .iter()
+                                            .find(|(id, _)| id == &group)
+                                            .map_or(l.ungrouped, |(_, name)| name.as_str()),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        for (id, name) in choices {
+                                            ui.selectable_value(&mut group, id, name);
+                                        }
+                                    });
                                 shape_picker(ui, l, &mut c.default_quest_shape);
-                                tri(ui, l, l.lines, &mut c.default_hide_dependency_lines)
+                                tri(ui, l, l.lines, &mut c.default_hide_dependency_lines);
+                                self.collapsed.remove(&group);
+                                doc.move_chapter(&self.chapter, group);
                             }
                         }
                         Dialog::Links(at) => {
@@ -449,6 +453,7 @@ impl Editor {
                         Dialog::Delete => {
                             if ui.button(l.confirm).clicked() {
                                 doc.chapters.remove(&self.chapter);
+                                doc.reindex();
                                 self.chapter =
                                     doc.chapters.keys().next().cloned().unwrap_or_default();
                                 self.camera = Default::default();
@@ -1285,7 +1290,7 @@ impl Editor {
             }
             if self.preview != 1 {
                 for s in [
-                    "&a", "&b", "&e", "&c", "&6", "&7", "&l", "&o", "&n", "&m", "&r",
+                    "&a", "&b", "&c", "&d", "&e", "&f", "&6", "&7", "&l", "&o", "&n", "&m", "&r",
                 ] {
                     if ui
                         .small_button(

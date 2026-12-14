@@ -142,6 +142,9 @@ enum Dialog {
 }
 #[derive(Default)]
 struct Editor {
+    collapsed: HashSet<String>,
+    active_group: Option<String>,
+    renaming: Option<(String, String)>,
     chapter: String,
     table: String,
     tables: bool,
@@ -331,10 +334,17 @@ impl Editor {
         let id = snbt::new_id(&mut doc.ids().map(str::to_owned).collect());
         let name = format!("chapter_{}", id.to_ascii_lowercase());
         let title = format!("{} {}", l.chapter, doc.chapters.len() + 1);
+        let group = self
+            .active_group
+            .take()
+            .or_else(|| doc.chapters.get(&self.chapter).map(|c| c.group.clone()))
+            .unwrap_or_default();
+        self.collapsed.remove(&group);
         let mut c = Chapter {
+            group,
             id: id.clone(),
             filename: name.clone(),
-            order_index: doc.chapters.len() as i32,
+            order_index: i32::MAX,
             ..Default::default()
         };
         if doc.profile == Profile::V2101 {
@@ -347,14 +357,41 @@ impl Editor {
             c.title = Some(title)
         }
         doc.chapters.insert(name.clone(), c);
+        doc.reindex();
         self.chapter = name;
         self.camera = Default::default();
         self.edit(Dialog::None)
     }
 }
 
+fn group_choices(
+    groups: &[ChapterGroup],
+    lang: &Lang,
+    locale: &str,
+    l: &L,
+) -> Vec<(String, String)> {
+    std::iter::once((String::new(), l.ungrouped.into()))
+        .chain(groups.iter().map(|g| {
+            (
+                g.id.clone(),
+                label(lang, locale, "chapter_group", &g.id, &g.title),
+            )
+        }))
+        .collect()
+}
+fn order_menu(ui: &mut Ui, l: &L, i: usize, len: usize) -> Option<usize> {
+    if ui.add_enabled(i > 0, Button::new(l.up)).clicked() {
+        ui.close();
+        return Some(i - 1);
+    }
+    if ui.add_enabled(i + 1 < len, Button::new(l.down)).clicked() {
+        ui.close();
+        return Some(i + 1);
+    }
+    None
+}
 type Loaded = Result<(FtbQuests, ChapterFiles, Option<Registries>), String>;
-type Saved = Result<(FtbQuests, ChapterFiles), String>;
+type Saved = (ChapterFiles, Result<FtbQuests, String>);
 type Imported = Result<Option<(Target, String)>, String>;
 type Pixels = Vec<(String, Option<image::RgbaImage>)>;
 #[derive(Default)]
@@ -413,11 +450,11 @@ impl QuestView {
                 Err(e) => self.error = format!("{} · {e}", l.loaderror),
             }
         }
-        if let Some(result) = ready(&mut self.saving) {
+        if let Some((files, result)) = ready(&mut self.saving) {
+            self.files = files;
             match result {
-                Ok((doc, files)) => {
+                Ok(doc) => {
                     self.doc = Some(doc);
-                    self.files = files;
                     self.saved = true
                 }
                 Err(e) => self.error = format!("{} · {e}", l.saveerror),
@@ -491,7 +528,12 @@ impl QuestView {
                 ui.weak(l.readonly);
             }
             if !self.error.is_empty() {
-                ui.colored_label(ui.visuals().error_fg_color, &self.error);
+                let status = self.error.split(" · ").next().unwrap_or_default();
+                ui.colored_label(ui.visuals().error_fg_color, status)
+                    .on_hover_text(&self.error);
+                if ui.button(l.copy_error).on_hover_text(&self.error).clicked() {
+                    ui.ctx().copy_text(self.error.clone())
+                }
             }
         });
         if waiting {
@@ -562,7 +604,7 @@ impl QuestView {
         let mut save = false;
         ui.add_space(5.);
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(6.);
+            ui.add_space(10.);
             if !e.tables && doc.chapters.contains_key(&e.chapter) {
                 e.tools(ui, doc, &mut res)
             }
@@ -622,7 +664,7 @@ impl QuestView {
                 .clicked();
         });
         ui.add_space(5.);
-        let area = ui.available_rect_before_wrap().shrink2(vec2(5., 2.));
+        let area = ui.available_rect_before_wrap().shrink2(vec2(10., 2.));
         let left = area.with_max_x(area.left() + 248.);
         let right = e.picker.then(|| area.with_min_x(area.right() - 330.));
         let center = area
@@ -691,11 +733,14 @@ impl QuestView {
         if save {
             let game = self.root.clone();
             let mut copy = doc.clone();
-            let snapshot = self.files.clone();
+            let mut snapshot = self.files.clone();
             self.error.clear();
             self.saving = Some(thread(ui.ctx(), move || {
-                let files = snapshot.save(&game, &mut copy).map_err(|e| e.to_string())?;
-                Ok((copy, files))
+                let result = snapshot
+                    .save(&game, &mut copy)
+                    .map(|_| copy)
+                    .map_err(|e| e.to_string());
+                (snapshot, result)
             }));
         }
         if let Some(target) = e.png.take().filter(|_| mode.writable) {
@@ -805,118 +850,197 @@ impl Editor {
                 } else {
                     g.title = Some(l.group.into())
                 }
+                self.active_group = Some(id);
                 doc.groups.chapter_groups.push(g)
             }
         });
-        if doc.chapters.contains_key(&self.chapter) {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(l.settings).clicked() {
-                    self.edit(Dialog::Chapter)
-                }
-                if ui.button(l.remove).clicked() {
-                    self.edit(Dialog::Delete)
-                }
-            });
-        }
         ui.separator();
+        doc.groups.chapter_groups.sort_by_key(|g| g.order_index);
+        let choices = group_choices(&doc.groups.chapter_groups, &doc.lang, &self.locale, l);
         ScrollArea::vertical()
             .id_salt("chapter_list")
             .show(ui, |ui| {
-                let groups = &mut doc.groups.chapter_groups;
-                groups.sort_by_key(|g| g.order_index);
-                let mut remove_group = None;
-                let mut move_group = None;
-                let group_count = groups.len();
-                for i in 0..=groups.len() {
-                    let group = if i == 0 {
-                        String::new()
-                    } else {
-                        let g = &mut groups[i - 1];
-                        ui.push_id(&g.id, |ui| {
-                            forms::title(
-                                ui,
-                                l.groupname,
-                                "chapter_group",
-                                &g.id,
-                                &mut g.title,
-                                &mut doc.lang,
-                                &self.locale,
-                                res.profile,
-                            );
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(i > 1, Button::new(l.up)).clicked() {
-                                    move_group = Some((i - 1, i - 2))
-                                }
-                                if ui
-                                    .add_enabled(i < group_count, Button::new(l.down))
-                                    .clicked()
-                                {
-                                    move_group = Some((i - 1, i))
-                                }
-                                if ui.button(l.remove).clicked() {
-                                    remove_group = Some(i - 1)
-                                }
-                            });
-                        });
-                        g.id.clone()
-                    };
+                for (i, (group, name)) in choices.iter().enumerate() {
                     let mut keys: Vec<_> = doc
                         .chapters
                         .iter()
                         .filter(|(_, c)| {
-                            c.group == group || i == 0 && !groups.iter().any(|g| g.id == c.group)
+                            c.group == *group
+                                || i == 0 && !choices.iter().any(|(id, _)| id == &c.group)
                         })
                         .map(|(k, c)| (c.order_index, k.clone()))
                         .collect();
                     keys.sort();
-                    let mut reorder = None;
+                    if i > 0 {
+                        let mut remove = false;
+                        let mut swap = None;
+                        let mut create = false;
+                        ui.push_id(group, |ui| {
+                            if let Some((id, draft)) = &mut self.renaming
+                                && id == group
+                            {
+                                let field = ui
+                                    .add(TextEdit::singleline(draft).desired_width(f32::INFINITY));
+                                field.request_focus();
+                                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    let title = draft.trim().to_owned();
+                                    if !title.is_empty() {
+                                        if doc.profile == Profile::V2101 {
+                                            translate(
+                                                &mut doc.lang,
+                                                &self.locale,
+                                                format!("chapter_group.{group}.title"),
+                                                V::String(title),
+                                            )
+                                        } else {
+                                            doc.groups.chapter_groups[i - 1].title = Some(title)
+                                        }
+                                    }
+                                    self.renaming = None;
+                                } else if ui.input(|i| i.key_pressed(Key::Escape))
+                                    || field.clicked_elsewhere()
+                                {
+                                    self.renaming = None
+                                }
+                                return;
+                            }
+                            ui.horizontal(|ui| {
+                                let closed = self.collapsed.contains(group);
+                                let (r, arrow) =
+                                    ui.allocate_exact_size(Vec2::splat(16.), Sense::click());
+                                design::paint_chevron_down(
+                                    ui.painter(),
+                                    r,
+                                    !closed,
+                                    ui.visuals().text_color(),
+                                );
+                                let w = (ui.available_width() - 62.).max(40.);
+                                let header = ui
+                                    .add_sized(
+                                        [w, 24.],
+                                        Button::selectable(
+                                            self.active_group.as_ref() == Some(group),
+                                            RichText::new(name).strong(),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(name);
+                                ui.weak(keys.len().to_string());
+                                create =
+                                    ui.small_button("+").on_hover_text(l.add_in_group).clicked();
+                                let mut rename = header.double_clicked();
+                                if arrow.clicked() || header.clicked() {
+                                    self.active_group = Some(group.clone());
+                                    if closed {
+                                        self.collapsed.remove(group);
+                                    } else {
+                                        self.collapsed.insert(group.clone());
+                                    }
+                                }
+                                header.context_menu(|ui| {
+                                    if ui.button(l.add_in_group).clicked() {
+                                        create = true;
+                                        ui.close()
+                                    }
+                                    if ui.button(l.rename_group).clicked() {
+                                        rename = true;
+                                        ui.close()
+                                    }
+                                    swap = order_menu(ui, l, i - 1, choices.len() - 1);
+                                    if ui.button(l.delete_chapter_group).clicked() {
+                                        remove = true;
+                                        ui.close()
+                                    }
+                                });
+                                if rename {
+                                    self.renaming = Some((group.clone(), name.clone()));
+                                }
+                            });
+                        });
+                        if create {
+                            self.active_group = Some(group.clone());
+                            self.add_chapter(doc, l);
+                            break;
+                        }
+                        if remove {
+                            doc.groups.chapter_groups.remove(i - 1);
+                            for (_, key) in keys {
+                                doc.move_chapter(&key, String::new());
+                            }
+                            doc.reindex();
+                            self.active_group = None;
+                            break;
+                        }
+                        if let Some(to) = swap {
+                            doc.groups.chapter_groups.swap(i - 1, to);
+                            doc.reindex();
+                            break;
+                        }
+                        if self.collapsed.contains(group) {
+                            continue;
+                        }
+                    }
                     for (n, (_, key)) in keys.iter().enumerate() {
                         let c = &doc.chapters[key];
                         let name = label(&doc.lang, &self.locale, "chapter", &c.id, &c.title);
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
-                            self.icon(res, ui.painter(), r, c.icon.as_ref());
-                            if ui
-                                .add(Button::selectable(self.chapter == *key, &name).truncate())
-                                .on_hover_text(&name)
-                                .clicked()
-                            {
-                                self.chapter = key.clone();
-                                self.camera = Default::default();
-                                self.edit(Dialog::None)
-                            }
-                        });
-                        if self.chapter == *key && keys.len() > 1 {
+                        let mut destination = None;
+                        let mut swap = None;
+                        ui.push_id(key, |ui| {
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(n > 0, Button::new(l.up)).clicked() {
-                                    reorder = Some((n, n - 1))
+                                if i > 0 {
+                                    ui.add_space(14.);
                                 }
-                                if ui
-                                    .add_enabled(n + 1 < keys.len(), Button::new(l.down))
-                                    .clicked()
-                                {
-                                    reorder = Some((n, n + 1))
+                                let (r, icon) =
+                                    ui.allocate_exact_size(Vec2::splat(22.), Sense::click());
+                                self.icon(res, ui.painter(), r, c.icon.as_ref());
+                                let row = ui
+                                    .add_sized(
+                                        [ui.available_width(), 24.],
+                                        Button::selectable(self.chapter == *key, &name).truncate(),
+                                    )
+                                    .union(icon)
+                                    .on_hover_text(&name);
+                                if row.clicked() || row.secondary_clicked() {
+                                    self.active_group = None;
+                                    if self.chapter != *key {
+                                        self.camera = Default::default();
+                                    }
+                                    self.chapter = key.clone();
+                                    self.edit(Dialog::None)
                                 }
-                            });
+                                row.context_menu(|ui| {
+                                    if ui.button(l.settings).clicked() {
+                                        self.edit(Dialog::Chapter);
+                                        ui.close()
+                                    }
+                                    ui.menu_button(l.move_group, |ui| {
+                                        for (id, name) in &choices {
+                                            if ui.selectable_label(id == &c.group, name).clicked() {
+                                                destination = Some(id.clone());
+                                                ui.close_kind(UiKind::Menu);
+                                            }
+                                        }
+                                    });
+                                    swap = order_menu(ui, l, n, keys.len());
+                                    if ui.button(l.delete_chapter).clicked() {
+                                        self.edit(Dialog::Delete);
+                                        ui.close()
+                                    }
+                                });
+                            })
+                        });
+                        if let Some(id) = destination {
+                            self.collapsed.remove(&id);
+                            doc.move_chapter(key, id);
+                            return;
                         }
-                    }
-                    if let Some((a, b)) = reorder {
-                        keys.swap(a, b);
-                        for (i, (_, k)) in keys.iter().enumerate() {
-                            doc.chapters.get_mut(k).unwrap().order_index = i as i32
+                        if let Some(to) = swap {
+                            keys.swap(n, to);
+                            for (j, (_, k)) in keys.iter().enumerate() {
+                                doc.chapters.get_mut(k).unwrap().order_index = j as i32;
+                            }
+                            return;
                         }
-                    }
-                }
-                if let Some(i) = remove_group {
-                    let removed = groups.remove(i);
-                    for c in doc.chapters.values_mut().filter(|c| c.group == removed.id) {
-                        c.group.clear()
-                    }
-                }
-                if let Some((a, b)) = move_group {
-                    groups.swap(a, b);
-                    for (i, g) in groups.iter_mut().enumerate() {
-                        g.order_index = i as i32
                     }
                 }
             });
@@ -1214,6 +1338,42 @@ mod tests {
                     },
                 };
                 s.click(l.create);
+                s.add(l.group);
+                s.add(l.chapter);
+                let grouped = s.view.editor.chapter.clone();
+                let doc = s.view.doc.as_ref().unwrap();
+                let gid = doc.groups.chapter_groups[0].id.clone();
+                assert_eq!(doc.chapters[&grouped].group, gid);
+                // Keep the preceding add button outside egui's multi-click interval.
+                for _ in 0..30 {
+                    s.frame(vec![]);
+                }
+                s.click(l.group);
+                assert!(s.view.editor.collapsed.contains(&gid));
+                s.click(l.group);
+                assert!(!s.view.editor.collapsed.contains(&gid));
+                assert!(s.view.editor.renaming.is_some());
+                s.frame(vec![]);
+                s.key(Key::Escape);
+                assert!(s.view.editor.renaming.is_none());
+                for _ in 0..30 {
+                    s.frame(vec![]);
+                }
+                s.click(l.group);
+                s.click(l.group);
+                s.frame(vec![]);
+                s.frame(vec![Event::Text("123".into())]);
+                s.key(Key::Enter);
+                assert!(s.view.editor.renaming.is_none());
+                let doc = s.view.doc.as_ref().unwrap();
+                let title = label(
+                    &doc.lang,
+                    &s.view.editor.locale,
+                    "chapter_group",
+                    &gid,
+                    &doc.groups.chapter_groups[0].title,
+                );
+                assert!(title.contains("123"), "{title}");
                 assert!(!game.join("config").exists());
                 s.add(l.quest);
                 s.add(l.quest);
