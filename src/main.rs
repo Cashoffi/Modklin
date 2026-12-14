@@ -10,6 +10,8 @@ mod custom_content;
 mod custom_content_view;
 mod design;
 mod diagnostics;
+#[allow(dead_code)]
+mod dump_registries;
 mod fabric;
 mod folder_snapshot;
 mod gameplay;
@@ -22,6 +24,10 @@ mod item_properties_view;
 mod item_sort;
 mod jar;
 mod locale;
+#[allow(dead_code)]
+mod loot_export;
+#[allow(dead_code)]
+mod loot_rules;
 mod loot_table_view;
 mod loot_tables;
 mod maven;
