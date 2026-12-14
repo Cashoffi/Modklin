@@ -1,3 +1,10 @@
+use crate::{
+    item_names,
+    loot_tables::{self, EntryKind, ParsedTable},
+    registry::Kind,
+};
+use std::collections::BTreeMap;
+
 use super::{Availability, ItemPickerWidget, ProjectFile, RecipeView, Registry, Source};
 use crate::{
     design,
@@ -100,6 +107,8 @@ fn insert(ids: &mut Vec<String>, id: String) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
+    Native,
+    Pool(usize),
     Block,
     Condition(usize),
     Filter(usize),
@@ -114,6 +123,15 @@ fn fill_filter(filter: &mut F, id: String) {
 }
 fn pick(rule: &mut LootRule, slot: Option<Slot>, id: String) {
     match slot {
+        Some(Slot::Native) => (),
+        Some(Slot::Pool(i)) => {
+            if let Some(A::AddWeightedPool { entries, .. }) = rule.actions.get_mut(i) {
+                entries.push(WeightedLootEntry {
+                    entry: item(id),
+                    weight: 1,
+                })
+            }
+        }
         None => rule.actions.push(A::AddEntry(item(id))),
         Some(Slot::Block) => {
             if let T::Block { ids, .. } = &mut rule.target {
@@ -154,7 +172,245 @@ fn pick(rule: &mut LootRule, slot: Option<Slot>, id: String) {
         }
     }
 }
-type Loaded = (io::Result<LootPatchset>, Result<Option<Registries>, String>);
+fn resource<'a>(reg: &'a Registry, k: Kind, id: &str) -> Option<&'a crate::registry::Entry> {
+    reg.entries
+        .binary_search_by(|e| (e.kind, e.id.as_str()).cmp(&(k, id)))
+        .ok()
+        .map(|i| &reg.entries[i])
+}
+struct Goal {
+    id: String,
+    tab: usize,
+    related: Option<String>,
+    bridge: String,
+}
+impl Goal {
+    fn name<'a>(&'a self, reg: &'a Registry, ru: bool) -> &'a str {
+        resource(reg, Kind::LootTable, &self.id)
+            .and_then(|e| e.names.display(ru))
+            .or_else(|| {
+                self.related
+                    .as_deref()
+                    .and_then(|id| resource(reg, Kind::Block, id)?.names.display(ru))
+            })
+            .or_else(|| (!self.bridge.is_empty()).then_some(self.bridge.as_str()))
+            .unwrap_or_else(|| self.id.rsplit([':', '/']).next().unwrap_or(&self.id))
+    }
+    fn target(&self, direct: bool) -> T {
+        if !direct && let Some(id) = &self.related {
+            if self.tab == 0 {
+                return T::Entity {
+                    ids: vec![id.clone()],
+                    tag: None,
+                };
+            }
+            return T::Block {
+                ids: vec![id.clone()],
+                tag: None,
+                regex: None,
+            };
+        }
+        T::Table {
+            ids: vec![self.id.clone()],
+            regex: None,
+            mod_id: None,
+            loot_types: vec![],
+        }
+    }
+}
+fn catalog(
+    reg: &Registry,
+    regs: Option<&Registries>,
+    local: &BTreeMap<String, String>,
+) -> Vec<Goal> {
+    use dump_registries::LootKind::*;
+    let mut ids = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    if let Some(data) = regs {
+        for e in &data.entities {
+            names.insert(e.id.as_str(), e.name.as_str());
+        }
+        for t in &data.loot_tables {
+            ids.insert(
+                t.id.clone(),
+                match t.kind {
+                    Entity => 0,
+                    Block => 1,
+                    Chest => 2,
+                    _ => 3,
+                },
+            );
+        }
+    }
+    if ids.is_empty() {
+        for id in reg
+            .entries
+            .iter()
+            .filter(|e| e.kind == Kind::LootTable)
+            .map(|e| &e.id)
+            .chain(local.keys())
+        {
+            ids.insert(id.clone(), loot_tables::classify(id) as usize);
+        }
+    }
+    let mut rows: Vec<_> = ids
+        .into_iter()
+        .map(|(id, tab)| {
+            let related = id.split_once(':').and_then(|(ns, path)| {
+                let suffix = path.strip_prefix(*["entities/", "blocks/"].get(tab)?)?;
+                // Variant tables (e.g. entities/sheep/black) have no unambiguous entity ID.
+                if tab == 0
+                    && suffix.contains('/')
+                    && !names.contains_key(format!("{ns}:{suffix}").as_str())
+                {
+                    return None;
+                }
+                Some(format!("{ns}:{suffix}"))
+            });
+            let bridge = if tab == 0 {
+                related
+                    .as_deref()
+                    .and_then(|s| names.get(s))
+                    .copied()
+                    .unwrap_or_default()
+                    .into()
+            } else {
+                String::new()
+            };
+            Goal {
+                id,
+                tab,
+                related,
+                bridge,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|g| g.tab);
+    rows
+}
+fn exact_table(t: &T) -> Option<String> {
+    let (ids, prefix) = match t {
+        T::Entity { ids, tag: None } => (ids, "entities/"),
+        T::Block {
+            ids,
+            tag: None,
+            regex: None,
+        } => (ids, "blocks/"),
+        T::Table {
+            ids,
+            regex: None,
+            mod_id: None,
+            loot_types,
+        } if loot_types.is_empty() => (ids, ""),
+        _ => return None,
+    };
+    let [id] = ids.as_slice() else { return None };
+    let (ns, path) = id.split_once(':')?;
+    Some(format!("{ns}:{prefix}{path}"))
+}
+#[derive(Default)]
+struct Native {
+    id: String,
+    rx: Option<Receiver<Option<ParsedTable>>>,
+    table: Option<ParsedTable>,
+}
+impl Native {
+    fn request(
+        &mut self,
+        goal: &Goal,
+        root: &Path,
+        assets: &Source,
+        local: Option<&String>,
+        reg: &Registry,
+        ctx: &Context,
+    ) {
+        if self.id != goal.id {
+            let (tx, rx) = mpsc::channel();
+            let id = goal.id.clone();
+            *self = Self {
+                id: id.clone(),
+                rx: Some(rx),
+                table: None,
+            };
+            let local = local.cloned();
+            let source = resource(reg, Kind::LootTable, &id).map(|e| e.source.clone());
+            let root = root.to_owned();
+            let assets = assets.clone();
+            std::thread::spawn(move || {
+                let parsed = loot_tables::load_table(
+                    Some(&root),
+                    &assets,
+                    &id,
+                    local.as_deref(),
+                    source.as_deref(),
+                )
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .and_then(|v| loot_tables::parse_table(&v));
+                let _ = tx.send(parsed);
+            });
+        }
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(table) => {
+                    self.table = table;
+                    self.rx = None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.rx = None,
+                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(40)),
+            }
+        }
+    }
+}
+fn row(ui: &mut Ui, title: &str, sub: &str, selected: bool, count: usize) -> bool {
+    let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+    let p = ui.painter();
+    if selected || res.hovered() {
+        p.rect_filled(
+            rect,
+            6.,
+            if selected {
+                ACCENT.gamma_multiply(0.42)
+            } else {
+                LINE
+            },
+        );
+    }
+    let mut clip = rect.shrink(8.);
+    if count > 0 {
+        let center = rect.right_center() - vec2(18., 0.);
+        p.circle_filled(center, 11., ACCENT);
+        p.text(
+            center,
+            Align2::CENTER_CENTER,
+            count,
+            FontId::proportional(12.),
+            Color32::WHITE,
+        );
+        clip.max.x -= 25.;
+    }
+    let p = p.with_clip_rect(clip.intersect(ui.clip_rect()));
+    p.text(
+        clip.min,
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(14.),
+        Color32::WHITE,
+    );
+    p.text(
+        clip.left_bottom(),
+        Align2::LEFT_BOTTOM,
+        sub,
+        FontId::proportional(11.),
+        Color32::LIGHT_GRAY,
+    );
+    res.on_hover_text(format!("{title}\n{sub}")).clicked()
+}
+type Loaded = (
+    io::Result<LootPatchset>,
+    Result<Option<Registries>, String>,
+    BTreeMap<String, String>,
+);
 #[derive(Default)]
 pub struct LootView {
     pub open: bool,
@@ -169,6 +425,14 @@ pub struct LootView {
     selected: Option<usize>,
     query: String,
     status: usize,
+    goal: Option<usize>,
+    direct: bool,
+    catalog: Vec<Goal>,
+    index: BTreeMap<String, usize>,
+    local: BTreeMap<String, String>,
+    native: Native,
+    reg_key: Option<(usize, usize)>,
+    footer_height: f32,
     slot: Option<Slot>,
     version: Option<Version>,
 }
@@ -186,23 +450,25 @@ impl LootView {
         };
         let root = game.to_owned();
         std::thread::spawn(move || {
-            let _ = tx.send((LootPatchset::load(&root), dump_registries::load(&root)));
+            let _ = tx.send((
+                LootPatchset::load(&root),
+                dump_registries::load(&root),
+                loot_tables::local_overrides(&root),
+            ));
         });
     }
     fn poll(&mut self) {
         if let Some(rx) = &self.loading
-            && let Ok((project, regs)) = rx.try_recv()
+            && let Ok((project, regs, local)) = rx.try_recv()
         {
             self.loading = None;
+            self.local = local;
             match regs {
                 Ok(data) => self.regs = data,
                 Err(e) => self.error = Some(e),
             }
             match project {
-                Ok(p) => {
-                    self.selected = (!p.rules.is_empty()).then_some(0);
-                    self.project = p
-                }
+                Ok(p) => self.project = p,
                 Err(e) => {
                     self.load_failed = true;
                     self.error = Some(e.to_string())
@@ -234,125 +500,138 @@ impl LootView {
         rule.id = format!("loot_{n}");
         self.select(Some(self.project.rules.len()));
         self.project.rules.push(rule);
-        self.query.clear();
-        self.status = 0;
     }
-    fn list(&mut self, ui: &mut Ui, l: &LootText) {
-        ui.set_width(ui.available_width());
+    fn focus(&mut self, goal: Option<usize>, rule: Option<usize>) {
+        self.goal = goal;
+        self.select(rule);
+        self.direct = false;
+    }
+    fn list(&mut self, ui: &mut Ui, t: &Text, reg: &Registry) {
+        let l = &t.loot;
+        let mut edits: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut general = vec![];
+        for (i, r) in self.project.rules.iter().enumerate() {
+            if let Some(id) = exact_table(&r.target).filter(|id| self.index.contains_key(id)) {
+                edits.entry(id).or_default().push(i);
+            } else {
+                general.push(i)
+            }
+        }
+        let count = edits.len() + general.len();
         ui.add(
             TextEdit::singleline(&mut self.query)
                 .desired_width(f32::INFINITY)
                 .hint_text(l.find),
         );
         ui.horizontal_wrapped(|ui| {
-            for (i, s) in l.statuses.iter().enumerate() {
-                ui.selectable_value(&mut self.status, i, *s);
-            }
-        });
-        ui.menu_button(l.new_rule, |ui| {
-            for (i, label) in l.starters.iter().enumerate() {
-                if ui.button(*label).clicked() {
-                    self.append(LootRule {
-                        id: String::new(),
-                        name: label.to_string(),
-                        enabled: true,
-                        mode: LootMode::Modifier,
-                        target: target(i),
-                        conditions: vec![],
-                        actions: vec![],
-                    });
-                    ui.close()
+            for (i, label) in l.tabs.iter().enumerate() {
+                let label = if i == 4 {
+                    format!("{label} ({count})")
+                } else {
+                    label.to_string()
+                };
+                if ui.selectable_value(&mut self.status, i, label).changed() {
+                    self.focus(None, None);
+                    self.query.clear();
                 }
             }
         });
-        ui.add_space(6.);
-        let query = self.query.to_lowercase();
-        ScrollArea::vertical().id_salt("rules").show(ui, |ui| {
-            let mut next = None;
-            for (i, r) in self.project.rules.iter_mut().enumerate() {
-                let subtitle = l.targets[kind(&r.target)];
-                if (self.status != 0 && r.enabled != (self.status == 1))
-                    || (!query.is_empty()
-                        && !format!("{} {} {:?}", r.name, subtitle, r.target)
-                            .to_lowercase()
-                            .contains(&query))
+        if self.status == 5 {
+            ui.menu_button(l.new_rule, |ui| {
+                for (i, label) in l.starters.iter().enumerate() {
+                    if ui.button(*label).clicked() {
+                        self.goal = None;
+                        self.append(LootRule {
+                            id: String::new(),
+                            name: label.to_string(),
+                            enabled: true,
+                            mode: LootMode::Modifier,
+                            target: target(i),
+                            conditions: vec![],
+                            actions: vec![],
+                        });
+                        ui.close();
+                    }
+                }
+            });
+        }
+        let q = item_names::normalize(&self.query);
+        let mut rows = vec![];
+        for (i, g) in self.catalog.iter().enumerate() {
+            if self.status != g.tab && !(self.status == 4 && edits.contains_key(&g.id)) {
+                continue;
+            }
+            if !q.is_empty()
+                && !g.id.contains(&q)
+                && !item_names::normalize(&g.bridge).contains(&q)
+                && ![true, false]
+                    .iter()
+                    .any(|ru| item_names::normalize(g.name(reg, *ru)).contains(&q))
+                && !g.related.as_ref().is_some_and(|id| id.contains(&q))
+            {
+                continue;
+            }
+            rows.push((Some(i), edits.get(&g.id).map(|v| v[0])));
+        }
+        if self.status >= 4 {
+            for i in general {
+                let r = &self.project.rules[i];
+                if q.is_empty()
+                    || item_names::normalize(&format!("{} {:?}", r.name, r.target)).contains(&q)
                 {
-                    continue;
+                    rows.push((None, Some(i)))
                 }
-                let selected = self.selected == Some(i);
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 58.), Sense::hover());
-                let toggle = Rect::from_center_size(
-                    pos2(rect.right() - 23., rect.center().y),
-                    vec2(30., 16.),
-                );
-                let row = ui.interact(
-                    rect.with_max_x(toggle.left() - 3.),
-                    ui.id().with(("rule", i)),
-                    Sense::click(),
-                );
-                if row.clicked() {
-                    next = Some(i)
-                }
-                if ui
-                    .interact(
-                        toggle.expand(3.),
-                        ui.id().with(("toggle", i)),
-                        Sense::click(),
-                    )
-                    .clicked()
-                {
-                    r.enabled = !r.enabled
-                }
-                let p = ui.painter();
-                p.rect(
-                    rect,
-                    7.,
-                    if row.hovered() { LINE } else { CARD },
-                    Stroke::new(1_f32, if selected { ACCENT } else { LINE }),
-                    StrokeKind::Inside,
-                );
-                p.rect_filled(
-                    toggle,
-                    8.,
-                    if r.enabled {
-                        ACCENT
+            }
+        }
+        if self.goal.is_none()
+            && self.selected.is_none()
+            && let Some(&(g, r)) = rows.first()
+        {
+            self.focus(g, r)
+        }
+        if rows.is_empty() {
+            ui.weak(if self.status == 5 {
+                l.choose
+            } else {
+                l.no_rows
+            });
+        }
+        ScrollArea::vertical()
+            .id_salt(("goals", self.status, &q))
+            .auto_shrink([false, false])
+            .show_rows(ui, 48., rows.len(), |ui, range| {
+                for &(g, r) in &rows[range] {
+                    let clicked = if let Some(i) = g {
+                        let goal = &self.catalog[i];
+                        let (ns, path) = goal.id.split_once(':').unwrap_or(("", &goal.id));
+                        let active = edits
+                            .get(&goal.id)
+                            .into_iter()
+                            .flatten()
+                            .filter(|&&j| self.project.rules[j].enabled)
+                            .count();
+                        row(
+                            ui,
+                            goal.name(reg, t.russian),
+                            &format!("{path}, {ns}"),
+                            self.goal == g,
+                            active,
+                        )
                     } else {
-                        Color32::DARK_GRAY
-                    },
-                );
-                p.circle_filled(
-                    pos2(
-                        if r.enabled {
-                            toggle.right() - 8.
-                        } else {
-                            toggle.left() + 8.
-                        },
-                        toggle.center().y,
-                    ),
-                    5.,
-                    Color32::WHITE,
-                );
-                let p = p.with_clip_rect(row.rect.intersect(ui.clip_rect()));
-                p.text(
-                    rect.min + vec2(9., 9.),
-                    Align2::LEFT_TOP,
-                    &r.name,
-                    FontId::proportional(14.),
-                    Color32::WHITE,
-                );
-                p.text(
-                    rect.min + vec2(9., 32.),
-                    Align2::LEFT_TOP,
-                    format!("{} · {} {}", subtitle, l.actions, r.actions.len()),
-                    FontId::proportional(11.),
-                    Color32::LIGHT_GRAY,
-                );
-            }
-            if let Some(i) = next {
-                self.select(Some(i))
-            }
-        });
+                        let rule = &self.project.rules[r.unwrap()];
+                        row(
+                            ui,
+                            &rule.name,
+                            l.targets[kind(&rule.target)],
+                            self.goal.is_none() && self.selected == r,
+                            rule.enabled as usize,
+                        )
+                    };
+                    if clicked {
+                        self.focus(g, r)
+                    }
+                }
+            });
     }
     #[allow(clippy::too_many_arguments)]
     pub fn show(
@@ -415,7 +694,26 @@ impl LootView {
                 .with_max_x(area.right() - right - 10.),
         ));
         let mut c = ui.new_child(child("loot_right", area.with_min_x(area.right() - right)));
-        self.list(&mut a, l);
+        let key = (reg.entries.as_ptr() as usize, reg.entries.len());
+        if self.reg_key != Some(key) {
+            self.reg_key = Some(key);
+            let old = self.goal.map(|i| self.catalog[i].id.clone());
+            self.catalog = catalog(reg, self.regs.as_ref(), &self.local);
+            self.index = self
+                .catalog
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (g.id.clone(), i))
+                .collect();
+            self.native = Native::default();
+            if let Some(id) = old {
+                self.goal = self.index.get(&id).copied();
+            }
+            if self.goal.is_none() && self.selected.is_none() {
+                self.status = self.catalog.first().map_or(5, |g| g.tab);
+            }
+        }
+        self.list(&mut a, t, reg);
         c.weak(l.hint);
         if mode.busy && registry.is_none() {
             c.spinner();
@@ -427,7 +725,7 @@ impl LootView {
             textures: &view.textures,
             height: c.available_height(),
             tags: false,
-            enabled: self.selected.is_some(),
+            enabled: self.selected.is_some() || self.goal.is_some(),
             selected: None,
         }
         .show(&mut c, t);
@@ -440,18 +738,131 @@ impl LootView {
                 .iter()
                 .map(|e| (e.id.clone(), e.source.to_string())),
         );
-        if let Some(e) = result.picked
-            && let Some(i) = self.selected
-        {
-            pick(&mut self.project.rules[i], self.slot.take(), e.id.clone());
-        }
+        let picked = result.picked.map(|e| e.id.clone());
+        let max_footer = b.available_height() * 0.43;
+        let footer = self.footer_height.max(90.).min(max_footer);
+        let body_height = (b.available_height() - footer - b.spacing().item_spacing.y).max(0.);
         ScrollArea::vertical()
-            .id_salt(("loot_form", self.selected))
+            .id_salt((
+                "loot_form",
+                self.goal,
+                self.selected.filter(|_| self.goal.is_none()),
+            ))
             .auto_shrink([false, false])
+            .max_height(body_height)
             .show(&mut b, |ui| {
-                ui.spacing_mut().item_spacing = vec2(6., 7.);
-                if let Some(i) = self.selected {
-                    let r = &mut self.project.rules[i];
+                ui.spacing_mut().item_spacing = vec2(6., 6.);
+                if let Some(idx) = self.goal {
+                    let goal = &self.catalog[idx];
+                    self.native.request(
+                        goal,
+                        &self.root,
+                        assets,
+                        self.local.get(&goal.id),
+                        reg,
+                        ui.ctx(),
+                    );
+                    let matches: Vec<_> = self
+                        .project
+                        .rules
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| exact_table(&r.target).as_ref() == Some(&goal.id))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if self.selected.is_none() && !matches.is_empty() {
+                        self.selected = matches.first().copied();
+                    }
+                    let mut reset = false;
+                    card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.heading(goal.name(reg, t.russian));
+                        ui.horizontal_wrapped(|ui| {
+                            for id in std::iter::once(&goal.id).chain(goal.related.iter()) {
+                                if ui.button(RichText::new(id).monospace()).clicked() {
+                                    ui.ctx().copy_text(id.clone())
+                                }
+                            }
+                        });
+                        if matches.len() > 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                for &i in &matches {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.selected,
+                                            Some(i),
+                                            &self.project.rules[i].name,
+                                        )
+                                        .changed()
+                                    {
+                                        self.slot = None;
+                                    }
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(i) = self.selected {
+                                let r = &mut self.project.rules[i];
+                                ui.checkbox(&mut r.enabled, l.statuses[1]);
+                                self.direct = r.mode == LootMode::DirectTable;
+                            }
+                            let next = choice(ui, "mode", self.direct as usize, &l.modes) == 1;
+                            if self.direct != next {
+                                self.direct = next;
+                                if let Some(i) = self.selected {
+                                    let r = &mut self.project.rules[i];
+                                    r.target = goal.target(next);
+                                    r.mode = if next {
+                                        LootMode::DirectTable
+                                    } else {
+                                        LootMode::Modifier
+                                    };
+                                }
+                            }
+                            if !matches.is_empty() {
+                                reset = ui.button(l.reset).clicked();
+                            }
+                        });
+                    });
+                    if reset {
+                        for i in matches.into_iter().rev() {
+                            self.project.rules.remove(i);
+                        }
+                        self.select(None);
+                        return;
+                    }
+                }
+                let mut draft = self.goal.map(|i| {
+                    let goal = &self.catalog[i];
+                    LootRule {
+                        id: String::new(),
+                        name: goal.name(reg, t.russian).into(),
+                        enabled: true,
+                        mode: if self.direct {
+                            LootMode::DirectTable
+                        } else {
+                            LootMode::Modifier
+                        },
+                        target: goal.target(self.direct),
+                        conditions: vec![],
+                        actions: vec![],
+                    }
+                });
+                let mut duplicate = false;
+                let mut delete = false;
+                if let Some(r) = self
+                    .selected
+                    .map(|i| &mut self.project.rules[i])
+                    .or(draft.as_mut())
+                {
+                    if let Some(id) = picked {
+                        let slot = self.slot;
+                        pick(r, slot, id);
+                        if !matches!(slot, Some(Slot::Pool(_))) {
+                            self.slot = None
+                        }
+                    }
+                    let had_edits = !r.actions.is_empty() || !r.conditions.is_empty();
                     let mut form = Form {
                         l,
                         regs: self.regs.as_ref(),
@@ -459,14 +870,16 @@ impl LootView {
                         view,
                         visible: &mut visible,
                         reg,
+                        russian: t.russian,
                     };
-                    let mut duplicate = false;
-                    let mut delete = false;
-                    ui.push_id(r.id.clone(), |ui| {
+                    if self.goal.is_some() {
+                        form.native(ui, r, &self.native);
+                    } else {
                         card().show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 ui.strong(l.target);
+                                ui.checkbox(&mut r.enabled, l.statuses[1]);
                                 duplicate = ui.button(l.duplicate).clicked();
                                 delete = ui.button(l.remove).clicked();
                             });
@@ -477,22 +890,49 @@ impl LootView {
                             );
                             form.target(ui, r);
                         });
-                        form.conditions(ui, r);
-                        form.actions(ui, r);
+                    }
+                    form.conditions(ui, r);
+                    form.actions(ui, r);
+                    delete |= self.goal.is_some()
+                        && had_edits
+                        && r.actions.is_empty()
+                        && r.conditions.is_empty();
+                } else {
+                    ui.weak(if self.status == 5 {
+                        l.choose
+                    } else {
+                        l.no_rows
                     });
+                }
+                if let Some(i) = self.selected {
                     if duplicate {
                         let mut copy = self.project.rules[i].clone();
                         copy.name.push_str(" (2)");
                         self.append(copy)
                     } else if delete {
                         self.project.rules.remove(i);
-                        self.select(self.project.rules.len().checked_sub(1).map(|n| i.min(n)))
+                        self.select(None);
                     }
-                } else {
-                    ui.weak(l.choose);
+                } else if let Some(r) = draft
+                    && (!r.actions.is_empty() || !r.conditions.is_empty())
+                {
+                    let slot = self.slot;
+                    self.append(r);
+                    self.slot = slot;
                 }
+            });
+        let bottom = ScrollArea::vertical()
+            .id_salt("loot_footer")
+            .max_height(max_footer)
+            .auto_shrink([false, true])
+            .show(&mut b, |ui| {
                 self.preview(ui, t, view.profile, mode.writable);
             });
+        let measured = bottom.content_size.y.min(max_footer);
+        if (measured - self.footer_height).abs() > 0.5 {
+            self.footer_height = measured;
+            ui.ctx().request_repaint();
+        }
         view.load_icons(ui.ctx(), assets, visible);
         if let Some((p, v)) = previous
             && (p != self.project || v != self.version)
@@ -542,21 +982,25 @@ impl LootView {
                         }
                     });
             }
-            Frame::new()
-                .fill(Color32::from_rgb(17, 19, 25))
-                .inner_margin(7)
-                .corner_radius(5)
+            CollapsingHeader::new(l.code)
+                .default_open(true)
                 .show(ui, |ui| {
-                    ScrollArea::both()
-                        .id_salt("loot_code")
-                        .max_height(190.)
-                        .auto_shrink([false, true])
+                    Frame::new()
+                        .fill(Color32::from_rgb(17, 19, 25))
+                        .inner_margin(7)
+                        .corner_radius(5)
                         .show(ui, |ui| {
-                            ui.add(
-                                Label::new(RichText::new(&out.script).monospace())
-                                    .extend()
-                                    .selectable(true),
-                            );
+                            ScrollArea::both()
+                                .id_salt("loot_code")
+                                .max_height(110.)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        Label::new(RichText::new(&out.script).monospace())
+                                            .extend()
+                                            .selectable(true),
+                                    );
+                                });
                         });
                 });
             ui.horizontal_wrapped(|ui| {
@@ -582,6 +1026,7 @@ impl LootView {
     }
 }
 struct Form<'a> {
+    russian: bool,
     l: &'a LootText,
     regs: Option<&'a Registries>,
     slot: &'a mut Option<Slot>,
@@ -653,10 +1098,119 @@ enum Lookup {
     Structure,
 }
 impl Form<'_> {
+    fn native(&mut self, ui: &mut Ui, r: &mut LootRule, data: &Native) {
+        let l = self.l;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            CollapsingHeader::new(l.native)
+                .default_open(true)
+                .show(ui, |ui| {
+                    if data.rx.is_some() {
+                        ui.spinner();
+                        return;
+                    }
+                    let Some(table) = &data.table else {
+                        ui.weak(l.unknown);
+                        return;
+                    };
+                    if table.pools.is_empty() {
+                        ui.weak(l.entry[3]);
+                    }
+                    for (i, pool) in table.pools.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("#{}", i + 1));
+                            ui.weak(format!(
+                                "{} {}–{}   {} {:.1} %",
+                                l.rolls, pool.rolls_min, pool.rolls_max, l.chance, pool.chance_pct
+                            ));
+                        });
+                        let total = pool.entries.iter().map(|e| e.weight as f64).sum::<f64>();
+                        for e in &pool.entries {
+                            ui.horizontal_wrapped(|ui| {
+                                let item_id = if let EntryKind::Item(id) = &e.kind {
+                                    Some(id)
+                                } else {
+                                    None
+                                };
+                                let removed = item_id.and_then(|id| {
+                                    r.actions.iter().position(
+                                        |a| matches!(a,A::RemoveLoot{filter:F::Id(x)} if x==id),
+                                    )
+                                });
+                                let label = match &e.kind {
+                                    EntryKind::Item(id) => {
+                                        self.slot(ui, Slot::Native, id);
+                                        resource(self.reg, Kind::Item, id)
+                                            .map_or(id.as_str(), |v| v.display_name(self.russian))
+                                            .to_string()
+                                    }
+                                    EntryKind::Empty => l.entry[3].into(),
+                                    EntryKind::Tag(tag) => format!("#{tag}"),
+                                    EntryKind::Other(s) => s.clone(),
+                                };
+                                let text = RichText::new(label);
+                                ui.label(if removed.is_some() {
+                                    text.weak().strikethrough()
+                                } else {
+                                    text
+                                });
+                                ui.weak(format!("{} {}–{}", l.count, e.count_min, e.count_max));
+                                ui.colored_label(
+                                    Color32::LIGHT_BLUE,
+                                    format!("{:.1} %", 100. * e.weight as f64 / total),
+                                )
+                                .on_hover_text(l.share);
+                                if let Some(id) = item_id {
+                                    if ui
+                                        .button(if removed.is_some() { l.undo } else { l.exclude })
+                                        .clicked()
+                                    {
+                                        if let Some(j) = removed {
+                                            r.actions.remove(j);
+                                            *self.slot = None;
+                                        } else {
+                                            r.actions.push(A::RemoveLoot {
+                                                filter: F::Id(id.clone()),
+                                            })
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            r.mode == LootMode::Modifier && removed.is_none(),
+                                            Button::new(l.swap),
+                                        )
+                                        .clicked()
+                                    {
+                                        let index = r.actions.len();
+                                        r.actions.push(A::ReplaceLoot {
+                                            filter: F::Id(id.clone()),
+                                            replacement: item(String::new()),
+                                            preserve_count: true,
+                                        });
+                                        *self.slot = Some(Slot::Entry(index, None));
+                                    }
+                                }
+                            });
+                        }
+                        ui.separator();
+                    }
+                });
+        });
+    }
+
     fn slot(&mut self, ui: &mut Ui, key: Slot, id: &str) {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::splat(36.),
+            if key == Slot::Native {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
         let active = *self.slot == Some(key);
-        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, self.l.slot));
+        if key != Slot::Native {
+            resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, self.l.slot));
+        }
         if resp.clicked() {
             *self.slot = (!active).then_some(key)
         }
@@ -682,11 +1236,8 @@ impl Form<'_> {
         } else {
             design::paint_diamond(p, rect.shrink(10.), Color32::GRAY);
             if !id.is_empty() && ui.is_rect_visible(rect) && !self.view.textures.contains_key(id) {
-                let src = self
-                    .reg
-                    .entries
-                    .iter()
-                    .find(|e| e.id == id)
+                let src = resource(self.reg, Kind::Item, id)
+                    .or_else(|| resource(self.reg, Kind::Block, id))
                     .map(|e| e.source.to_string())
                     .unwrap_or_default();
                 self.visible.push((id.into(), src));
@@ -1051,6 +1602,9 @@ impl Form<'_> {
                                     tag_id: String::new(),
                                 },
                             };
+                            if i == 6 || i == 7 {
+                                *self.slot = Some(Slot::Condition(r.conditions.len()));
+                            }
                             r.conditions.push(LootConditionRule {
                                 negate: false,
                                 condition,
@@ -1062,102 +1616,110 @@ impl Form<'_> {
             });
             let mut remove = None;
             for (i, c) in r.conditions.iter_mut().enumerate() {
-                ui.separator();
                 ui.push_id(("condition", i), |ui| {
-                    let k = match c.condition {
-                        C::RandomChance { .. } => 0,
-                        C::RandomChanceWithLooting { .. } => 1,
-                        C::KilledByPlayer => 2,
-                        C::Biome { .. } => 3,
-                        C::Dimension { .. } => 4,
-                        C::Structure { .. } => 5,
-                        C::MainHand { .. } => 6,
-                        C::Tool { .. } => 7,
-                        C::Weather { .. } => 8,
-                        C::Time { .. } => 9,
-                        C::DamageSourceTag { .. } => 10,
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(l.condition[k]);
-                        ui.checkbox(&mut c.negate, l.not);
-                        if clear(ui) {
-                            remove = Some(i)
-                        }
-                    });
-                    match &mut c.condition {
-                        C::Biome { ids_or_tags: ids }
-                        | C::Dimension { ids }
-                        | C::Structure {
-                            ids_or_tags: ids, ..
-                        } => {
-                            if let Some(v) = self.search(
-                                ui,
-                                match k {
-                                    3 => Lookup::Biome,
-                                    4 => Lookup::Dimension,
-                                    _ => Lookup::Structure,
-                                },
-                            ) {
-                                insert(ids, v)
-                            }
-                            ui.horizontal_wrapped(|ui| chips(ui, ids));
-                            if let C::Structure { exact, .. } = &mut c.condition {
-                                ui.checkbox(exact, l.exact);
-                            }
-                        }
-                        other => {
-                            ui.horizontal_wrapped(|ui| match other {
-                                C::RandomChance { probability } => {
-                                    percent(ui, l.chance, probability)
+                    Frame::new()
+                        .fill(LINE)
+                        .corner_radius(8)
+                        .inner_margin(5)
+                        .show(ui, |ui| {
+                            let k = match c.condition {
+                                C::RandomChance { .. } => 0,
+                                C::RandomChanceWithLooting { .. } => 1,
+                                C::KilledByPlayer => 2,
+                                C::Biome { .. } => 3,
+                                C::Dimension { .. } => 4,
+                                C::Structure { .. } => 5,
+                                C::MainHand { .. } => 6,
+                                C::Tool { .. } => 7,
+                                C::Weather { .. } => 8,
+                                C::Time { .. } => 9,
+                                C::DamageSourceTag { .. } => 10,
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(l.condition[k]);
+                                ui.toggle_value(&mut c.negate, l.not);
+                                if clear(ui) {
+                                    remove = Some(i)
                                 }
-                                C::RandomChanceWithLooting {
-                                    base,
-                                    per_level,
-                                    max_level,
-                                } => {
-                                    percent(ui, l.chance, base);
-                                    percent(ui, l.level, per_level);
-                                    ui.label(l.limit);
-                                    ui.add(DragValue::new(max_level));
+                                if let C::RandomChance { probability } = &mut c.condition {
+                                    percent(ui, "", probability);
                                 }
-                                C::MainHand { filter } | C::Tool { filter } => {
-                                    self.filter(ui, filter, Slot::Condition(i))
-                                }
-                                C::Weather {
-                                    raining,
-                                    thundering,
-                                } => {
-                                    for (label, x) in [(l.rain, raining), (l.storm, thundering)] {
-                                        ui.label(label);
-                                        let states = [None, Some(true), Some(false)];
-                                        *x = states[choice(
-                                            ui,
-                                            label,
-                                            states.iter().position(|v| v == x).unwrap(),
-                                            &l.tri,
-                                        )];
-                                    }
-                                }
-                                C::Time { period, min, max } => {
-                                    let mut on = period.is_some();
-                                    if ui.checkbox(&mut on, l.period).changed() {
-                                        *period = on.then_some(24000)
-                                    }
-                                    if let Some(v) = period {
-                                        ui.add(DragValue::new(v));
-                                    }
-                                    ui.label(l.bounds[0]);
-                                    ui.add(DragValue::new(min));
-                                    ui.label(l.bounds[1]);
-                                    ui.add(DragValue::new(max));
-                                }
-                                C::DamageSourceTag { tag_id } => {
-                                    field(ui, tag_id, "ID");
-                                }
-                                _ => (),
                             });
-                        }
-                    }
+                            match &mut c.condition {
+                                C::Biome { ids_or_tags: ids }
+                                | C::Dimension { ids }
+                                | C::Structure {
+                                    ids_or_tags: ids, ..
+                                } => {
+                                    if let Some(v) = self.search(
+                                        ui,
+                                        match k {
+                                            3 => Lookup::Biome,
+                                            4 => Lookup::Dimension,
+                                            _ => Lookup::Structure,
+                                        },
+                                    ) {
+                                        insert(ids, v)
+                                    }
+                                    ui.horizontal_wrapped(|ui| chips(ui, ids));
+                                    if let C::Structure { exact, .. } = &mut c.condition {
+                                        ui.checkbox(exact, l.exact);
+                                    }
+                                }
+                                C::RandomChance { .. } | C::KilledByPlayer => (),
+                                other => {
+                                    ui.horizontal_wrapped(|ui| match other {
+                                        C::RandomChanceWithLooting {
+                                            base,
+                                            per_level,
+                                            max_level,
+                                        } => {
+                                            percent(ui, l.chance, base);
+                                            percent(ui, l.level, per_level);
+                                            ui.label(l.limit);
+                                            ui.add(DragValue::new(max_level));
+                                        }
+                                        C::MainHand { filter } | C::Tool { filter } => {
+                                            self.filter(ui, filter, Slot::Condition(i))
+                                        }
+                                        C::Weather {
+                                            raining,
+                                            thundering,
+                                        } => {
+                                            for (label, x) in
+                                                [(l.rain, raining), (l.storm, thundering)]
+                                            {
+                                                ui.label(label);
+                                                let states = [None, Some(true), Some(false)];
+                                                *x = states[choice(
+                                                    ui,
+                                                    label,
+                                                    states.iter().position(|v| v == x).unwrap(),
+                                                    &l.tri,
+                                                )];
+                                            }
+                                        }
+                                        C::Time { period, min, max } => {
+                                            let mut on = period.is_some();
+                                            if ui.checkbox(&mut on, l.period).changed() {
+                                                *period = on.then_some(24000)
+                                            }
+                                            if let Some(v) = period {
+                                                ui.add(DragValue::new(v));
+                                            }
+                                            ui.label(l.bounds[0]);
+                                            ui.add(DragValue::new(min));
+                                            ui.label(l.bounds[1]);
+                                            ui.add(DragValue::new(max));
+                                        }
+                                        C::DamageSourceTag { tag_id } => {
+                                            field(ui, tag_id, "ID");
+                                        }
+                                        _ => (),
+                                    });
+                                }
+                            }
+                        });
                 });
             }
             if let Some(i) = remove {
@@ -1199,6 +1761,11 @@ impl Form<'_> {
                     ore_fortune,
                 } => {
                     self.slot(ui, key, id);
+                    if let Some(name) = resource(self.reg, Kind::Item, id)
+                        .and_then(|e| e.names.display(self.russian))
+                    {
+                        ui.strong(name);
+                    }
                     field(ui, id, "ID");
                     range(ui, l.count, count);
                     let mut p = chance.unwrap_or(1.);
@@ -1220,6 +1787,132 @@ impl Form<'_> {
             }
         });
     }
+    fn action(&mut self, ui: &mut Ui, i: usize, a: &mut A) {
+        let l = self.l;
+        match a {
+            A::AddEntry(e) => self.entry(ui, e, Slot::Entry(i, None)),
+            A::AddWeightedPool {
+                rolls,
+                bonus_rolls,
+                entries,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    range(ui, l.rolls, rolls);
+                    optional_range(ui, l.bonus, bonus_rolls);
+                });
+                let total = entries
+                    .iter()
+                    .map(|e| e.weight.max(0) as f64)
+                    .sum::<f64>()
+                    .max(1.);
+                let mut del = None;
+                for (j, e) in entries.iter_mut().enumerate() {
+                    ui.push_id(j, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let simple = match &mut e.entry {
+                                E::Item {
+                                    id,
+                                    count,
+                                    chance: None,
+                                    looting_bonus: None,
+                                    ore_fortune: false,
+                                } if !id.is_empty() => {
+                                    self.slot(ui, Slot::Entry(i, Some(j)), id);
+                                    ui.label(
+                                        resource(self.reg, Kind::Item, id)
+                                            .map_or(id.as_str(), |v| v.display_name(self.russian)),
+                                    )
+                                    .on_hover_text(id.as_str());
+                                    range(ui, l.count, count);
+                                    true
+                                }
+                                E::Empty => {
+                                    ui.weak(l.entry[3]);
+                                    true
+                                }
+                                _ => false,
+                            };
+                            ui.label(l.weight);
+                            ui.add(DragValue::new(&mut e.weight).range(1..=i32::MAX));
+                            ui.colored_label(
+                                Color32::LIGHT_BLUE,
+                                format!("{:.2} %", 100. * e.weight as f64 / total),
+                            );
+                            if clear(ui) {
+                                del = Some(j)
+                            }
+                            if simple {
+                                ui.menu_button(l.advanced, |ui| {
+                                    ui.set_max_width(360.);
+                                    self.entry(ui, &mut e.entry, Slot::Entry(i, Some(j)));
+                                });
+                            } else {
+                                self.entry(ui, &mut e.entry, Slot::Entry(i, Some(j)));
+                            }
+                        });
+                    });
+                }
+                if let Some(j) = del {
+                    entries.remove(j);
+                    *self.slot = None;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(l.plus_entry).clicked() {
+                        *self.slot = Some(Slot::Entry(i, Some(entries.len())));
+                        entries.push(WeightedLootEntry {
+                            entry: item(String::new()),
+                            weight: 1,
+                        })
+                    }
+                    if ui.button(l.empty).clicked() {
+                        entries.push(WeightedLootEntry {
+                            entry: E::Empty,
+                            weight: 1,
+                        })
+                    }
+                });
+            }
+            A::RemoveLoot { filter } => {
+                ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i)));
+            }
+            A::ReplaceLoot {
+                filter,
+                replacement,
+                preserve_count,
+            } => {
+                if let (F::Id(from), E::Item { id: to, .. }) = (&mut *filter, &mut *replacement) {
+                    ui.horizontal_wrapped(|ui| {
+                        self.slot(ui, Slot::Filter(i), from);
+                        ui.add(
+                            TextEdit::singleline(from)
+                                .desired_width(125.)
+                                .hint_text("ID"),
+                        );
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                        design::paint_chevron(ui.painter(), rect, true, Color32::LIGHT_GRAY);
+                        self.slot(ui, Slot::Entry(i, None), to);
+                        ui.add(TextEdit::singleline(to).desired_width(125.).hint_text("ID"));
+                        ui.checkbox(preserve_count, l.preserve);
+                    });
+                    ui.collapsing(l.advanced, |ui| {
+                        ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i)));
+                        self.entry(ui, replacement, Slot::Entry(i, None));
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i)));
+                    self.entry(ui, replacement, Slot::Entry(i, None));
+                    ui.checkbox(preserve_count, l.preserve);
+                }
+            }
+            A::DropExperience { amount } => {
+                ui.horizontal_wrapped(|ui| range(ui, l.count, amount));
+            }
+            A::RemoveTag { tag_id: id } | A::RemoveReference { table_id: id } => {
+                field(ui, id, "ID");
+            }
+            A::ClearTable => (),
+        }
+    }
     fn actions(&mut self, ui: &mut Ui, r: &mut LootRule) {
         let l = self.l;
         card().show(ui, |ui| {
@@ -1227,20 +1920,18 @@ impl Form<'_> {
             ui.strong(l.actions);
             ui.horizontal_wrapped(|ui| {
                 for (i, s) in l.action.iter().enumerate() {
-                    if i >= 5 && r.mode != LootMode::DirectTable {
+                    if (i >= 5 && r.mode != LootMode::DirectTable)
+                        || (matches!(i, 3 | 4) && r.mode == LootMode::DirectTable)
+                    {
                         continue;
                     }
                     if ui.button(format!("+ {s}")).clicked() {
-                        *self.slot = None;
                         let action = match i {
                             0 => A::AddEntry(item(String::new())),
                             1 => A::AddWeightedPool {
                                 rolls: one(),
                                 bonus_rolls: None,
-                                entries: vec![WeightedLootEntry {
-                                    entry: item(String::new()),
-                                    weight: 1,
-                                }],
+                                entries: vec![],
                             },
                             2 => A::RemoveLoot {
                                 filter: F::Id(String::new()),
@@ -1259,6 +1950,13 @@ impl Form<'_> {
                                 table_id: String::new(),
                             },
                         };
+                        let idx = r.actions.len();
+                        *self.slot = match i {
+                            0 => Some(Slot::Entry(idx, None)),
+                            1 => Some(Slot::Pool(idx)),
+                            2 | 3 => Some(Slot::Filter(idx)),
+                            _ => None,
+                        };
                         r.actions.push(action);
                     }
                 }
@@ -1267,91 +1965,46 @@ impl Form<'_> {
             for (i, a) in r.actions.iter_mut().enumerate() {
                 ui.separator();
                 ui.push_id(("action", i), |ui| {
-                    let k = match a {
-                        A::AddEntry(_) => 0,
-                        A::AddWeightedPool { .. } => 1,
-                        A::RemoveLoot { .. } => 2,
-                        A::ReplaceLoot { .. } => 3,
-                        A::DropExperience { .. } => 4,
-                        A::ClearTable => 5,
-                        A::RemoveTag { .. } => 6,
-                        A::RemoveReference { .. } => 7,
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(l.action[k]);
-                        if clear(ui) {
-                            remove = Some(i)
-                        }
-                    });
-                    match a {
-                        A::AddEntry(e) => self.entry(ui, e, Slot::Entry(i, None)),
-                        A::AddWeightedPool {
-                            rolls,
-                            bonus_rolls,
-                            entries,
-                        } => {
-                            ui.horizontal_wrapped(|ui| {
-                                range(ui, l.rolls, rolls);
-                                optional_range(ui, l.bonus, bonus_rolls);
-                            });
-                            let total = entries
-                                .iter()
-                                .map(|e| e.weight.max(0) as f64)
-                                .sum::<f64>()
-                                .max(1.);
-                            let mut del = None;
-                            for (j, e) in entries.iter_mut().enumerate() {
-                                ui.push_id(j, |ui| {
+                    let active = *self.slot == Some(Slot::Pool(i));
+                    let panel = ui
+                        .scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
+                            card()
+                                .fill(Color32::from_rgb(34, 37, 46))
+                                .stroke(Stroke::new(1_f32, if active { ACCENT } else { LINE }))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let k = match a {
+                                        A::AddEntry(_) => 0,
+                                        A::AddWeightedPool { .. } => 1,
+                                        A::RemoveLoot { .. } => 2,
+                                        A::ReplaceLoot { .. } => 3,
+                                        A::DropExperience { .. } => 4,
+                                        A::ClearTable => 5,
+                                        A::RemoveTag { .. } => 6,
+                                        A::RemoveReference { .. } => 7,
+                                    };
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(l.weight);
-                                        ui.add(DragValue::new(&mut e.weight).range(1..=i32::MAX));
-                                        ui.weak(format!("{:.2} %", 100. * e.weight as f64 / total));
+                                        ui.strong(l.action[k]);
+                                        if k == 1
+                                            && ui
+                                                .selectable_label(
+                                                    active,
+                                                    if active { l.active_pool } else { l.pool },
+                                                )
+                                                .clicked()
+                                        {
+                                            *self.slot = (!active).then_some(Slot::Pool(i));
+                                        }
                                         if clear(ui) {
-                                            del = Some(j)
+                                            remove = Some(i)
                                         }
                                     });
-                                    self.entry(ui, &mut e.entry, Slot::Entry(i, Some(j)));
-                                });
-                            }
-                            if let Some(j) = del {
-                                entries.remove(j);
-                                *self.slot = None;
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button(l.plus_entry).clicked() {
-                                    *self.slot = None;
-                                    entries.push(WeightedLootEntry {
-                                        entry: item(String::new()),
-                                        weight: 1,
-                                    })
-                                }
-                                if ui.button(l.empty).clicked() {
-                                    entries.push(WeightedLootEntry {
-                                        entry: E::Empty,
-                                        weight: 1,
-                                    })
-                                }
-                            });
-                        }
-                        A::RemoveLoot { filter } | A::ReplaceLoot { filter, .. } => {
-                            ui.horizontal_wrapped(|ui| self.filter(ui, filter, Slot::Filter(i)));
-                            if let A::ReplaceLoot {
-                                replacement,
-                                preserve_count,
-                                ..
-                            } = a
-                            {
-                                self.entry(ui, replacement, Slot::Entry(i, None));
-                                ui.checkbox(preserve_count, l.preserve);
-                            }
-                        }
-                        A::DropExperience { amount } => {
-                            ui.horizontal_wrapped(|ui| range(ui, l.count, amount));
-                        }
-                        A::RemoveTag { tag_id: id } | A::RemoveReference { table_id: id } => {
-                            field(ui, id, "ID");
-                        }
-                        A::ClearTable => (),
+                                    self.action(ui, i, a);
+                                })
+                        })
+                        .response;
+                    if matches!(a, A::AddWeightedPool { .. }) && panel.clicked() {
+                        *self.slot = Some(Slot::Pool(i));
                     }
                 });
             }

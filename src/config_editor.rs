@@ -1161,12 +1161,18 @@ mod tests {
             let tmp = tempfile::tempdir()?;
             let game = tmp.path().join("minecraft");
             fs::create_dir_all(game.join("mods"))?;
+            let tables = game.join("kubejs/data/demo/loot_table/entities");
+            fs::create_dir_all(&tables)?;
+            fs::write(
+                tables.join("mob.json"),
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"demo:bone"}]}]}"#,
+            )?;
             if language == Language::Russian {
                 let dump = game.join(".modklin/dump");
                 fs::create_dir_all(&dump)?;
                 fs::write(
                     dump.join("registries.json"),
-                    r#"{"source":"integrated_server","entities":[{"id":"demo:mob","name":"Зомби","category":"monster"}],"entity_tags":{},"biomes":[],"biome_tags":{},"dimensions":[],"structures":[],"placed_features":[],"loot_tables":[],"advancements":[],"mob_effects":[],"enchantments":[]}"#,
+                    r#"{"source":"integrated_server","entities":[{"id":"demo:mob","name":"Зомби","category":"monster"}],"entity_tags":{},"biomes":[],"biome_tags":{},"dimensions":[],"structures":[],"placed_features":[],"loot_tables":[{"id":"demo:entities/mob","kind":"entity"}],"advancements":[],"mob_effects":[],"enchantments":[]}"#,
                 )?;
             }
             fs::write(tmp.path().join("mmc-pack.json"), br#"{"components":[]}"#)?;
@@ -1216,6 +1222,9 @@ mod tests {
             macro_rules! click {
                 ($label:expr) => {{
                     let label = $label;
+                    // Allow newly inserted rows and the preview panel to settle.
+                    frame(vec![]);
+                    frame(vec![]);
                     let mut point = None;
                     for _ in 0..50 {
                         let out = frame(vec![]);
@@ -1241,6 +1250,31 @@ mod tests {
             }
             frame(vec![]);
             click!(l.title);
+            click!(l.exclude);
+            assert!(pos(&frame(vec![]), "entities/mob, demo").is_some());
+            if language == Language::Russian {
+                assert!(pos(&frame(vec![]), "Зомби").is_some());
+            }
+            click!(l.undo);
+            assert!(pos(&frame(vec![]), l.reset).is_none());
+            click!(l.swap);
+            click!("demo:gem");
+            click!("LootJS 2 (1.20.1)");
+            assert!(
+                frame(vec![])
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(x)
+                if x.galley.text().contains("addEntityLootModifier('demo:mob')")
+                    && x.galley.text().contains(".replaceLoot('demo:bone'")
+                    && x.galley.text().contains("demo:gem")))
+            );
+            click!(l.reset);
+            click!("demo:gem");
+            assert!(pos(&frame(vec![]), l.reset).is_some());
+            click!(l.exclude);
+            click!(l.tabs[5]);
+            assert!(pos(&frame(vec![]), l.new_rule).is_some());
             click!(l.new_rule);
             click!(l.starters[0]);
             click!(l.query);
@@ -1251,11 +1285,13 @@ mod tests {
                 frame(vec![Event::Text("demo:mob".into())]);
                 click!(l.add);
             }
+            click!(l.remove);
+            click!(&format!("{} (1)", l.tabs[4]));
+            assert!(pos(&frame(vec![]), "demo:entities/mob").is_some());
             click!(l.add_condition);
             click!(l.condition[2]);
             click!(&format!("+ {}", l.action[1]));
-            click!(l.slot);
-            click!("demo:gem");
+
             click!("demo:gem");
             click!(l.empty);
             click!("LootJS 2 (1.20.1)");
@@ -1278,15 +1314,16 @@ mod tests {
             let p = LootPatchset::load(&game)?;
             assert_eq!(p.rules.len(), 1);
             assert!(
-                matches!(&p.rules[0].actions[..],[
-                LootActionRule::AddWeightedPool{entries,..},
-                LootActionRule::AddEntry(LootEntrySpec::Item{id,..})
-            ] if id=="demo:gem" && entries.len()==2),
+                matches!(&p.rules[0].actions[..], [
+                    LootActionRule::AddEntry(LootEntrySpec::Item{id,..}),
+                    LootActionRule::RemoveLoot{filter:ItemFilterSpec::Id(old)},
+                    LootActionRule::AddWeightedPool{entries,..}
+                ] if id=="demo:gem" && old=="demo:bone" && entries.len()==2),
                 "{p:?}"
             );
             let js = fs::read_to_string(script)?;
             assert!(
-                js.contains("addEntityModifier('demo:mob').killedByPlayer().pool("),
+                js.contains("addEntityModifier('demo:mob').killedByPlayer()"),
                 "{js}"
             );
             assert!(
