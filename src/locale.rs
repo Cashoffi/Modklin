@@ -5,6 +5,10 @@ pub enum Language {
 }
 
 pub struct LootText {
+    pub row_reset: &'static str,
+    pub modified: &'static str,
+    pub removed: &'static str,
+    pub shared_id: &'static str,
     pub advanced: &'static str,
     pub tabs: [&'static str; 6],
     pub native: &'static str,
@@ -1265,6 +1269,10 @@ const ENGLISH: Text = Text {
         native: "Current in-game drops",
         unknown: "Source table unavailable",
         reset: "Reset target edits",
+        row_reset: "Reset",
+        modified: "MODIFIED",
+        removed: "REMOVED",
+        shared_id: "This ID occurs more than once. LootJS edits all occurrences together.",
         exclude: "Remove",
         undo: "Restore",
         swap: "Replace",
@@ -2039,6 +2047,10 @@ const RUSSIAN: Text = Text {
         native: "Текущий дроп в игре",
         unknown: "Исходная таблица недоступна",
         reset: "Сбросить правки цели",
+        row_reset: "Сбросить",
+        modified: "ИЗМЕНЁН",
+        removed: "УБРАН",
+        shared_id: "ID встречается несколько раз. LootJS изменит все вхождения сразу.",
         exclude: "Убрать",
         undo: "Вернуть",
         swap: "Заменить",

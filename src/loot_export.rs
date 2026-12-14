@@ -414,7 +414,7 @@ impl Version {
                 let bounds = range(count)?;
                 let id = quote(id);
                 if old
-                    && (count.min != count.max
+                    && ((weighted && count.min != count.max)
                         || looting_bonus.is_some()
                         || *ore_fortune
                         || (weighted && chance.is_some()))
@@ -431,10 +431,15 @@ impl Version {
                     } else {
                         format!("Item.of({id}, {})", count.min)
                     }
+                } else if count.min != count.max || count.min == 0 {
+                    // The single-provider overload sets the count in LootJS 2.
+                    format!("LootEntry.of({id}).limitCount({bounds})")
                 } else {
                     format!("LootEntry.of({id}, {})", count.min)
                 };
-                if let Some(p) = chance {
+                if let Some(p) = chance
+                    && *p != 1.
+                {
                     js += &format!(".when(c => c.randomChance({}))", probability(*p)?)
                 }
                 if let Some(b) = looting_bonus {
@@ -573,6 +578,7 @@ mod tests {
             id: "r".into(),
             enabled: true,
             name: "Лут".into(),
+            native_count: 0,
             mode: LootMode::Modifier,
             target: LootTarget::Entity {
                 ids: vec!["demo:mob".into()],
@@ -610,6 +616,29 @@ mod tests {
             assert!(out.script.is_empty());
             assert_eq!(out.warnings[0].message, "Missing ID");
         }
+    }
+    #[test]
+    fn resetting_reloaded_native_pair_keeps_manual_drop_with_same_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut r = rule();
+        r.actions = vec![AddEntry(item())];
+        let manual = r.clone();
+        r.set_native(
+            0..0,
+            vec![
+                RemoveLoot {
+                    filter: ItemFilterSpec::Id("demo:gem".into()),
+                },
+                AddEntry(item()),
+            ],
+        );
+        LootPatchset { rules: vec![r] }.save(tmp.path()).unwrap();
+        let mut p = LootPatchset::load(tmp.path()).unwrap();
+        let rule = &mut p.rules[0];
+        let span = rule.native_range("demo:gem");
+        assert_eq!(span, 0..2);
+        rule.set_native(span, vec![]);
+        assert_eq!(*rule, manual);
     }
     #[test]
     fn round_trip() {

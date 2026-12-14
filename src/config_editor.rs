@@ -1165,7 +1165,7 @@ mod tests {
             fs::create_dir_all(&tables)?;
             fs::write(
                 tables.join("mob.json"),
-                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"demo:bone"}]}]}"#,
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"demo:bone","functions":[{"function":"minecraft:set_count","count":{"min":0,"max":2}}]}]}]}"#,
             )?;
             if language == Language::Russian {
                 let dump = game.join(".modklin/dump");
@@ -1209,8 +1209,10 @@ mod tests {
                 if label == "demo:gem" {
                     return crate::item_picker::item_position(out, label);
                 }
+                // A popup can reuse a label from the underlying native drop row.
                 out.shapes
                     .iter()
+                    .rev()
                     .find_map(|s| match &s.shape {
                         Shape::Text(x) if x.galley.text() == label => {
                             Some(x.pos + x.galley.size() * 0.5)
@@ -1257,6 +1259,68 @@ mod tests {
             }
             click!(l.undo);
             assert!(pos(&frame(vec![]), l.reset).is_none());
+            let preview = |out: &FullOutput| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(x) if x.galley.text().contains("LootJS.modifiers(") => {
+                            Some(x.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            };
+            click!("2");
+            frame(vec![Event::Text("5".into())]);
+            click!("LootJS 3 (1.21+)");
+            let js = preview(&frame(vec![]));
+            assert!(
+                js.contains(
+                    ".removeLoot('demo:bone').addLoot(LootEntry.of('demo:bone').setCount([0, 5])"
+                ) && !js.contains("randomChance"),
+                "{js}"
+            );
+            click!("100.0 %");
+            frame(vec![Event::Text("35".into())]);
+            for (version, method) in [
+                ("LootJS 2 (1.20.1)", "limitCount"),
+                ("LootJS 3 (1.21+)", "setCount"),
+            ] {
+                click!(version);
+                let out = frame(vec![]);
+                let js = preview(&out);
+                assert!(js.contains(&format!(".removeLoot('demo:bone').addLoot(LootEntry.of('demo:bone').{method}([0, 5]).when(c => c.randomChance(0.35))")),"{js}");
+                assert!(pos(&out, l.modified).is_some());
+                assert!(pos(&out, l.action[0]).is_none());
+            }
+            click!(l.row_reset);
+            let out = frame(vec![]);
+            assert!(pos(&out, "2").is_some() && pos(&out, "100.0 %").is_some());
+            assert!(!preview(&out).contains("demo:bone"));
+            click!(l.add_condition);
+            click!(l.condition[0]);
+            let out = frame(vec![]);
+            let value = pos(&out, "50.0 %").unwrap();
+            let on_line = |label: &str| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(x)
+                            if x.galley.text() == label
+                                && (x.pos.y + x.galley.size().y * 0.5 - value.y).abs() < 4. =>
+                        {
+                            Some(Rect::from_min_size(x.pos, x.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let name = on_line(l.condition[0]);
+            assert!(
+                on_line(l.not).right() < name.left()
+                    && name.right() + 4. < on_line("50.0 %").left()
+            );
+            click!(l.reset);
             click!(l.swap);
             click!("demo:gem");
             click!("LootJS 2 (1.20.1)");
@@ -1315,8 +1379,8 @@ mod tests {
             assert_eq!(p.rules.len(), 1);
             assert!(
                 matches!(&p.rules[0].actions[..], [
-                    LootActionRule::AddEntry(LootEntrySpec::Item{id,..}),
                     LootActionRule::RemoveLoot{filter:ItemFilterSpec::Id(old)},
+                    LootActionRule::AddEntry(LootEntrySpec::Item{id,..}),
                     LootActionRule::AddWeightedPool{entries,..}
                 ] if id=="demo:gem" && old=="demo:bone" && entries.len()==2),
                 "{p:?}"

@@ -38,7 +38,38 @@ pub struct LootRule {
     pub mode: LootMode,
     pub target: LootTarget,
     pub conditions: Vec<LootConditionRule>,
+    /// Leading actions owned by native rows. Manual actions always follow them.
+    #[serde(default)]
+    pub native_count: usize,
     pub actions: Vec<LootActionRule>,
+}
+impl LootRule {
+    pub fn native_range(&self, id: &str) -> std::ops::Range<usize> {
+        use LootActionRule::*;
+        let end = self.native_count.min(self.actions.len());
+        let actions = &self.actions[..end];
+        for (i, a) in actions.iter().enumerate() {
+            match a {
+                RemoveLoot {
+                    filter: ItemFilterSpec::Id(x),
+                } if x == id => {
+                    let pair = matches!(actions.get(i+1),Some(AddEntry(LootEntrySpec::Item{id:x,..})) if x==id);
+                    return i..i + 1 + usize::from(pair);
+                }
+                ReplaceLoot {
+                    filter: ItemFilterSpec::Id(x),
+                    ..
+                } if x == id => return i..i + 1,
+                _ => (),
+            }
+        }
+        end..end
+    }
+
+    pub fn set_native(&mut self, range: std::ops::Range<usize>, actions: Vec<LootActionRule>) {
+        self.native_count = self.native_count.min(self.actions.len()) - range.len() + actions.len();
+        self.actions.splice(range, actions);
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

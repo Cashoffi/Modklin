@@ -548,6 +548,7 @@ impl LootView {
                             mode: LootMode::Modifier,
                             target: target(i),
                             conditions: vec![],
+                            native_count: 0,
                             actions: vec![],
                         });
                         ui.close();
@@ -845,6 +846,7 @@ impl LootView {
                         },
                         target: goal.target(self.direct),
                         conditions: vec![],
+                        native_count: 0,
                         actions: vec![],
                     }
                 });
@@ -892,7 +894,7 @@ impl LootView {
                         });
                     }
                     form.conditions(ui, r);
-                    form.actions(ui, r);
+                    form.actions(ui, r, self.goal.and(self.native.table.as_ref()));
                     delete |= self.goal.is_some()
                         && had_edits
                         && r.actions.is_empty()
@@ -1074,7 +1076,9 @@ fn optional_range(ui: &mut Ui, label: &str, r: &mut Option<NumberRange>) {
     }
 }
 fn percent(ui: &mut Ui, label: &str, x: &mut f64) {
-    ui.label(label);
+    if !label.is_empty() {
+        ui.label(label);
+    }
     let mut p = *x * 100.;
     if ui
         .add(
@@ -1098,6 +1102,181 @@ enum Lookup {
     Structure,
 }
 impl Form<'_> {
+    fn native_item(
+        &mut self,
+        ui: &mut Ui,
+        r: &mut LootRule,
+        id: &str,
+        original: NumberRange,
+        base: f64,
+        shared: bool,
+    ) {
+        let l = self.l;
+        let span = r.native_range(id);
+        let removed = span.len() == 1 && matches!(r.actions[span.start], A::RemoveLoot { .. });
+        let modified = !span.is_empty() && !removed;
+        let mut count = original.clone();
+        let mut probability = base;
+        let mut replacement = None;
+        match &r.actions[span.clone()] {
+            [
+                A::RemoveLoot { .. },
+                A::AddEntry(E::Item {
+                    count: c, chance, ..
+                }),
+            ] => {
+                count = c.clone();
+                probability = chance.unwrap_or(1.);
+            }
+            [
+                A::ReplaceLoot {
+                    replacement:
+                        E::Item {
+                            id,
+                            count: c,
+                            chance,
+                            ..
+                        },
+                    preserve_count,
+                    ..
+                },
+            ] => {
+                count = c.clone();
+                probability = chance.unwrap_or(1.);
+                replacement = Some((id.clone(), *preserve_count));
+            }
+            _ => (),
+        }
+        let mut reset = false;
+        let mut remove = false;
+        let mut swap = false;
+        let mut changed = false;
+        Frame::new()
+            .inner_margin(4)
+            .corner_radius(6)
+            .stroke(Stroke::new(
+                1_f32,
+                if modified {
+                    ACCENT
+                } else {
+                    Color32::TRANSPARENT
+                },
+            ))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    self.slot(ui, Slot::Native, id);
+                    if let Some((new_id, _)) = &replacement {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                        design::paint_chevron(ui.painter(), rect, true, Color32::LIGHT_GRAY);
+                        self.slot(ui, Slot::Entry(span.start, None), new_id);
+                    }
+                    let name = resource(self.reg, Kind::Item, id)
+                        .map_or(id, |e| e.display_name(self.russian));
+                    let label = RichText::new(name);
+                    ui.label(if removed {
+                        label.weak().strikethrough()
+                    } else {
+                        label
+                    })
+                    .on_hover_text(id);
+                    if removed {
+                        ui.weak(l.removed);
+                    }
+                    if let Some((new_id, preserve)) = &mut replacement {
+                        changed |= ui
+                            .add(
+                                TextEdit::singleline(new_id)
+                                    .desired_width(125.)
+                                    .hint_text("ID"),
+                            )
+                            .changed();
+                        changed |= ui.checkbox(preserve, l.preserve).changed();
+                    }
+                    if !removed {
+                        ui.horizontal(|ui| {
+                            ui.label(l.count);
+                            let min = ui
+                                .add(DragValue::new(&mut count.min).range(0..=i32::MAX))
+                                .changed();
+                            ui.label("–");
+                            let max = ui
+                                .add(DragValue::new(&mut count.max).range(0..=i32::MAX))
+                                .changed();
+                            if min || max {
+                                if min {
+                                    count.max = count.max.max(count.min)
+                                } else {
+                                    count.min = count.min.min(count.max)
+                                }
+                                if let Some((_, preserve)) = &mut replacement {
+                                    *preserve = false
+                                }
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let old = probability;
+                            percent(ui, l.chance, &mut probability);
+                            changed |= old != probability;
+                        });
+                    }
+                    remove = ui
+                        .button(if removed { l.undo } else { l.exclude })
+                        .clicked();
+                    if !removed && replacement.is_none() && r.mode == LootMode::Modifier {
+                        swap = ui.button(l.swap).clicked();
+                    }
+                    if modified {
+                        ui.colored_label(Color32::LIGHT_BLUE, l.modified);
+                        reset = ui.button(l.row_reset).clicked();
+                    }
+                });
+                if shared {
+                    ui.weak(l.shared_id);
+                }
+            });
+        if !(reset || remove || swap || changed) {
+            return;
+        }
+        let filter = F::Id(id.into());
+        let actions = if reset || (remove && removed) {
+            vec![]
+        } else if remove {
+            vec![A::RemoveLoot { filter }]
+        } else {
+            if swap {
+                replacement = Some((String::new(), !modified));
+                if !modified {
+                    probability = 1.;
+                }
+            }
+            let entry = |id: String| E::Item {
+                id,
+                count: count.clone(),
+                chance: (probability < 1.).then_some(probability),
+                looting_bonus: None,
+                ore_fortune: false,
+            };
+            if let Some((new_id, preserve_count)) = replacement {
+                vec![A::ReplaceLoot {
+                    filter,
+                    replacement: entry(new_id),
+                    preserve_count,
+                }]
+            } else if count == original && (probability - base).abs() < 1e-10 {
+                vec![]
+            } else {
+                vec![A::RemoveLoot { filter }, A::AddEntry(entry(id.into()))]
+            }
+        };
+        if swap {
+            *self.slot = Some(Slot::Entry(span.start, None));
+        } else if span.len() != actions.len() || remove || reset {
+            *self.slot = None;
+        }
+        r.set_native(span, actions);
+    }
     fn native(&mut self, ui: &mut Ui, r: &mut LootRule, data: &Native) {
         let l = self.l;
         card().show(ui, |ui| {
@@ -1116,6 +1295,12 @@ impl Form<'_> {
                     if table.pools.is_empty() {
                         ui.weak(l.entry[3]);
                     }
+                    let mut occurrences = BTreeMap::new();
+                    for entry in table.pools.iter().flat_map(|p| &p.entries) {
+                        if let EntryKind::Item(id) = &entry.kind {
+                            *occurrences.entry(id.as_str()).or_insert(0usize) += 1;
+                        }
+                    }
                     for (i, pool) in table.pools.iter().enumerate() {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(format!("#{}", i + 1));
@@ -1125,72 +1310,39 @@ impl Form<'_> {
                             ));
                         });
                         let total = pool.entries.iter().map(|e| e.weight as f64).sum::<f64>();
-                        for e in &pool.entries {
-                            ui.horizontal_wrapped(|ui| {
-                                let item_id = if let EntryKind::Item(id) = &e.kind {
-                                    Some(id)
-                                } else {
-                                    None
+                        for (j, e) in pool.entries.iter().enumerate() {
+                            let share = e.weight as f64 / total;
+                            if let EntryKind::Item(id) = &e.kind {
+                                let original = NumberRange {
+                                    min: e.count_min.clamp(0, i32::MAX as i64) as i32,
+                                    max: e.count_max.clamp(0, i32::MAX as i64) as i32,
                                 };
-                                let removed = item_id.and_then(|id| {
-                                    r.actions.iter().position(
-                                        |a| matches!(a,A::RemoveLoot{filter:F::Id(x)} if x==id),
+                                ui.push_id((&data.id, i, j), |ui| {
+                                    self.native_item(
+                                        ui,
+                                        r,
+                                        id,
+                                        original,
+                                        share * pool.chance_pct / 100.,
+                                        occurrences[id.as_str()] > 1,
                                     )
                                 });
-                                let label = match &e.kind {
-                                    EntryKind::Item(id) => {
-                                        self.slot(ui, Slot::Native, id);
-                                        resource(self.reg, Kind::Item, id)
-                                            .map_or(id.as_str(), |v| v.display_name(self.russian))
-                                            .to_string()
-                                    }
-                                    EntryKind::Empty => l.entry[3].into(),
-                                    EntryKind::Tag(tag) => format!("#{tag}"),
-                                    EntryKind::Other(s) => s.clone(),
-                                };
-                                let text = RichText::new(label);
-                                ui.label(if removed.is_some() {
-                                    text.weak().strikethrough()
-                                } else {
-                                    text
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    match &e.kind {
+                                        EntryKind::Empty => ui.weak(l.entry[3]),
+                                        EntryKind::Tag(tag) => ui.label(format!("#{tag}")),
+                                        EntryKind::Other(s) => ui.weak(s),
+                                        _ => unreachable!(),
+                                    };
+                                    ui.weak(format!("{} {}–{}", l.count, e.count_min, e.count_max));
+                                    ui.colored_label(
+                                        Color32::LIGHT_BLUE,
+                                        format!("{:.1} %", share * 100.),
+                                    )
+                                    .on_hover_text(l.share);
                                 });
-                                ui.weak(format!("{} {}–{}", l.count, e.count_min, e.count_max));
-                                ui.colored_label(
-                                    Color32::LIGHT_BLUE,
-                                    format!("{:.1} %", 100. * e.weight as f64 / total),
-                                )
-                                .on_hover_text(l.share);
-                                if let Some(id) = item_id {
-                                    if ui
-                                        .button(if removed.is_some() { l.undo } else { l.exclude })
-                                        .clicked()
-                                    {
-                                        if let Some(j) = removed {
-                                            r.actions.remove(j);
-                                            *self.slot = None;
-                                        } else {
-                                            r.actions.push(A::RemoveLoot {
-                                                filter: F::Id(id.clone()),
-                                            })
-                                        }
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            r.mode == LootMode::Modifier && removed.is_none(),
-                                            Button::new(l.swap),
-                                        )
-                                        .clicked()
-                                    {
-                                        let index = r.actions.len();
-                                        r.actions.push(A::ReplaceLoot {
-                                            filter: F::Id(id.clone()),
-                                            replacement: item(String::new()),
-                                            preserve_count: true,
-                                        });
-                                        *self.slot = Some(Slot::Entry(index, None));
-                                    }
-                                }
-                            });
+                            }
                         }
                         ui.separator();
                     }
@@ -1635,14 +1787,15 @@ impl Form<'_> {
                                 C::Time { .. } => 9,
                                 C::DamageSourceTag { .. } => 10,
                             };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(l.condition[k]);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 9.;
                                 ui.toggle_value(&mut c.negate, l.not);
-                                if clear(ui) {
-                                    remove = Some(i)
-                                }
+                                ui.label(l.condition[k]);
                                 if let C::RandomChance { probability } = &mut c.condition {
                                     percent(ui, "", probability);
+                                }
+                                if clear(ui) {
+                                    remove = Some(i)
                                 }
                             });
                             match &mut c.condition {
@@ -1913,7 +2066,7 @@ impl Form<'_> {
             A::ClearTable => (),
         }
     }
-    fn actions(&mut self, ui: &mut Ui, r: &mut LootRule) {
+    fn actions(&mut self, ui: &mut Ui, r: &mut LootRule, table: Option<&ParsedTable>) {
         let l = self.l;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1962,7 +2115,20 @@ impl Form<'_> {
                 }
             });
             let mut remove = None;
+            let mut hidden = std::collections::BTreeSet::new();
+            if r.native_count > 0
+                && let Some(table) = table
+            {
+                for e in table.pools.iter().flat_map(|p| &p.entries) {
+                    if let EntryKind::Item(id) = &e.kind {
+                        hidden.extend(r.native_range(id));
+                    }
+                }
+            }
             for (i, a) in r.actions.iter_mut().enumerate() {
+                if hidden.contains(&i) {
+                    continue;
+                }
                 ui.separator();
                 ui.push_id(("action", i), |ui| {
                     let active = *self.slot == Some(Slot::Pool(i));
@@ -2009,6 +2175,9 @@ impl Form<'_> {
                 });
             }
             if let Some(i) = remove {
+                if i < r.native_count {
+                    r.native_count -= 1;
+                }
                 r.actions.remove(i);
                 *self.slot = None;
             }
