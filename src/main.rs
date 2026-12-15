@@ -6,6 +6,8 @@ mod bulk;
 mod config_editor;
 mod config_files;
 mod config_text;
+mod crash_analyzer;
+mod crash_view;
 mod custom_content;
 mod custom_content_view;
 mod design;

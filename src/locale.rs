@@ -3111,3 +3111,225 @@ mod tests {
         });
     }
 }
+pub struct LogText {
+    pub checks: &'static str,
+    pub tab: &'static str,
+    pub refresh: &'static str,
+    pub open: &'static str,
+    pub paste: &'static str,
+    pub cut: &'static str,
+    pub none: &'static str,
+    pub failed: &'static str,
+    pub empty: &'static str,
+    pub script: &'static str,
+    pub disable: &'static str,
+    pub restore: &'static str,
+    pub copy: &'static str,
+    pub views: [&'static str; 3],
+    pub crash: &'static str,
+    pub confirm: &'static str,
+    pub clipboard: &'static str,
+    pub errors: &'static str,
+    pub fatal: &'static str,
+    pub issue: &'static str,
+}
+impl Text {
+    pub fn logs(&self) -> LogText {
+        if self.russian {
+            LogText {
+                checks: "Проверки сборки",
+                tab: "Краши и логи",
+                refresh: "Обновить",
+                open: "Открыть файл…",
+                paste: "Вставить лог",
+                cut: "Лог усечён. Показаны первые 128 КиБ и последние 2 МиБ.",
+                none: "Знакомых признаков сбоя не найдено.",
+                failed: "Не удалось открыть. Проверьте путь и доступ к файлу. Возможно, он занят.",
+                empty: "Выберите файл или вставьте текст лога.",
+                script: "Открыть скрипт",
+                disable: "Отключить мод (.disabled)",
+                restore: "Вернуть мод",
+                copy: "Копировать разбор",
+                views: ["Ключевые ошибки", "Стектрейс", "Весь лог"],
+                crash: "Краш",
+                confirm: "Подтвердить",
+                clipboard: "Буфер обмена",
+                errors: "Строк с ошибками",
+                fatal: "Критическая ошибка",
+                issue: "Ошибка",
+            }
+        } else {
+            LogText {
+                checks: "Pack checks",
+                tab: "Crashes and logs",
+                refresh: "Refresh",
+                open: "Open file…",
+                paste: "Paste log",
+                cut: "Truncated log. Showing the first 128 KiB and last 2 MiB.",
+                none: "No recognized failure patterns.",
+                failed: "Could not open. Check the path and permissions. The file may be locked.",
+                empty: "Choose a file or paste a log.",
+                script: "Open script",
+                disable: "Disable mod (.disabled)",
+                restore: "Restore mod",
+                copy: "Copy analysis",
+                views: ["Key errors", "Stack trace", "Full log"],
+                crash: "Crash",
+                confirm: "Confirm",
+                clipboard: "Clipboard",
+                errors: "Error lines",
+                fatal: "Fatal error",
+                issue: "Error",
+            }
+        }
+    }
+    pub fn confidence(&self, c: crate::crash_analyzer::Confidence) -> &'static str {
+        use crate::crash_analyzer::Confidence::*;
+        match (self.russian, c) {
+            (true, High) => "Высокая",
+            (true, Medium) => "Средняя",
+            (true, Indirect) => "Косвенная",
+            (false, High) => "High",
+            (false, Medium) => "Medium",
+            (false, Indirect) => "Indirect",
+        }
+    }
+    pub fn verdict(
+        &self,
+        c: crate::crash_analyzer::Cause,
+    ) -> (&'static str, &'static str, &'static str) {
+        use crate::crash_analyzer::Cause::*;
+        match (self.russian, c) {
+            (true, Heap) => (
+                "Java heap space",
+                "Объектам Java не хватило места в куче.",
+                "Проверьте свободную RAM и лимит памяти в Prism. Уменьшите дальность прорисовки.",
+            ),
+            (false, Heap) => (
+                "Java heap space",
+                "Java ran out of heap space.",
+                "Check free RAM and the Prism memory limit. Reduce render distance.",
+            ),
+            (true, Meta) => (
+                "Metaspace",
+                "Закончилась память для загруженных классов.",
+                "Проверьте лимит MaxMetaspaceSize в Prism. Уберите лишние моды.",
+            ),
+            (false, Meta) => (
+                "Metaspace",
+                "Java ran out of space for class metadata.",
+                "Check MaxMetaspaceSize in Prism. Remove unused mods.",
+            ),
+            (true, Direct) => (
+                "Direct buffer memory",
+                "Не хватает памяти вне кучи Java.",
+                "Закройте лишние приложения. Проверьте MaxDirectMemorySize и оставьте RAM вне кучи.",
+            ),
+            (false, Direct) => (
+                "Direct buffer memory",
+                "Java ran out of off-heap buffer memory.",
+                "Close unused apps. Check MaxDirectMemorySize and leave RAM outside the heap.",
+            ),
+            (true, Memory) => (
+                "Нехватка памяти",
+                "JVM не смогла выделить память.",
+                "Проверьте свободную RAM и параметры памяти в Prism.",
+            ),
+            (false, Memory) => (
+                "Out of memory",
+                "The JVM could not allocate memory.",
+                "Check free RAM and Prism memory settings.",
+            ),
+            (true, Java) => (
+                "Несовместимая Java",
+                "Версия байткода не поддерживается выбранной JVM.",
+                "Выберите подходящую Java в настройках экземпляра Prism или совместимую версию мода.",
+            ),
+            (false, Java) => (
+                "Incompatible Java",
+                "The selected JVM cannot load this bytecode.",
+                "Select a compatible Java runtime in Prism or a compatible mod release.",
+            ),
+            (true, Native) => (
+                "Сбой JVM",
+                "Сбой произошёл в нативном коде.",
+                "Проверьте Problematic frame и обновите указанную библиотеку или JVM.",
+            ),
+            (false, Native) => (
+                "JVM crash",
+                "Native code failed.",
+                "Check Problematic frame and update the named library or JVM.",
+            ),
+            (true, Graphics) => (
+                "Графика",
+                "Ошибка в графической библиотеке или драйвере.",
+                "Обновите драйвер видеокарты. Проверьте запуск без шейдеров.",
+            ),
+            (false, Graphics) => (
+                "Graphics",
+                "The graphics library or driver reported an error.",
+                "Update the graphics driver. Test without shaders.",
+            ),
+            (true, Mixin) => (
+                "Конфликт Mixin",
+                "Модификация класса не удалась.",
+                "Сверьте версии модов из строки Mixin с Minecraft и загрузчиком. Проверьте их по одному.",
+            ),
+            (false, Mixin) => (
+                "Mixin conflict",
+                "A class transformation failed.",
+                "Check the listed mods against Minecraft and the loader. Test them individually.",
+            ),
+            (true, Duplicate) => (
+                "Дубликаты модов",
+                "Загрузчик нашёл несколько копий мода.",
+                "Сравните ID в проверках сборки. Оставьте одну совместимую версию.",
+            ),
+            (false, Duplicate) => (
+                "Duplicate mods",
+                "The loader found multiple copies of a mod.",
+                "Compare IDs in Pack checks. Keep one compatible release.",
+            ),
+            (true, Dependency) => (
+                "Зависимости",
+                "Требования модов не выполнены.",
+                "Откройте проверки сборки. Установите недостающую зависимость или исправьте версию.",
+            ),
+            (false, Dependency) => (
+                "Dependencies",
+                "Mod requirements were not met.",
+                "Open Pack checks. Install the missing dependency or correct its version.",
+            ),
+            (true, Loading) => (
+                "Загрузка мода",
+                "Загрузчик не смог инициализировать мод.",
+                "Проверьте Caused by и требования мода к загрузчику.",
+            ),
+            (false, Loading) => (
+                "Mod loading",
+                "The loader could not initialize a mod.",
+                "Check Caused by and the mod’s loader requirements.",
+            ),
+            (true, Script) => (
+                "Ошибка KubeJS",
+                "Скрипт сообщил об ошибке.",
+                "Проверьте синтаксис и ID на указанной строке. Для Modklin проверьте исходное правило и повторите экспорт.",
+            ),
+            (false, Script) => (
+                "KubeJS error",
+                "A script reported an error.",
+                "Check syntax and IDs at the indicated line. For Modklin check the source rule and export again.",
+            ),
+            (true, Unknown) => (
+                "Причина не определена",
+                "Данных для точного вывода недостаточно.",
+                "Проверьте первую ошибку и цепочку Caused by в полном логе.",
+            ),
+            (false, Unknown) => (
+                "Unknown cause",
+                "Evidence is inconclusive.",
+                "Review the first error and the Caused by chain in the full log.",
+            ),
+        }
+    }
+}

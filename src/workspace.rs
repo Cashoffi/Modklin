@@ -10,6 +10,7 @@ use crate::project::{Project, ProjectFile};
 
 #[derive(Default)]
 pub struct Workspace {
+    crashes: crate::crash_view::View,
     pub recheck: bool,
     pub show_file: bool,
     search: String,
@@ -55,6 +56,7 @@ impl Workspace {
         self.logo_job = None;
         self.logos.clear();
         self.bar.cancel_confirmation();
+        self.crashes.reset();
         if edited {
             self.checked.clear();
         } else {
@@ -156,6 +158,10 @@ impl Workspace {
 
         if diagnostics {
             ui.heading(text.diagnostics);
+            let edit = self.crashes.show(ui, text, project, can_edit);
+            if self.crashes.active {
+                return edit;
+            }
             match crate::report::show(ui, text, project, can_edit)? {
                 crate::report::Command::Check => self.recheck = true,
                 crate::report::Command::Open(path) => {
