@@ -509,6 +509,7 @@ record!(Reward {
     levels: Option<i32> => "xp_levels",
     table_id: Option<i64>,
     command: String,
+    permission_level: Option<i32>,
     advancement: String,
     stage: String,
     message: String,
@@ -519,6 +520,81 @@ record!(Reward {
     auto_claim: String,
     weight: f32 = 1.,
 } [kind => "type"]);
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageCommand {
+    pub stage: String,
+    pub remove: bool,
+    pub silent: bool,
+}
+impl StageCommand {
+    /// Keep nonstandard trailing arguments intact until the user changes notification mode.
+    pub fn parse(command: &str) -> Option<(Self, &str)> {
+        let (remove, tail) = if let Some(s) = command.strip_prefix("astages add @s ") {
+            (false, s)
+        } else {
+            (true, command.strip_prefix("astages remove @s ")?)
+        };
+        let stage = tail.split_whitespace().next()?;
+        let suffix = tail.strip_prefix(stage)?;
+        let silent = suffix == " false false false";
+        crate::astages::valid_stage(stage).then(|| {
+            (
+                Self {
+                    stage: stage.into(),
+                    remove,
+                    silent,
+                },
+                if silent { "" } else { suffix },
+            )
+        })
+    }
+    pub fn apply(&self, r: &mut Reward, profile: Profile, title: &str) {
+        r.kind = RewardKind::Command;
+        r.command = format!(
+            "astages {} @s {}{}",
+            if self.remove { "remove" } else { "add" },
+            self.stage,
+            if self.silent {
+                " false false false"
+            } else {
+                ""
+            }
+        );
+        if profile == Profile::V2101 {
+            r.permission_level = Some(2)
+        }
+        r.title = Some(format!("{title}: {}", self.stage));
+    }
+}
+#[test]
+fn astages_command_roundtrip() {
+    for action in ["add", "remove"] {
+        for suffix in ["", " false false false"] {
+            let text = format!("astages {action} @s steel_2{suffix}");
+            let (cmd, rest) = StageCommand::parse(&text).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(cmd.remove, action == "remove");
+            assert_eq!(cmd.silent, !suffix.is_empty());
+            let mut r = Reward::default();
+            cmd.apply(&mut r, Profile::V2101, "Stage");
+            let saved = Reward::read(&r.write(Profile::V2101), Profile::V2101).unwrap();
+            assert_eq!(saved.command, text);
+            assert_eq!(saved.permission_level, Some(2));
+            assert_eq!(saved.kind, RewardKind::Command);
+            assert_eq!(saved.title.as_deref(), Some("Stage: steel_2"));
+        }
+    }
+    let (cmd, rest) = StageCommand::parse("astages add @s steel true false true").unwrap();
+    assert_eq!(cmd.stage, "steel");
+    assert_eq!(rest, " true false true");
+    for text in [
+        "astages add @a steel",
+        "/astages remove @s steel",
+        "astages add @s ",
+    ] {
+        assert!(StageCommand::parse(text).is_none());
+    }
+}
 record!(RewardTable {
     id: String,
     title: Option<String>,

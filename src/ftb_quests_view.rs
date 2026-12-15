@@ -169,6 +169,8 @@ struct Editor {
     requests: HashSet<String>,
 }
 struct Resources<'a> {
+    stage_text: crate::locale::StageText,
+    stages: &'a [String],
     l: &'a L,
     profile: Profile,
     writable: bool,
@@ -407,6 +409,7 @@ type Imported = Result<Option<(Target, String)>, String>;
 type Pixels = Vec<(String, Option<image::RgbaImage>)>;
 #[derive(Default)]
 pub struct QuestView {
+    stages: Option<Vec<String>>,
     pub open: bool,
     root: PathBuf,
     profile: usize,
@@ -531,6 +534,8 @@ impl QuestView {
             self.start(ui.ctx(), assets.game.clone(), view.profile, 0)
         }
         view.poll(ui.ctx());
+        self.stages
+            .get_or_insert_with(|| crate::astages::stage_ids(&assets.game).unwrap_or_default());
         self.poll(ui.ctx(), t);
         let l = t.quests();
         let mut close = false;
@@ -575,6 +580,8 @@ impl QuestView {
         let e = &mut self.editor;
         let empty = Registry::default();
         let mut res = Resources {
+            stage_text: t.stages(),
+            stages: self.stages.as_deref().unwrap_or_default(),
             l,
             profile: doc.profile,
             writable: mode.writable,
@@ -842,6 +849,9 @@ impl QuestView {
         view.load_icons(ui.ctx(), assets, res.visible);
         if let Some(profile) = reset {
             self.start(ui.ctx(), assets.game.clone(), view.profile, profile)
+        }
+        if close {
+            self.stages = None
         }
         close
     }
@@ -1370,7 +1380,13 @@ mod tests {
             for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
                 let tmp = tempfile::tempdir()?;
                 let game = tmp.path();
-                std::fs::create_dir(game.join("kubejs"))?;
+                crate::astages::StageProject {
+                    stages: vec![crate::astages::StageDef {
+                        id: "gate".into(),
+                        ..Default::default()
+                    }],
+                }
+                .save(game)?;
                 let dump = game.join(".modklin/dump");
                 std::fs::create_dir_all(dump.join("ftbquests_assets"))?;
                 image::RgbaImage::new(16, 16)
@@ -1605,6 +1621,15 @@ mod tests {
                     assert_eq!(desc, format!("{text}\n{{@pagebreak}}\n2"));
                     assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains(&text[2..])&&x.galley.job.sections.iter().any(|s|s.format.color==Color32::from_rgb(85,255,85)))));
                 }
+                s.frame(vec![]);
+                s.click_at(s.view.editor.layout.as_ref().unwrap().add_reward);
+                s.click(t.stages().preset);
+                s.click(t.stages().revoke);
+                s.click(t.stages().quiet);
+                s.click(t.stages().raw);
+                let reward = &s.view.doc.as_ref().unwrap().chapters[&chapter].quests[0].rewards[1];
+                assert_eq!(reward.command, "astages remove @s gate false false false");
+                assert_eq!(reward.permission_level, Some(2));
                 s.view.editor.edit(Dialog::None);
                 let file = game.join("demo.png");
                 image::RgbaImage::new(4, 4).save(&file).unwrap();
@@ -1645,6 +1670,10 @@ mod tests {
                 let q = &c.quests[0];
                 assert_eq!(q.tasks[0].item.as_ref().unwrap().id, "minecraft:apple");
                 assert_eq!(q.rewards[0].item.as_ref().unwrap().id, "minecraft:stick");
+                assert_eq!(
+                    q.rewards[1].command,
+                    "astages remove @s gate false false false"
+                );
                 assert_eq!(c.quests[1].dependencies, vec![key]);
                 assert_eq!(c.images[0].image, path);
                 assert_eq!(doc.reward_tables.values().next().unwrap().rewards.len(), 1);

@@ -1119,6 +1119,10 @@ impl ConfigEditor {
                 }
                 return;
             }
+            if self.stages.gate_ui(ui, t, root, writable && !busy) {
+                self.recipe_visible = false;
+                return;
+            }
             let header_action =
                 self.recipe_view
                     .show_header(ui, t, self.registry.index.as_ref(), &assets);
@@ -1141,7 +1145,9 @@ impl ConfigEditor {
                 project.minecraft.as_deref(),
             );
             match header_action.or(body_action) {
+                Some(recipe_view::Action::Gate(gate)) => self.stages.gate = Some(*gate),
                 Some(recipe_view::Action::Close) => {
+                    self.stages.gate = None;
                     self.recipe_visible = false;
                     self.recipe_registry_requested = false;
                 }

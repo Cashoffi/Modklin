@@ -142,6 +142,85 @@ impl StageRestriction {
         ]
     }
 }
+pub fn valid_stage(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+pub fn stage_ids(game: &Path) -> io::Result<Vec<String>> {
+    Ok(StageProject::load(game)?
+        .stages
+        .into_iter()
+        .map(|s| s.id)
+        .collect())
+}
+pub enum QuickTarget<'a> {
+    Item {
+        item: &'a str,
+        hidden_name: Option<&'a str>,
+    },
+    Recipe {
+        recipe_type: &'a str,
+        recipe_id: &'a str,
+    },
+}
+pub fn restrict(
+    game: &Path,
+    stage: &str,
+    target: QuickTarget<'_>,
+) -> io::Result<(StageProject, bool)> {
+    let mut doc = StageProject::load(game)?;
+    let (kind, id, ty, hidden) = match target {
+        QuickTarget::Item { item, hidden_name } => (Item, item, "", hidden_name),
+        QuickTarget::Recipe {
+            recipe_type,
+            recipe_id,
+        } => (Recipe, recipe_id, recipe_type, None),
+    };
+    let index = doc
+        .stages
+        .iter()
+        .position(|s| s.id == stage)
+        .unwrap_or_else(|| {
+            doc.stages.push(StageDef {
+                id: stage.into(),
+                ..Default::default()
+            });
+            doc.stages.len() - 1
+        });
+    if doc.stages[index].restrictions.iter().any(|r| {
+        let explicit = r.kind == kind
+            && (kind != Recipe || r.recipe_type == ty)
+            && r.targets.iter().any(|v| v == id);
+        let covered_by_mod = matches!((kind, r.kind), (Item, Mod) | (Recipe, ModRecipe))
+            && id
+                .split_once(':')
+                .is_some_and(|(namespace, _)| r.targets.iter().any(|v| v == namespace))
+            && !r.ignore_items.iter().any(|v| v == id)
+            && r.ignore_tags.is_empty();
+        explicit || covered_by_mod
+    }) {
+        return Ok((doc, false));
+    }
+    doc.add(index, kind);
+    let r = doc.stages[index].restrictions.last_mut().unwrap();
+    r.targets.push(id.into());
+    r.recipe_type = ty.into();
+    r.hidden_name = hidden.filter(|v| !v.is_empty()).map(str::to_owned);
+    doc.save(game)?;
+    Ok((doc, true))
+}
+pub fn recipe_type(recipe: &crate::recipe_dump::Recipe) -> &str {
+    let ty = recipe
+        .raw_json
+        .as_ref()
+        .and_then(|raw| raw["type"].as_str())
+        .unwrap_or(&recipe.category_id);
+    match ty {
+        "minecraft:crafting_shaped" | "minecraft:crafting_shapeless" => "minecraft:crafting",
+        "minecraft:smithing_trim" | "minecraft:smithing_transform" => "minecraft:smithing",
+        _ if ty.starts_with("minecraft:crafting_special_") => "minecraft:crafting",
+        _ => ty,
+    }
+}
 impl StageProject {
     pub fn add(&mut self, index: usize, kind: RestrictionKind) {
         let prefix = format!("modklin:{}_", self.stages[index].id.to_ascii_lowercase());
@@ -225,13 +304,7 @@ pub fn generate_astages_script(project: &StageProject) -> Result<String, Error> 
     let mut stages = HashSet::new();
     let mut ids = HashSet::new();
     for stage in &project.stages {
-        if stage.id.is_empty()
-            || !stage
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || !stages.insert(&stage.id)
-        {
+        if !valid_stage(&stage.id) || !stages.insert(&stage.id) {
             return Err(Error::Stage);
         }
         for r in &stage.restrictions {
@@ -313,7 +386,19 @@ pub fn generate_astages_script(project: &StageProject) -> Result<String, Error> 
             js += ";\n";
         }
     }
-    Ok(js)
+    if js == HEADER {
+        return Ok(js);
+    }
+    let mut wrapped = format!("{HEADER}(() => {{\n");
+    for line in js[HEADER.len()..].lines() {
+        if !line.is_empty() {
+            wrapped.push_str("  ");
+            wrapped.push_str(line)
+        }
+        wrapped.push('\n')
+    }
+    wrapped.push_str("})();\n");
+    Ok(wrapped)
 }
 
 #[cfg(test)]
@@ -388,8 +473,11 @@ mod tests {
     fn signatures() {
         let js = generate_astages_script(&example()).unwrap();
         assert!(!js.contains("ServerEvents") && !js.contains("AStageEvents"));
+        assert!(js.starts_with(&format!("{HEADER}(() => {{\n  const $BuiltInRegistries")));
+        assert!(js.ends_with("\n})();\n"));
         let calls = js
             .lines()
+            .map(str::trim_start)
             .filter(|l| l.starts_with("AStages."))
             .collect::<Vec<_>>();
         assert_eq!(calls.len(), 10);
@@ -405,6 +493,69 @@ r#"item('demo:a'), item('demo:b')).showInRecipeViewer().allowPickup().globalHidd
 "blockState('demo:a'), blockState('minecraft:stone')).matchAllBlockStates();",
 "entityType('demo:a')).disableOverallSpawning();"
 ].iter().enumerate(){assert_eq!(calls[i],format!("AStages.addRestrictionFor{:?}('modklin:gate_{}', 'gate', {tail}",KINDS[i],i+1))}
+    }
+    #[test]
+    fn quick_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        for added in [true, false] {
+            assert_eq!(
+                restrict(
+                    game,
+                    "steel",
+                    QuickTarget::Recipe {
+                        recipe_type: "minecraft:crafting",
+                        recipe_id: "test:ingot"
+                    }
+                )
+                .unwrap()
+                .1,
+                added
+            );
+            assert_eq!(
+                restrict(
+                    game,
+                    "steel",
+                    QuickTarget::Item {
+                        item: "test:ingot",
+                        hidden_name: Some("Locked")
+                    }
+                )
+                .unwrap()
+                .1,
+                added
+            );
+        }
+        assert_eq!(stage_ids(game).unwrap(), ["steel"]);
+        let doc = StageProject::load(game).unwrap();
+        assert_eq!(doc.stages[0].restrictions.len(), 2);
+        let js = fs::read_to_string(game.join(SCRIPT)).unwrap();
+        assert!(
+            js.contains("recipeType('minecraft:crafting'), rl('test:ingot')")
+                && js.contains("literal('Locked')")
+        );
+        assert_eq!(js, generate_astages_script(&doc).unwrap());
+    }
+    #[test]
+    fn quick_target_respects_mod_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        example().save(game).unwrap();
+        for (id, expected) in [("demo:other", false), ("demo:x", true)] {
+            assert_eq!(
+                restrict(
+                    game,
+                    "gate",
+                    QuickTarget::Recipe {
+                        recipe_type: "minecraft:crafting",
+                        recipe_id: id
+                    }
+                )
+                .unwrap()
+                .1,
+                expected
+            );
+        }
     }
     #[test]
     fn validation() {

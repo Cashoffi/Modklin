@@ -867,6 +867,30 @@ impl Editor {
                         }
                         Popup::menu(&plus).show(|ui| {
                             if reward {
+                                if ui.button(res.stage_text.preset).clicked() {
+                                    let mut r = Reward {
+                                        id: res.id(),
+                                        ..Default::default()
+                                    };
+                                    StageCommand {
+                                        stage: res
+                                            .stages
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_else(|| "stage_1".into()),
+                                        remove: false,
+                                        silent: false,
+                                    }
+                                    .apply(
+                                        &mut r,
+                                        res.profile,
+                                        res.stage_text.reward_title,
+                                    );
+                                    self.tile = Some(Tile::Reward(q.rewards.len()));
+                                    q.rewards.push(r);
+                                    self.target = None;
+                                    ui.close();
+                                }
                                 for (kind, name) in reward_types(l) {
                                     if ui.button(name).clicked() {
                                         self.tile = Some(Tile::Reward(q.rewards.len()));
@@ -915,7 +939,22 @@ impl Editor {
                     });
                     ui.push_id(selected, |ui| match selected {
                         Tile::Task(i) => self.task(ui, res, &mut q.tasks[i]),
-                        Tile::Reward(i) => self.reward_fields(ui, res, &mut q.rewards[i], None),
+                        Tile::Reward(i) => {
+                            let r = &mut q.rewards[i];
+                            self.reward_fields(ui, res, r, None);
+                            if res.profile == Profile::V2101
+                                && r.kind == RewardKind::Command
+                                && StageCommand::parse(&r.command).is_some()
+                                && let Some(title) = r.title.take()
+                            {
+                                translate(
+                                    lang,
+                                    &self.locale,
+                                    format!("reward.{}.title", r.id),
+                                    V::String(title),
+                                );
+                            }
+                        }
                     });
                 });
             if remove {
@@ -1357,6 +1396,54 @@ impl Editor {
                     });
             }
             Command => {
+                let labels = &res.stage_text;
+                let raw_id = ui.make_persistent_id(("stage_raw", &r.id));
+                let mut raw = ui.data(|d| d.get_temp::<bool>(raw_id).unwrap_or(false));
+                if let Some((mut cmd, suffix)) = StageCommand::parse(&r.command) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut raw, false, labels.preset);
+                        ui.selectable_value(&mut raw, true, labels.raw);
+                    });
+                    ui.data_mut(|d| d.insert_temp(raw_id, raw));
+                    if !raw {
+                        if !suffix.is_empty() {
+                            ui.monospace(&r.command);
+                        }
+                        let before = cmd.clone();
+                        let draft_id = raw_id.with("draft");
+                        if let Some(draft) = ui.data(|d| d.get_temp::<String>(draft_id)) {
+                            cmd.stage = draft
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut cmd.remove, false, labels.grant);
+                            ui.selectable_value(&mut cmd.remove, true, labels.revoke);
+                            ui.checkbox(&mut cmd.silent, labels.quiet);
+                        });
+                        super::super::astages_view::stage_selector(
+                            ui,
+                            labels,
+                            res.stages,
+                            &mut cmd.stage,
+                        );
+                        if !crate::astages::valid_stage(&cmd.stage) {
+                            ui.colored_label(Color32::LIGHT_RED, labels.errors[0]);
+                            ui.data_mut(|d| d.insert_temp(draft_id, cmd.stage));
+                        } else {
+                            ui.data_mut(|d| d.remove::<String>(draft_id));
+                            if cmd != before {
+                                let retained = if cmd.silent == before.silent {
+                                    suffix.to_owned()
+                                } else {
+                                    String::new()
+                                };
+                                cmd.apply(r, res.profile, labels.reward_title);
+                                r.command.push_str(&retained);
+                            }
+                        }
+                        return;
+                    }
+                    ui.data_mut(|d| d.remove::<String>(raw_id.with("draft")));
+                }
                 field(ui, l.command, &mut r.command);
             }
             Advancement => advancement(ui, res, &mut r.advancement),

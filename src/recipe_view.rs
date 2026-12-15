@@ -36,6 +36,7 @@ type Icons = (String, Option<Icon>);
 type ImportedRecipe = std::io::Result<(String, String, bool)>;
 
 pub enum Action {
+    Gate(Box<astages_view::Gate>),
     Build,
     Sync(Vec<CustomRecipeEntry>, Vec<String>),
     Export(std::path::PathBuf, String),
@@ -3982,6 +3983,21 @@ impl RecipeView {
                 };
 
                 ui.horizontal_wrapped(|ui| {
+                    if let Some(recipe) = this.browser.current_recipe()
+                        && ui
+                            .add_enabled(
+                                writable
+                                    && recipe.source == crate::recipe_dump::Source::RecipeManager
+                                    && crate::recipe_dump::exact_id(&recipe.id),
+                                Button::new(t.stages().gate).min_size(vec2(0., 32.)),
+                            )
+                            .clicked()
+                    {
+                        action = Some(Action::Gate(Box::new(astages_view::Gate::new(
+                            recipe,
+                            &assets.game,
+                        ))));
+                    }
                     if ui
                         .add_enabled(
                             target.is_some(),

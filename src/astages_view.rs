@@ -15,6 +15,8 @@ const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
 type Loaded = Result<(StageProject, Option<Registries>), String>;
 #[derive(Default)]
 pub struct StageView {
+    pub gate: Option<Gate>,
+    select_on_load: Option<String>,
     pub open: bool,
     root: PathBuf,
     loading: Option<Receiver<Loaded>>,
@@ -35,6 +37,215 @@ pub struct StageView {
     just_saved: bool,
     #[cfg(test)]
     buttons: [Option<Rect>; 3],
+}
+pub fn stage_selector(ui: &mut Ui, l: &L, ids: &[String], stage: &mut String) {
+    ui.horizontal_wrapped(|ui| {
+        if !ids.is_empty() {
+            ComboBox::from_id_salt("stage_choice")
+                .selected_text(l.existing)
+                .width(150.)
+                .show_ui(ui, |ui| {
+                    for id in ids {
+                        ui.selectable_value(stage, id.clone(), id);
+                    }
+                });
+        }
+        ui.add(
+            TextEdit::singleline(stage)
+                .hint_text(l.stage_id)
+                .desired_width(175.),
+        );
+    });
+}
+#[derive(Default)]
+pub struct Gate {
+    root: PathBuf,
+    ids: Vec<String>,
+    stage: String,
+    recipe_id: String,
+    ty: String,
+    items: Vec<String>,
+    item: Option<String>,
+    hidden: String,
+    error: String,
+    done: Option<bool>,
+}
+impl Gate {
+    pub fn new(recipe: &crate::recipe_dump::Recipe, game: &std::path::Path) -> Self {
+        let mut items = recipe
+            .slots
+            .iter()
+            .filter(|s| s.output() && !s.fluid() && s.kind != "item_tag")
+            .flat_map(|s| &s.entries)
+            .filter(|id| crate::recipes::valid_id(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        items.sort();
+        items.dedup();
+        let mut gate = Self {
+            root: game.into(),
+            recipe_id: recipe.id.clone(),
+            ty: recipe_type(recipe).into(),
+            items,
+            ..Default::default()
+        };
+        match stage_ids(game) {
+            Ok(ids) => {
+                gate.stage = ids.first().cloned().unwrap_or_default();
+                gate.ids = ids
+            }
+            Err(e) => gate.error = e.to_string(),
+        }
+        gate
+    }
+    fn show(&mut self, ui: &mut Ui, t: &Text, dirty: bool, writable: bool) -> GateResult {
+        let l = &t.stages();
+        let mut result = GateResult::Keep;
+        if let Some(added) = self.done {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    Color32::LIGHT_GREEN,
+                    format!(
+                        "{} · {}",
+                        if added { t.config_saved } else { l.already },
+                        self.stage
+                    ),
+                );
+                if ui.button(l.title).clicked() {
+                    result = GateResult::Open
+                }
+                if crate::design::small_icon_button(ui, true, crate::design::paint_clear).clicked()
+                {
+                    result = GateResult::Close
+                }
+            });
+            return result;
+        }
+        let modal = Modal::new(Id::new("astages_gate")).show(ui.ctx(), |ui| {
+            ui.set_width(420.);
+            ui.heading(l.gate);
+            ui.label(&self.recipe_id);
+            if dirty {
+                ui.colored_label(Color32::LIGHT_YELLOW, l.dirty);
+                if ui.button(l.title).clicked() {
+                    result = GateResult::Open
+                }
+            } else {
+                stage_selector(ui, l, &self.ids, &mut self.stage);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(self.item.is_none(), l.recipe_only)
+                        .clicked()
+                    {
+                        self.item = None
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.items.is_empty(),
+                            Button::selectable(self.item.is_some(), l.whole_item),
+                        )
+                        .clicked()
+                    {
+                        self.item = self.items.first().cloned()
+                    }
+                });
+                if let Some(item) = &mut self.item {
+                    ComboBox::from_id_salt("output")
+                        .selected_text(item.as_str())
+                        .width(390.)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for id in &self.items {
+                                ui.selectable_value(item, id.clone(), id);
+                            }
+                        });
+                    field(ui, &mut self.hidden, l.msg[0]);
+                } else {
+                    field(ui, &mut self.ty, "RecipeType")
+                }
+                let valid = valid_stage(&self.stage)
+                    && (self.item.is_some() || crate::recipes::valid_id(&self.ty));
+                if !valid && !self.stage.is_empty() {
+                    ui.colored_label(
+                        Color32::LIGHT_RED,
+                        if !valid_stage(&self.stage) {
+                            l.errors[0]
+                        } else {
+                            l.errors[3]
+                        },
+                    );
+                }
+                if ui.add_enabled(valid && writable, primary(l.save)).clicked() {
+                    let target = match &self.item {
+                        Some(item) => QuickTarget::Item {
+                            item,
+                            hidden_name: Some(&self.hidden),
+                        },
+                        None => QuickTarget::Recipe {
+                            recipe_type: &self.ty,
+                            recipe_id: &self.recipe_id,
+                        },
+                    };
+                    match restrict(&self.root, &self.stage, target) {
+                        Ok((_, added)) => {
+                            self.done = Some(added);
+                            result = GateResult::Saved
+                        }
+                        Err(e) => self.error = e.to_string(),
+                    }
+                }
+                if !self.error.is_empty() {
+                    ui.colored_label(Color32::LIGHT_RED, &self.error);
+                }
+            }
+            if ui.button(t.cancel).clicked() {
+                result = GateResult::Close
+            }
+        });
+        if modal.should_close() {
+            GateResult::Close
+        } else {
+            result
+        }
+    }
+}
+enum GateResult {
+    Keep,
+    Close,
+    Saved,
+    Open,
+}
+impl StageView {
+    pub fn gate_ui(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        root: &std::path::Path,
+        writable: bool,
+    ) -> bool {
+        let Some(gate) = &mut self.gate else {
+            return false;
+        };
+        if gate.root != root {
+            self.gate = None;
+            return false;
+        }
+        let dirty = self.root == root && self.doc != self.saved;
+        match gate.show(ui, t, dirty, writable) {
+            GateResult::Keep => {}
+            GateResult::Close => self.gate = None,
+            GateResult::Saved => {
+                self.select_on_load = Some(gate.stage.clone());
+                self.root.clear();
+            }
+            GateResult::Open => {
+                self.gate = None;
+                self.open = true;
+                return true;
+            }
+        }
+        false
+    }
 }
 fn field(ui: &mut Ui, value: &mut String, label: &str) {
     ui.label(label);
@@ -92,6 +303,7 @@ impl StageView {
             *self = Self {
                 open: true,
                 root: root.clone(),
+                select_on_load: self.select_on_load.take(),
                 loading: Some(rx),
                 ..Default::default()
             };
@@ -115,6 +327,11 @@ impl StageView {
                     self.loading = None;
                     match result.unwrap_or_else(|e| Err(e.to_string())) {
                         Ok((doc, regs)) => {
+                            self.stage = doc
+                                .stages
+                                .iter()
+                                .position(|s| Some(&s.id) == self.select_on_load.as_ref())
+                                .unwrap_or_default();
                             self.saved = doc.clone();
                             self.doc = doc;
                             self.regs = regs;
@@ -478,24 +695,7 @@ fn catalog(
                     matches!(v.source, crate::recipe_dump::Source::RecipeManager)
                         && crate::recipe_dump::exact_id(&v.id)
                 })
-                .map(|v| {
-                    let ty = v
-                        .raw_json
-                        .as_ref()
-                        .and_then(|raw| raw["type"].as_str())
-                        .unwrap_or(&v.category_id);
-                    let ty = match ty {
-                        "minecraft:crafting_shaped" | "minecraft:crafting_shapeless" => {
-                            "minecraft:crafting"
-                        }
-                        "minecraft:smithing_trim" | "minecraft:smithing_transform" => {
-                            "minecraft:smithing"
-                        }
-                        _ if ty.starts_with("minecraft:crafting_special_") => "minecraft:crafting",
-                        _ => ty,
-                    };
-                    (v.id.as_str(), ty)
-                })
+                .map(|v| (v.id.as_str(), recipe_type(v)))
                 .collect(),
             Dimension | Structure => regs
                 .into_iter()
@@ -588,6 +788,90 @@ fn options(ui: &mut Ui, l: &L, r: &mut StageRestriction) {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn astages_gate_modal() {
+    use crate::locale::Language;
+    for lang in [Language::Russian, Language::English] {
+        for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
+            let t = lang.text();
+            let l = t.stages();
+            let ctx = Context::default();
+            let tmp = tempfile::tempdir().unwrap();
+            let game = tmp.path();
+            StageProject {
+                stages: vec![StageDef {
+                    id: "iron".into(),
+                    ..Default::default()
+                }],
+            }
+            .save(game)
+            .unwrap();
+            let recipe=serde_json::from_value(serde_json::json!({"source":"recipe_manager","id":"demo:gear","category_id":"emi:crafting","raw_json":{"type":"minecraft:crafting_shaped"},"slots":[{"x":0,"y":0,"width":16,"height":16,"role":"output","kind":"item","entries":["demo:gear"]}]})).unwrap();
+            let mut stages = StageView::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let frame = |stages: &mut StageView, events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            stages.gate_ui(ui, t, game, true);
+                        });
+                    },
+                )
+            };
+            let click = |stages: &mut StageView, label: &str| {
+                for _ in 0..4 {
+                    frame(stages, vec![]);
+                }
+                let out = frame(stages, vec![]);
+                let pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(x) if x.galley.text() == label => {
+                            Some(x.pos + x.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                assert!(screen.contains(pos));
+                for pressed in [true, false] {
+                    frame(
+                        stages,
+                        vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            for item in [false, true] {
+                stages.gate = Some(Gate::new(&recipe, game));
+                if item {
+                    click(&mut stages, l.whole_item);
+                }
+                click(&mut stages, l.save);
+                assert_eq!(stages.gate.as_ref().unwrap().done, Some(true));
+            }
+            click(&mut stages, l.title);
+            assert!(stages.open);
+            let doc = StageProject::load(game).unwrap();
+            let rules = &doc.stages[0].restrictions;
+            assert_eq!(rules[0].recipe_type, "minecraft:crafting");
+            assert_eq!(rules[1].kind, Item);
+        }
+    }
+}
 #[cfg(test)]
 #[test]
 fn astages_editor_and_preview() {
