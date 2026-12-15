@@ -60,8 +60,8 @@ fn forecast(
 ) {
     ui.strong(l.estimate);
     ui.weak(l.hint);
-    if max >= 1024 {
-        for (i, e) in a.fps(pc, res, *quality, max).iter().enumerate() {
+    if let Some(estimates) = a.fps(pc, res, *quality, max) {
+        for (i, e) in estimates.iter().enumerate() {
             card(ui).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -105,7 +105,14 @@ fn forecast(
             });
         }
     } else {
-        ui.weak(l.unknown);
+        card(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(if pc.c.is_none() || pc.g.is_none() {
+                l.no_forecast
+            } else {
+                l.unknown
+            });
+        });
     }
     card(ui).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -171,9 +178,9 @@ impl View {
             let m = &mut self.manual;
             ui.horizontal_wrapped(|ui| {
                 ui.label("CPU");
-                combo(ui, "cpu", &mut m.c, &l.classes);
+                combo(ui, "cpu", m.c.get_or_insert(2), &l.classes);
                 ui.label("GPU");
-                combo(ui, "gpu", &mut m.g, &l.classes);
+                combo(ui, "gpu", m.g.get_or_insert(2), &l.classes);
                 combo(ui, "disk", &mut m.disk, &l.disk);
             });
             ui.horizontal_wrapped(|ui| {
@@ -201,7 +208,8 @@ impl View {
                 let [cpu, gpu, ram] = cols else {
                     unreachable!()
                 };
-                cpu.strong(format!("CPU  ·  {}", l.classes[pc.c]));
+                let class = |tier: Option<usize>| tier.map_or("—", |i| l.classes[i]);
+                cpu.strong(format!("CPU  ·  {}", class(pc.c)));
                 if !pc.cpu.is_empty() {
                     cpu.label(&pc.cpu);
                 }
@@ -212,14 +220,9 @@ impl View {
                     value(pc.threads)
                 ));
                 if self.profile == 0 {
-                    cpu.small(format!(
-                        "{}  {} / {}",
-                        l.freq,
-                        value(pc.base),
-                        value(pc.boost)
-                    ));
+                    cpu.small(format!("{}  {}", l.freq, value(pc.base)));
                 }
-                gpu.strong(format!("GPU  ·  {}", l.classes[pc.g]));
+                gpu.strong(format!("GPU  ·  {}", class(pc.g)));
                 gpu.label(&pc.gpu);
                 gpu.small(format!("VRAM  {} MB", value(pc.vram)));
                 ram.strong(format!("{}  {}", l.ram, value(pc.ram)));
@@ -228,7 +231,7 @@ impl View {
                 }
                 ram.small(l.disk[pc.disk]);
             });
-            if pc.ram == 0 || pc.cores == 0 || pc.vram == 0 {
+            if pc.ram == 0 || pc.cores == 0 || pc.vram == 0 || pc.c.is_none() || pc.g.is_none() {
                 ui.weak(l.unknown);
             }
         }
@@ -298,16 +301,27 @@ impl View {
             recommended
         ));
         let mut heap = max;
-        ui.label(l.heap);
-        ui.spacing_mut().slider_width = (ui.available_width() - 90.).max(60.);
-        if ui
-            .add(
+        ui.horizontal(|ui| {
+            ui.label(l.heap);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    DragValue::new(&mut heap)
+                        .range(1024..=cap)
+                        .speed(256)
+                        .suffix(" MB"),
+                );
+            });
+        });
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = ui.available_width();
+            ui.add(
                 Slider::new(&mut heap, 1024..=cap)
                     .step_by(256.)
-                    .suffix(" MB"),
-            )
-            .changed()
-        {
+                    .show_value(false),
+            );
+        });
+        if heap != max {
+            self.status = None;
             self.heap = Some(heap);
         }
         let color = if heap < need || excessive_heap(heap, self.mode) {
@@ -362,10 +376,10 @@ impl View {
         });
         if let Some(cfg) = &mut data.cfg {
             ui.separator();
-            ui.strong(format!("instance.cfg    {} → {}", l.before, l.after));
+            ui.strong(format!("instance.cfg · {} -> {}", l.before, l.after));
             ui.weak("instance.cfg.bak");
             for (k, v) in &values {
-                ui.monospace(format!("{k}    {} → {v}", cfg.old(k)));
+                ui.monospace(format!("{k}    {} -> {v}", cfg.old(k)));
             }
             let simulation = (1..=3).contains(&self.profile)
                 || (self.profile == 4
@@ -379,7 +393,9 @@ impl View {
                     idle && !simulation
                         && heap == max
                         && (self.mode != 1 || path.is_some() || data.current == Some(ver)),
-                    Button::new(RichText::new(l.apply).color(Color32::WHITE)).fill(INDIGO),
+                    Button::new(RichText::new(l.apply).color(Color32::WHITE))
+                        .fill(INDIGO)
+                        .min_size(vec2(ui.available_width(), 34.)),
                 )
                 .clicked()
             {
@@ -490,6 +506,11 @@ fn launch_tab_in_both_languages() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("mods")).unwrap();
     let p = crate::project::open(dir.path().to_owned()).unwrap();
+    std::fs::write(
+        dir.path().join("instance.cfg"),
+        "name=Test\r\nMaxMemAlloc=4096\r\n",
+    )
+    .unwrap();
     for lang in [Language::Russian, Language::English] {
         let t = lang.text();
         for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
@@ -497,6 +518,7 @@ fn launch_tab_in_both_languages() {
             let mut v = View {
                 data: Some(Report {
                     pc: Pc::preset(2),
+                    cfg: Config::load(dir.path()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -504,7 +526,7 @@ fn launch_tab_in_both_languages() {
             v.audit.opt.insert("sodium".into());
             v.audit.missing.push("lithium");
             let mut shapes = Vec::new();
-            for frame in 0..3 {
+            for frame in 0..4 {
                 let output = ctx.run(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -516,10 +538,10 @@ fn launch_tab_in_both_languages() {
                             ui.add_space(140.);
                             let bounds = ui.available_rect_before_wrap();
                             crate::workspace::diagnostic_tabs(ui, t, &mut 2);
-                            if frame == 1 {
+                            if frame == 1 || frame == 2 {
                                 let id = ui.make_persistent_id(Id::new("launch_scroll"));
                                 let mut scroll = scroll_area::State::load(ctx, id).unwrap();
-                                scroll.offset.y = 300.;
+                                scroll.offset.y = 300. * frame as f32;
                                 scroll.store(ctx, id);
                             }
                             v.show(ui, t, &p, true);
@@ -542,6 +564,9 @@ fn launch_tab_in_both_languages() {
                 l.recommended,
                 l.quality[2],
                 l.audit,
+                l.heap,
+                l.apply,
+                " -> ",
                 "sodium",
                 "lithium",
             ]
@@ -550,6 +575,23 @@ fn launch_tab_in_both_languages() {
             {
                 assert!(shapes.iter().any(|s|matches!(&s.shape,Shape::Text(txt) if txt.galley.text().contains(expected)&&s.clip_rect.intersects(txt.visual_bounding_rect()))),"missing {expected}");
             }
+            let missing = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        forecast(ui, &l, &v.audit, &Pc::default(), 1, &mut v.quality, 4096);
+                    });
+                },
+            );
+            assert!(
+                missing.shapes.iter().any(
+                    |s| matches!(&s.shape,Shape::Text(txt) if txt.galley.text()==l.no_forecast)
+                )
+            );
+            assert!(!missing.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(txt) if txt.galley.text().ends_with(" FPS") && txt.galley.text().contains('–'))));
         }
     }
 }

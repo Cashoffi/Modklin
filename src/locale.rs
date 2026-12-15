@@ -5,6 +5,7 @@ pub enum Language {
 }
 
 pub struct LaunchText {
+    pub no_forecast: &'static str,
     pub tab: &'static str,
     pub profiles: [&'static str; 5],
     pub classes: [&'static str; 4],
@@ -66,7 +67,8 @@ impl Text {
                 classes: ["Начальный", "Средний", "Высокий", "Топовый"],
                 disk: ["Диск неизвестен", "SSD / NVMe", "HDD"],
                 cores: "Ядра / потоки",
-                freq: "База / наблюдаемый буст, МГц",
+                freq: "Частота, МГц",
+                no_forecast: "Задайте CPU/GPU вручную или выберите пресет сверху для расчёта.",
                 ram: "ОЗУ, МБ",
                 free: "Доступно, МБ",
                 unknown: "Данные неполные. Для расчёта задайте характеристики вручную.",
@@ -139,7 +141,8 @@ impl Text {
                 classes: ["Entry", "Mid-range", "High", "Top"],
                 disk: ["Unknown disk", "SSD / NVMe", "HDD"],
                 cores: "Cores / threads",
-                freq: "Base / observed boost, MHz",
+                freq: "Clock speed, MHz",
+                no_forecast: "Set CPU/GPU manually or choose a preset above to estimate FPS.",
                 ram: "RAM, MB",
                 free: "Available, MB",
                 unknown: "Incomplete data. Enter hardware manually to refine the estimate.",
