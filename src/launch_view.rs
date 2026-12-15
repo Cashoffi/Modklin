@@ -7,8 +7,6 @@ pub struct View {
     job: Option<Receiver<Report>>,
     data: Option<Report>,
     audit: Audit,
-    profile: usize,
-    manual: Pc,
     res: usize,
     shader: bool,
     quality: usize,
@@ -101,13 +99,13 @@ fn forecast(
                     );
                     ui.label(l.limits[e.limit]);
                 });
-                ui.small(l.tips[i]);
+                ui.label(l.tips[i]);
             });
         }
     } else {
         card(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(if pc.c.is_none() || pc.g.is_none() {
+            ui.label(if max >= 1024 {
                 l.no_forecast
             } else {
                 l.unknown
@@ -159,126 +157,121 @@ fn forecast(
     });
 }
 impl View {
-    fn hardware(&mut self, ui: &mut Ui, t: &Text, refresh: &mut bool) -> Pc {
+    fn hardware(&mut self, ui: &mut Ui, t: &Text, refresh: &mut bool) {
         let l = t.launch();
-        let data = self.data.as_ref().unwrap();
-        ui.set_min_width(ui.available_width());
-        let previous = self.profile;
-        ui.horizontal_wrapped(|ui| {
-            combo(ui, "pc", &mut self.profile, &l.profiles);
-            combo(ui, "resolution", &mut self.res, &["1080p", "1440p", "4K"]);
-
-            *refresh = ui.button(t.logs().refresh).clicked();
-        });
-        if previous != self.profile {
-            self.heap = None;
-            self.status = None
-        }
-        if self.profile == 4 {
-            let m = &mut self.manual;
-            ui.horizontal_wrapped(|ui| {
-                ui.label("CPU");
-                combo(ui, "cpu", m.c.get_or_insert(2), &l.classes);
-                ui.label("GPU");
-                combo(ui, "gpu", m.g.get_or_insert(2), &l.classes);
-                combo(ui, "disk", &mut m.disk, &l.disk);
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(l.cores);
-                ui.add(DragValue::new(&mut m.cores).range(1..=256));
-                ui.add(DragValue::new(&mut m.threads).range(m.cores..=512));
-                ui.label(l.ram);
-                if ui
-                    .add(DragValue::new(&mut m.ram).range(1024..=1048576).speed(256))
-                    .changed()
-                {
-                    self.heap = None
-                }
-                ui.label("VRAM (MB)");
-                ui.add(DragValue::new(&mut m.vram).range(128..=131072).speed(128));
-            });
-        }
-        let pc = match self.profile {
-            0 => data.pc.clone(),
-            4 => self.manual.clone(),
-            n => Pc::preset(n),
-        };
-        if self.profile != 4 {
-            ui.columns(3, |cols| {
-                let [cpu, gpu, ram] = cols else {
-                    unreachable!()
-                };
-                let class = |tier: Option<usize>| tier.map_or("—", |i| l.classes[i]);
-                cpu.strong(format!("CPU  ·  {}", class(pc.c)));
-                if !pc.cpu.is_empty() {
-                    cpu.label(&pc.cpu);
-                }
-                cpu.small(format!(
-                    "{}  {} / {}",
-                    l.cores,
-                    value(pc.cores),
-                    value(pc.threads)
-                ));
-                if self.profile == 0 {
-                    cpu.small(format!("{}  {}", l.freq, value(pc.base)));
-                }
-                gpu.strong(format!("GPU  ·  {}", class(pc.g)));
-                gpu.label(&pc.gpu);
-                gpu.small(format!("VRAM  {} MB", value(pc.vram)));
-                ram.strong(format!("{}  {}", l.ram, value(pc.ram)));
-                if self.profile == 0 {
-                    ram.label(format!("{}  {}", l.free, value(pc.free)));
-                }
-                ram.small(l.disk[pc.disk]);
-            });
-            if pc.ram == 0 || pc.cores == 0 || pc.vram == 0 || pc.c.is_none() || pc.g.is_none() {
-                ui.weak(l.unknown);
+        let pc = &self.data.as_ref().unwrap().pc;
+        let gb = |mb: u32| {
+            if mb == 0 {
+                "—".to_owned()
+            } else {
+                let number = format!("{:.1}", mb as f64 / 1024.);
+                format!(
+                    "{} {}",
+                    if t.russian {
+                        number.replace('.', ",")
+                    } else {
+                        number
+                    },
+                    l.gb
+                )
             }
-        }
-        pc
+        };
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(l.resolution);
+            combo(ui, "resolution", &mut self.res, &["1080p", "1440p", "4K"]);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                *refresh = ui.button(t.logs().refresh).clicked();
+            });
+        });
+        ui.separator();
+        ui.columns(3, |cols| {
+            let [cpu, gpu, ram] = cols else {
+                unreachable!()
+            };
+            cpu.strong("CPU");
+            cpu.label(if pc.cpu.is_empty() { "—" } else { &pc.cpu });
+            cpu.label(format!(
+                "{}  {} / {}",
+                l.cores,
+                value(pc.cores),
+                value(pc.threads)
+            ));
+            cpu.label(format!("{}  {}", l.freq, value(pc.base)));
+            gpu.strong("GPU");
+            gpu.label(if pc.gpu.is_empty() { "—" } else { &pc.gpu });
+            gpu.label(format!("VRAM  {}", gb(pc.vram)));
+            ram.strong(l.ram);
+            ram.label(gb(pc.ram));
+            ram.label(format!("{}  {}", l.free, gb(pc.free)));
+            if pc.disk != 0 {
+                ram.label(l.disk[pc.disk]);
+            }
+        });
     }
-    fn settings(
-        &mut self,
-        ui: &mut Ui,
-        l: &crate::locale::LaunchText,
-        p: &Project,
-        idle: bool,
-        pc: &Pc,
-    ) {
+    fn settings(&mut self, ui: &mut Ui, l: &crate::locale::LaunchText, p: &Project, idle: bool) {
         let data = self.data.as_mut().unwrap();
         let a = &self.audit;
+        let pc = &data.pc;
         ui.set_min_width(ui.available_width());
         ui.strong(l.launch);
         let j = p.minecraft.as_deref().and_then(java);
-        ui.vertical(|ui| {
-            ui.label(format!(
-                "{}  {}   ·   {}  {}",
-                l.required,
-                value(j.unwrap_or(0)),
-                l.current,
-                value(data.current.unwrap_or(0))
-            ));
-            if j.is_none() || data.current.is_none() {
-                ui.weak(l.none);
-            } else if j != data.current {
-                ui.colored_label(ui.visuals().warn_fg_color, l.wrong);
-            }
-        });
-        if j.is_some() && !data.jvms.iter().any(|e| Some(e.0) == j) {
+        let current = data.current.as_ref().map(|jvm| jvm.major);
+        ui.label(format!("{}  {}", l.required, value(j.unwrap_or_default())));
+        if let Some(active) = &data.current {
+            ui.label(format!("{}  {}", l.current, active.version));
+            ui.add(Label::new(&active.path).wrap());
+        } else if let Some(path) = &data.unresolved {
+            ui.add(Label::new(path).wrap());
+        }
+        if j.is_none() || current.is_none() {
+            ui.weak(l.none);
+        } else if j != current {
+            ui.colored_label(ui.visuals().warn_fg_color, l.wrong);
+        }
+        let compatible = data.jvms.iter().position(|v| Some(v.major) == j);
+        if j.is_some() && compatible.is_none() {
             ui.label(l.nojava);
         }
         if !data.jvms.is_empty() {
+            let previous = self.pick;
+            if data.cfg.is_some()
+                && current != j
+                && let Some(i) = compatible
+            {
+                let mut update = self.pick.is_some();
+                if ui.checkbox(&mut update, l.choose).changed() {
+                    self.pick = update.then_some(i);
+                }
+                if self.pick.is_none() {
+                    let candidate = &data.jvms[i];
+                    ui.add(
+                        Label::new(format!("Java {} · {}", candidate.version, candidate.path))
+                            .wrap(),
+                    );
+                }
+            }
             ui.collapsing(l.installed, |ui| {
-                for (i, (ver, path)) in data.jvms.iter().enumerate() {
-                    ui.label(format!("Java {ver}  ·  {path}"));
-                    if data.cfg.is_some() && j == Some(*ver) {
+                for (i, jvm) in data.jvms.iter().enumerate() {
+                    let label = format!("Java {} · {}", jvm.version, jvm.path);
+                    if data.cfg.is_some() && j == Some(jvm.major) {
                         let mut picked = self.pick == Some(i);
-                        if ui.checkbox(&mut picked, l.choose).changed() {
+                        if ui.checkbox(&mut picked, label).changed() {
                             self.pick = picked.then_some(i);
                         }
+                    } else {
+                        ui.add(Label::new(label).wrap());
                     }
                 }
             });
+            if previous != self.pick {
+                self.status = None;
+            }
+            if let Some(i) = self.pick {
+                let selected = &data.jvms[i];
+                ui.strong(format!("{} {}", l.selected, selected.version));
+                ui.add(Label::new(&selected.path).wrap());
+            }
         }
         ui.separator();
         if ui.checkbox(&mut self.shader, l.shader).changed() {
@@ -297,7 +290,7 @@ impl View {
         ui.strong(format!(
             "{}   Xms {} MB  ·  Xmx {} MB",
             l.recommended,
-            (recommended / 2).min(2048),
+            initial_heap(recommended),
             recommended
         ));
         let mut heap = max;
@@ -334,9 +327,9 @@ impl View {
                 .desired_height(6.)
                 .fill(color),
         );
-        ui.small(format!(
+        ui.label(format!(
             "Xms {} MB    Xmx {} / {} MB",
-            (heap / 2).min(2048),
+            initial_heap(heap),
             heap,
             cap
         ));
@@ -344,7 +337,7 @@ impl View {
         let ver = if self.pick.is_some() {
             j
         } else {
-            data.current.or(j)
+            current.or(j)
         }
         .unwrap_or_default();
         let zgc = flags(1, ver, max).is_some() && j.is_none_or(|v| v >= 21);
@@ -365,7 +358,7 @@ impl View {
             ui.colored_label(ui.visuals().warn_fg_color, l.excess);
         }
         let args = flags(self.mode, ver, max).unwrap();
-        let path = self.pick.map(|i| data.jvms[i].1.as_str());
+        let path = self.pick.map(|i| data.jvms[i].path.as_str());
         let values = changes(max, args, path);
         ui.add(Label::new(RichText::new(args).monospace()).wrap());
         ui.horizontal_wrapped(|ui| {
@@ -381,18 +374,10 @@ impl View {
             for (k, v) in &values {
                 ui.monospace(format!("{k}    {} -> {v}", cfg.old(k)));
             }
-            let simulation = (1..=3).contains(&self.profile)
-                || (self.profile == 4
-                    && data.pc.ram > 0
-                    && max > a.memory(data.pc.ram, self.shader).1);
-            if simulation {
-                ui.weak(l.simulation);
-            }
             if ui
                 .add_enabled(
-                    idle && !simulation
-                        && heap == max
-                        && (self.mode != 1 || path.is_some() || data.current == Some(ver)),
+                    idle && heap == max
+                        && (self.mode != 1 || path.is_some() || current == Some(ver)),
                     Button::new(RichText::new(l.apply).color(Color32::WHITE))
                         .fill(INDIGO)
                         .min_size(vec2(ui.available_width(), 34.)),
@@ -400,8 +385,9 @@ impl View {
                 .clicked()
             {
                 let ok = cfg.save(&values).is_ok();
-                if ok && path.is_some() {
-                    data.current = j
+                if ok && let Some(i) = self.pick.take() {
+                    data.current = Some(data.jvms[i].clone());
+                    data.unresolved = None;
                 }
                 self.status = Some(ok);
             }
@@ -414,6 +400,9 @@ impl View {
     }
 
     pub fn show(&mut self, ui: &mut Ui, t: &Text, p: &Project, idle: bool) {
+        for font in ui.style_mut().text_styles.values_mut() {
+            font.size = font.size.max(13.);
+        }
         let l = t.launch();
         if self.data.is_none() {
             if let Some(rx) = &self.job {
@@ -427,7 +416,6 @@ impl View {
                     _ => {}
                 }
             } else {
-                self.manual = Pc::preset(2);
                 let height = ui.input(|i| {
                     i.viewport()
                         .monitor_size
@@ -457,9 +445,7 @@ impl View {
             .show(ui, |ui| {
                 ui.add_space(8.);
                 ui.visuals_mut().selection.bg_fill = INDIGO;
-                let pc = card(ui)
-                    .show(ui, |ui| self.hardware(ui, t, &mut refresh))
-                    .inner;
+                card(ui).show(ui, |ui| self.hardware(ui, t, &mut refresh));
                 ui.add_space(6.);
                 let width = ui.available_width() - ui.spacing().item_spacing.x;
                 let left = (width * 0.46).floor();
@@ -470,7 +456,7 @@ impl View {
                         |ui| {
                             ui.set_width(left);
                             card(ui).show(ui, |ui| {
-                                self.settings(ui, &l, p, idle, &pc);
+                                self.settings(ui, &l, p, idle);
                             });
                         },
                     );
@@ -480,12 +466,13 @@ impl View {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(right);
+                            let pc = &self.data.as_ref().unwrap().pc;
                             let (need, cap) = self.audit.memory(pc.ram, self.shader);
                             forecast(
                                 ui,
                                 &l,
                                 &self.audit,
-                                &pc,
+                                pc,
                                 self.res,
                                 &mut self.quality,
                                 self.heap.unwrap_or(need).min(cap),
@@ -505,7 +492,8 @@ fn launch_tab_in_both_languages() {
     use crate::locale::Language;
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("mods")).unwrap();
-    let p = crate::project::open(dir.path().to_owned()).unwrap();
+    let mut p = crate::project::open(dir.path().to_owned()).unwrap();
+    p.minecraft = Some("1.21.1".into());
     std::fs::write(
         dir.path().join("instance.cfg"),
         "name=Test\r\nMaxMemAlloc=4096\r\n",
@@ -515,9 +503,20 @@ fn launch_tab_in_both_languages() {
         let t = lang.text();
         for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
             let ctx = Context::default();
+            crate::design::apply_theme(&ctx, false);
             let mut v = View {
                 data: Some(Report {
-                    pc: Pc::preset(2),
+                    pc: test_pc(),
+                    current: Some(Jvm {
+                        major: 17,
+                        version: "17.0.12".into(),
+                        path: "C:/Java/17/bin/javaw.exe".into(),
+                    }),
+                    jvms: vec![Jvm {
+                        major: 21,
+                        version: "21.0.5".into(),
+                        path: "C:/Java/21/bin/java.exe".into(),
+                    }],
                     cfg: Config::load(dir.path()),
                     ..Default::default()
                 }),
@@ -526,7 +525,10 @@ fn launch_tab_in_both_languages() {
             v.audit.opt.insert("sodium".into());
             v.audit.missing.push("lithium");
             let mut shapes = Vec::new();
-            for frame in 0..4 {
+            for frame in 0..6 {
+                if frame == 1 {
+                    v.pick = Some(0);
+                }
                 let output = ctx.run(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -538,7 +540,7 @@ fn launch_tab_in_both_languages() {
                             ui.add_space(140.);
                             let bounds = ui.available_rect_before_wrap();
                             crate::workspace::diagnostic_tabs(ui, t, &mut 2);
-                            if frame == 1 || frame == 2 {
+                            if (1..=4).contains(&frame) {
                                 let id = ui.make_persistent_id(Id::new("launch_scroll"));
                                 let mut scroll = scroll_area::State::load(ctx, id).unwrap();
                                 scroll.offset.y = 300. * frame as f32;
@@ -554,6 +556,19 @@ fn launch_tab_in_both_languages() {
                         });
                     },
                 );
+                for shape in &output.shapes {
+                    if let Shape::Text(txt) = &shape.shape {
+                        assert!(
+                            txt.galley.job.sections.iter().all(|section| section
+                                .format
+                                .font_id
+                                .size
+                                >= 13.),
+                            "small text: {}",
+                            txt.galley.text()
+                        );
+                    }
+                }
                 shapes.extend(output.shapes);
             }
             let l = t.launch();
@@ -565,6 +580,16 @@ fn launch_tab_in_both_languages() {
                 l.quality[2],
                 l.audit,
                 l.heap,
+                l.choose,
+                l.selected,
+                "OverrideJavaLocation",
+                "JavaPath",
+                l.wrong,
+                "17.0.12",
+                "21.0.5",
+                "C:/Java/21/bin/java.exe",
+                l.resolution,
+                l.gb,
                 l.apply,
                 " -> ",
                 "sodium",

@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/modklin.ico");
+    println!("cargo:rerun-if-changed=assets/modklin.manifest");
     if env::var("CARGO_CFG_WINDOWS").is_err()
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {
@@ -27,6 +28,13 @@ fn main() {
         group.extend_from_slice(&id.to_le_bytes());
     }
     record(&mut resource, 14, 1, &group);
+    // RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID
+    record(
+        &mut resource,
+        24,
+        1,
+        include_bytes!("assets/modklin.manifest"),
+    );
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("modklin.res");
     fs::write(&path, resource).expect("write Modklin icon resource");
     println!("cargo:rustc-link-arg-bin=modklin={}", path.display());

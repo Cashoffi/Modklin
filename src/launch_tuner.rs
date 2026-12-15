@@ -104,14 +104,22 @@ impl Audit {
         }
         a
     }
-    pub fn memory(&self, ram: u32, shader: bool) -> (u32, u32) {
-        let need = 2048
-            + self.jars.min(10000) as u32 * 16
+    // Estimated working set, independent of the additional headroom on larger PCs.
+    fn working_set(&self, shader: bool) -> u32 {
+        2048 + self.jars.min(10000) as u32 * 16
             + self.heavy.len() as u32 * 256
             + self.hd.min(4) as u32 * 512
-            + u32::from(shader) * 1024;
-        let cap = (ram * 3 / 4).min(ram.saturating_sub(4096)) / 256 * 256;
-        (need.next_multiple_of(512), cap)
+            + u32::from(shader) * 1024
+    }
+    pub fn memory(&self, ram: u32, shader: bool) -> (u32, u32) {
+        let cap = (ram * 7 / 10).min(ram.saturating_sub(4096)) / 256 * 256;
+        let mut target = self.working_set(shader);
+        // Windows reports usable RAM, which is often slightly below the installed size.
+        if ram >= 15 * 1024 && self.jars >= 100 {
+            let headroom = if self.jars >= 150 { 2048 } else { 1536 };
+            target = (target + headroom + u32::from(self.has("c2me")) * 1024).max(6144);
+        }
+        (target.next_multiple_of(512).min(12288), cap)
     }
 }
 fn hd(name: &str, size: u64) -> bool {
@@ -122,8 +130,17 @@ fn hd(name: &str, size: u64) -> bool {
     .any(|s| name.contains(s))
         || size >= 128 * 1024 * 1024
 }
+pub fn initial_heap(max: u32) -> u32 {
+    if max <= 6144 { max } else { 4096 }
+}
+
 pub fn flags(mode: usize, j: u32, max: u32) -> Option<&'static str> {
     match mode {
+        0 if j >= 17 => Some(concat!(
+            "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=100 ",
+            "-XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=20 ",
+            "-XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=32M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5"
+        )),
         0 => Some("-XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ParallelRefProcEnabled"),
         1 if max >= 8192 && j >= 21 => Some(if j < 23 {
             "-XX:+UseZGC -XX:+ZGenerational"
@@ -145,27 +162,23 @@ pub struct Pc {
     pub free: u32,
     pub vram: u32,
     pub disk: usize,
-    pub c: Option<usize>,
-    pub g: Option<usize>,
+    c: Option<usize>,
+    g: Option<usize>,
 }
-impl Pc {
-    pub fn preset(i: usize) -> Self {
-        let (cores, ram, vram, c, g, gpu) = match i {
-            1 => (4, 8, 1, 0, 0, "iGPU"),
-            2 => (6, 16, 12, 2, 2, "RTX 3060"),
-            _ => (8, 32, 12, 3, 3, "RTX 4070+"),
-        };
-        Self {
-            cores,
-            threads: cores * 2,
-            ram: ram * 1024,
-            vram: vram * 1024,
-            c: Some(c),
-            g: Some(g),
-            gpu: gpu.into(),
-            disk: 1,
-            ..Default::default()
-        }
+#[cfg(test)]
+pub fn test_pc() -> Pc {
+    Pc {
+        cpu: "AMD Ryzen 5 5600".into(),
+        gpu: "NVIDIA GeForce RTX 3060".into(),
+        cores: 6,
+        threads: 12,
+        base: 3500,
+        ram: 16320,
+        free: 8192,
+        vram: 12288,
+        c: Some(2),
+        g: Some(2),
+        disk: 1,
     }
 }
 pub struct Estimate {
@@ -233,7 +246,7 @@ impl Audit {
             } else {
                 (pc.vram as f32 / required).clamp(0.35, 1.)
             };
-            let budget = heap / self.memory(pc.ram, shaders).0 as f32;
+            let budget = heap / self.working_set(shaders) as f32;
             let entities = if i == 2 {
                 gain("entityculling", 1.17)
             } else {
@@ -290,7 +303,7 @@ pub type Changes = Vec<(&'static str, String)>;
 pub fn changes(max: u32, args: &str, path: Option<&str>) -> Changes {
     let mut v = vec![
         ("OverrideMemory", "true".into()),
-        ("MinMemAlloc", (max / 2).min(2048).to_string()),
+        ("MinMemAlloc", initial_heap(max).to_string()),
         ("MaxMemAlloc", max.to_string()),
         ("OverrideJavaArgs", "true".into()),
         ("JvmArgs", args.into()),
@@ -377,26 +390,39 @@ impl Config {
         Ok(())
     }
 }
-fn runtime(path: &Path) -> Option<u32> {
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Jvm {
+    pub path: String,
+    pub version: String,
+    pub major: u32,
+}
+fn runtime(path: &Path) -> Option<Jvm> {
     if !path.is_file() {
         return None;
     }
     let release = small(&path.parent()?.parent()?.join("release")).ok()?;
     let v = get(&release, "JAVA_VERSION")?.trim_matches('"');
-    v.strip_prefix("1.")
+    let major = v
+        .strip_prefix("1.")
         .unwrap_or(v)
         .split(['.', '-', '_', '+'])
         .next()?
         .parse()
-        .ok()
+        .ok()?;
+    Some(Jvm {
+        major,
+        version: v.to_owned(),
+        path: path.to_str()?.to_owned(),
+    })
 }
 #[derive(Default)]
 pub struct Report {
     pub folders: (usize, usize),
     pub pc: Pc,
     pub cfg: Option<Config>,
-    pub current: Option<u32>,
-    pub jvms: Vec<(u32, String)>,
+    pub current: Option<Jvm>,
+    pub unresolved: Option<String>,
+    pub jvms: Vec<Jvm>,
     pub prism: bool,
 }
 pub fn probe(source: PathBuf, game: Option<PathBuf>) -> Report {
@@ -460,25 +486,35 @@ pub fn probe(source: PathBuf, game: Option<PathBuf>) -> Report {
     let mut jvms = Vec::new();
     let mut env_java = None;
     for (i, bin) in bins.into_iter().enumerate() {
-        let path = bin.join("java.exe");
-        if let Some(j) = runtime(&path) {
+        if let Some(j) = runtime(&bin.join("java.exe")) {
             if i < env_bins && env_java.is_none() {
-                env_java = Some(j)
+                env_java = Some(j.clone())
             }
-            let entry = (j, path.to_string_lossy().into_owned());
-            if !jvms.contains(&entry) {
-                jvms.push(entry)
+            if !jvms.contains(&j) {
+                jvms.push(j)
             }
         }
     }
-    let current = match configured {
+    let mut unresolved = None;
+    let current = match configured.filter(|s| !s.is_empty()) {
         Some(path) => {
-            let path = path.trim_matches('"').replace("\\\\", "\\");
-            let ver = runtime(Path::new(&path));
-            if let Some(j) = ver
-                && !jvms.contains(&(j, path.clone()))
-            {
-                jvms.push((j, path))
+            let path = path
+                .trim_matches('"')
+                .replace("\\\\", "\\")
+                .replace('/', "\\");
+            let path = Path::new(&path);
+            let resolved = if path.is_relative() {
+                prism.unwrap_or(Path::new("")).join(path)
+            } else {
+                path.to_owned()
+            };
+            let ver = runtime(&resolved);
+            if let Some(j) = &ver {
+                if !jvms.contains(j) {
+                    jvms.push(j.clone());
+                }
+            } else {
+                unresolved = Some(resolved.display().to_string());
             }
             ver
         }
@@ -505,6 +541,7 @@ pub fn probe(source: PathBuf, game: Option<PathBuf>) -> Report {
         pc,
         cfg,
         current,
+        unresolved,
         jvms,
         prism: root.is_some(),
     }
@@ -897,7 +934,10 @@ mod tests {
                 format!("JAVA_VERSION=\"{version}\""),
             )
             .unwrap();
-            assert_eq!(runtime(&exe), Some(j));
+            let found = runtime(&exe).unwrap();
+            assert_eq!(found.major, j);
+            assert_eq!(found.version, version);
+            assert_eq!(Path::new(&found.path), exe);
         }
     }
     #[test]
@@ -946,9 +986,9 @@ mod tests {
                 && !a.missing.contains(&"modernfix")
         );
         assert_eq!(a.memory(8192, false).1, 4096);
-        assert_eq!(a.memory(32768, false).1, 24576);
+        assert_eq!(a.memory(32768, false).1, 22784);
         assert_eq!(a.memory(2048, false).1, 0);
-        let pc = Pc::preset(2);
+        let pc = test_pc();
         let normal = a.fps(&pc, 0, 1, 8192).unwrap();
         assert!(normal.iter().all(|e| e.low < e.high));
         assert!(a.fps(&pc, 2, 2, 8192).unwrap()[3].high < normal[1].high);
@@ -959,16 +999,46 @@ mod tests {
     }
 
     #[test]
+    fn comfortable_heap_and_g1() {
+        let mut audit = Audit {
+            jars: 100,
+            ..Default::default()
+        };
+        assert_eq!(audit.memory(16320, false).0, 6144);
+        audit.jars = 160;
+        audit.opt.insert("c2me".into());
+        audit.heavy.insert("create".into());
+        for ram in [16384, 32694, 65536] {
+            assert_eq!(audit.memory(ram, false).0, 8192);
+            assert_eq!(audit.memory(ram, true).0, 9216);
+        }
+        audit.jars = 900;
+        assert_eq!(audit.memory(32768, true).0, 12288);
+        for (max, min) in [(4096, 4096), (6144, 6144), (6400, 4096), (8192, 4096)] {
+            assert_eq!(initial_heap(max), min);
+            assert!(changes(max, "", None).contains(&("MinMemAlloc", min.to_string())));
+        }
+        for j in [17, 21, 25] {
+            assert_eq!(
+                flags(0, j, 8192),
+                Some(
+                    "-XX:+UseG1GC -XX:+ParallelRefProcEnabled -XX:MaxGCPauseMillis=100 -XX:+UnlockExperimentalVMOptions -XX:+DisableExplicitGC -XX:G1NewSizePercent=20 -XX:G1MaxNewSizePercent=40 -XX:G1HeapRegionSize=32M -XX:G1ReservePercent=20 -XX:G1HeapWastePercent=5"
+                )
+            );
+        }
+        assert!(!flags(0, 8, 4096).unwrap().contains("G1NewSizePercent"));
+    }
+    #[test]
     fn heap_limits_and_gc_warning() {
         let a = Audit {
             jars: 900,
             ..Default::default()
         };
-        for (ram, expected) in [(8192, 4096), (16384, 12288), (32768, 24576)] {
+        for (ram, expected) in [(8192, 4096), (16384, 11264), (32768, 22784)] {
             let (need, cap) = a.memory(ram, true);
             assert_eq!(cap, expected);
             assert!(need.min(cap) <= ram - 4096);
-            assert!(need.min(cap) <= ram * 3 / 4);
+            assert!(need.min(cap) <= ram * 7 / 10);
         }
         assert!(!excessive_heap(12288, 0));
         assert!(excessive_heap(12544, 2));
@@ -976,7 +1046,7 @@ mod tests {
     }
     #[test]
     fn bases_and_shader_quality() {
-        let pc = Pc::preset(2);
+        let pc = test_pc();
         let mut a = Audit {
             jars: 180,
             ..Default::default()
@@ -1073,7 +1143,7 @@ mod tests {
             c: cpu_class("AMD Ryzen 5 5600"),
             g: gpu_class("NVIDIA GeForce RTX 4070 Ti SUPER"),
             vram: 16384,
-            ..Pc::preset(2)
+            ..test_pc()
         };
         let a = Audit {
             jars: 200,
