@@ -27,6 +27,8 @@ mod item_properties;
 mod item_properties_view;
 mod item_sort;
 mod jar;
+mod launch_tuner;
+mod launch_view;
 mod locale;
 mod loot_export;
 mod loot_rules;

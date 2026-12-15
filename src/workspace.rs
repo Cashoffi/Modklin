@@ -8,9 +8,20 @@ use crate::jar::Side;
 use crate::locale::Text;
 use crate::project::{Project, ProjectFile};
 
+pub(crate) fn diagnostic_tabs(ui: &mut egui::Ui, text: &Text, tab: &mut usize) {
+    let l = text.logs();
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(tab, 0, l.checks);
+        ui.selectable_value(tab, 1, l.tab);
+        ui.selectable_value(tab, 2, text.launch().tab);
+    });
+}
+
 #[derive(Default)]
 pub struct Workspace {
     crashes: crate::crash_view::View,
+    diagnostics_tab: usize,
+    launch: crate::launch_view::View,
     pub recheck: bool,
     pub show_file: bool,
     search: String,
@@ -57,6 +68,7 @@ impl Workspace {
         self.logos.clear();
         self.bar.cancel_confirmation();
         self.crashes.reset();
+        self.launch = Default::default();
         if edited {
             self.checked.clear();
         } else {
@@ -158,9 +170,14 @@ impl Workspace {
 
         if diagnostics {
             ui.heading(text.diagnostics);
-            let edit = self.crashes.show(ui, text, project, can_edit);
-            if self.crashes.active {
-                return edit;
+            diagnostic_tabs(ui, text, &mut self.diagnostics_tab);
+            match self.diagnostics_tab {
+                1 => return self.crashes.show(ui, text, project, can_edit),
+                2 => {
+                    self.launch.show(ui, text, project, can_edit);
+                    return None;
+                }
+                _ => {}
             }
             match crate::report::show(ui, text, project, can_edit)? {
                 crate::report::Command::Check => self.recheck = true,

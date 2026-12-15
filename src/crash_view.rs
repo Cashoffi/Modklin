@@ -32,7 +32,6 @@ fn level_color(ui: &Ui, level: Level) -> Color32 {
 }
 #[derive(Default)]
 pub struct View {
-    pub active: bool,
     logs: Vec<Log>,
     scan: Option<Receiver<Update>>,
     started: bool,
@@ -232,13 +231,6 @@ impl View {
     }
     pub fn show(&mut self, ui: &mut Ui, t: &Text, p: &Project, idle: bool) -> Option<Edit> {
         let l = t.logs();
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.active, false, l.checks);
-            ui.selectable_value(&mut self.active, true, l.tab);
-        });
-        if !self.active {
-            return None;
-        }
         self.poll(p, ui.ctx());
         ui.add_space(6.);
         let area = ui.available_rect_before_wrap();
@@ -607,7 +599,6 @@ mod tests {
             for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
                 let ctx = Context::default();
                 let mut v = View {
-                    active: true,
                     started: true,
                     report: Some(analyze(
                         format!(
@@ -634,6 +625,7 @@ mod tests {
                                 CentralPanel::default().show(ctx, |ui| {
                                     ui.add_space(140.);
                                     let bounds = ui.available_rect_before_wrap();
+                                    crate::workspace::diagnostic_tabs(ui, t, &mut 1);
                                     v.show(ui, t, &p, true);
                                     assert!(
                                         ui.min_rect().right() <= bounds.right() + 1.,
