@@ -64,6 +64,7 @@ mod tooltip_view;
 mod tooltips;
 mod trade_view;
 mod trades;
+mod unifier;
 mod versions;
 mod workspace;
 mod world_rules;

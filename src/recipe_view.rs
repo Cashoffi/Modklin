@@ -30,6 +30,8 @@ pub mod ftb_quests_view;
 pub mod loot_rules_view;
 #[path = "tag_view.rs"]
 pub mod tag_view;
+#[path = "unifier_view.rs"]
+pub mod unifier_view;
 #[path = "worldgen_rules_view.rs"]
 pub mod worldgen_rules_view;
 type Icons = (String, Option<Icon>);
