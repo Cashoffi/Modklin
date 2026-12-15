@@ -2,6 +2,7 @@
 
 mod advancements;
 mod advancements_view;
+mod astages;
 mod bulk;
 mod config_editor;
 mod config_files;

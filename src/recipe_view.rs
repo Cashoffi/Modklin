@@ -20,6 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+#[path = "astages_view.rs"]
+pub mod astages_view;
 #[path = "recipe_browser.rs"]
 mod browser;
 #[path = "ftb_quests_view.rs"]

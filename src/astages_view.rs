@@ -1,0 +1,674 @@
+use super::{ItemPickerWidget, ProjectFile, RecipeView, Registry, Source};
+use crate::{
+    astages::*,
+    dump_registries::Registries,
+    locale::{StageText as L, Text},
+    recipe_dump::Dump,
+};
+use RestrictionKind::*;
+use eframe::egui::*;
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+type Loaded = Result<(StageProject, Option<Registries>), String>;
+#[derive(Default)]
+pub struct StageView {
+    pub open: bool,
+    root: PathBuf,
+    loading: Option<Receiver<Loaded>>,
+    failed: bool,
+    error: String,
+    regs: Option<Registries>,
+    doc: StageProject,
+    saved: StageProject,
+    stage: usize,
+    rule: usize,
+    filter: Option<RestrictionKind>,
+    search: String,
+    query: String,
+    choices: Choices,
+    preview: bool,
+    replace: bool,
+    confirm: bool,
+    just_saved: bool,
+    #[cfg(test)]
+    buttons: [Option<Rect>; 3],
+}
+fn field(ui: &mut Ui, value: &mut String, label: &str) {
+    ui.label(label);
+    ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
+}
+fn list(ui: &mut Ui, items: &mut Vec<String>, label: &str) {
+    let mut s = items.join(",");
+    field(ui, &mut s, label);
+    if s != items.join(",") {
+        *items = if s.is_empty() {
+            vec![]
+        } else {
+            s.split(',').map(|s| s.trim().into()).collect()
+        }
+    }
+}
+fn primary(label: &str) -> Button<'_> {
+    Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT)
+}
+fn panel(ui: &mut Ui, rect: Rect, id: &str, draw: impl FnOnce(&mut Ui)) {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.shrink_clip_rect(rect);
+    child.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+    Frame::new()
+        .fill(Color32::from_rgb(27, 30, 38))
+        .corner_radius(8)
+        .inner_margin(10)
+        .show(&mut child, |ui| {
+            ui.set_min_size(ui.available_size());
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, draw);
+        });
+}
+impl StageView {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        view: &mut RecipeView,
+        registry: Option<&Registry>,
+        files: &[ProjectFile],
+        assets: &Source,
+        writable: bool,
+    ) -> bool {
+        let l = &t.stages();
+        if self.root != assets.game {
+            let (tx, rx) = mpsc::channel();
+            let root = assets.game.clone();
+            *self = Self {
+                open: true,
+                root: root.clone(),
+                loading: Some(rx),
+                ..Default::default()
+            };
+            std::thread::spawn(move || {
+                let _ = tx.send(
+                    StageProject::load(&root)
+                        .map(|p| (p, crate::dump_registries::load(&root).unwrap_or_default()))
+                        .map_err(|e| e.to_string()),
+                );
+            });
+        }
+        if let Some(rx) = &self.loading {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(60));
+                    ui.label(l.loading);
+                    return false;
+                }
+                result => {
+                    self.loading = None;
+                    match result.unwrap_or_else(|e| Err(e.to_string())) {
+                        Ok((doc, regs)) => {
+                            self.saved = doc.clone();
+                            self.doc = doc;
+                            self.regs = regs;
+                        }
+                        Err(e) => {
+                            self.failed = true;
+                            self.error = e
+                        }
+                    }
+                }
+            }
+        }
+        if self.failed {
+            ui.label(&self.error);
+            return ui.button(t.recipe_tools).clicked();
+        }
+        view.poll(ui.ctx());
+        if view.browser.data.is_none()
+            && view.browser.pending.is_none()
+            && view.browser.error.is_none()
+        {
+            view.load_dump(self.root.clone())
+        }
+        view.browser.poll(ui.ctx());
+        let dump = view.browser.data.clone();
+        let js = generate_astages_script(&self.doc);
+        let mut back = false;
+        ui.horizontal_wrapped(|ui| {
+            back = ui.button(t.recipe_tools).clicked();
+            ui.heading(l.title);
+            ui.selectable_value(&mut self.preview, false, l.editor);
+            let preview = ui.selectable_value(&mut self.preview, true, l.preview);
+            #[cfg(test)]
+            {
+                self.buttons[2] = Some(preview.rect);
+            }
+            let _ = preview;
+            if self.saved != self.doc {
+                ui.colored_label(Color32::LIGHT_YELLOW, t.config_unsaved);
+                self.just_saved = false
+            } else if self.just_saved {
+                ui.label(t.config_saved);
+            }
+            if ui
+                .add_enabled(writable && js.is_ok(), primary(l.save))
+                .clicked()
+            {
+                match self.doc.save(&self.root) {
+                    Ok(()) => {
+                        self.saved = self.doc.clone();
+                        self.just_saved = true;
+                        self.error.clear()
+                    }
+                    Err(e) => self.error = e.to_string(),
+                }
+            }
+            if !writable {
+                ui.weak(l.readonly);
+            }
+        });
+        if !crate::recipe_export::installed(files, "astages") {
+            Frame::new()
+                .fill(Color32::from_rgb(69, 58, 32))
+                .inner_margin(6)
+                .corner_radius(5)
+                .show(ui, |ui| {
+                    ui.colored_label(Color32::from_rgb(255, 215, 135), l.missing);
+                });
+        }
+        if !self.error.is_empty() {
+            ui.colored_label(Color32::LIGHT_RED, &self.error);
+        }
+        if let Err(e) = &js {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                l.errors[match e {
+                    Error::Stage => 0,
+                    Error::Duplicate => 1,
+                    Error::Id => 2,
+                    Error::Target => 3,
+                }],
+            );
+        }
+        if self.preview {
+            if let Ok(code) = js {
+                ScrollArea::both().show(ui, |ui| {
+                    ui.add(
+                        Label::new(RichText::new(code).monospace())
+                            .extend()
+                            .selectable(true),
+                    );
+                });
+            }
+            return back;
+        }
+        ui.add_space(6.);
+        let body = ui.available_rect_before_wrap();
+        let left = (body.width() * 0.25).min(250.);
+        let right = (body.width() * 0.40).min(560.);
+        panel(
+            ui,
+            body.with_max_x(body.left() + left),
+            "stage_list",
+            |ui| self.stages(ui, l),
+        );
+        if !self.doc.stages.is_empty() {
+            panel(
+                ui,
+                body.with_min_x(body.left() + left + 8.)
+                    .with_max_x(body.right() - right - 8.),
+                "rules",
+                |ui| self.rules(ui, l),
+            );
+            panel(ui, body.with_min_x(body.right() - right), "details", |ui| {
+                let Some(r) = self.doc.stages[self.stage].restrictions.get_mut(self.rule) else {
+                    ui.weak(l.choose);
+                    return;
+                };
+                ui.push_id((self.stage, self.rule, r.kind as usize), |ui| {
+                    ui.heading(l.kinds[r.kind as usize]);
+                    field(ui, &mut r.id, "ID");
+                    if r.kind == Armor {
+                        ui.weak(l.armor);
+                    }
+                    if r.kind == Recipe {
+                        field(ui, &mut r.recipe_type, "RecipeType");
+                    }
+                    list(
+                        ui,
+                        &mut r.targets,
+                        if r.kind.multi() { l.targets } else { l.target },
+                    );
+                    if r.kind == Ore {
+                        field(ui, &mut r.replacement, l.replace);
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.replace, false, l.target);
+                            ui.selectable_value(&mut self.replace, true, l.replace);
+                        });
+                    }
+                    if matches!(r.kind, Item | Armor | Ore) {
+                        if let Some(registry) = registry {
+                            let result = ItemPickerWidget {
+                                id: if r.kind == Ore {
+                                    "stage_blocks"
+                                } else {
+                                    "stage_items"
+                                },
+                                registry,
+                                files,
+                                textures: &view.textures,
+                                height: 240.,
+                                tags: false,
+                                enabled: true,
+                                selected: None,
+                            }
+                            .show(ui, t);
+                            if result.page_changed {
+                                view.icons = None
+                            }
+                            if let Some(e) = result.picked {
+                                if r.kind == Ore && self.replace {
+                                    r.replacement = e.id.clone()
+                                } else {
+                                    pick(r, &e.id)
+                                }
+                            }
+                            view.load_icons(
+                                ui.ctx(),
+                                assets,
+                                result
+                                    .visible
+                                    .iter()
+                                    .map(|e| (e.id.clone(), e.source.to_string()))
+                                    .collect(),
+                            );
+                        }
+                    } else {
+                        catalog(
+                            ui,
+                            l,
+                            r,
+                            &mut self.query,
+                            &mut self.choices,
+                            dump.as_deref(),
+                            self.regs.as_ref(),
+                            files,
+                        )
+                    }
+                    options(ui, l, r);
+                });
+                if ui.button(l.remove).clicked() {
+                    self.doc.stages[self.stage].restrictions.remove(self.rule);
+                    self.rule = self.rule.saturating_sub(1);
+                }
+            });
+        }
+        ui.advance_cursor_after_rect(body);
+        back
+    }
+    fn stages(&mut self, ui: &mut Ui, l: &L) {
+        let add = ui.add(primary(l.stage));
+        #[cfg(test)]
+        {
+            self.buttons[0] = Some(add.rect);
+        }
+        if add.clicked() {
+            let id = (1..)
+                .map(|n| format!("stage_{n}"))
+                .find(|id| !self.doc.stages.iter().any(|s| s.id == *id))
+                .unwrap();
+            self.stage = self.doc.stages.len();
+            self.rule = 0;
+            self.confirm = false;
+            self.doc.stages.push(StageDef {
+                id,
+                ..Default::default()
+            });
+        }
+        for (i, s) in self.doc.stages.iter().enumerate() {
+            if ui
+                .selectable_label(
+                    i == self.stage,
+                    format!("{}  ({})", s.id, s.restrictions.len()),
+                )
+                .clicked()
+            {
+                self.stage = i;
+                self.rule = 0;
+                self.confirm = false;
+                self.query.clear()
+            }
+        }
+        if let Some(s) = self.doc.stages.get_mut(self.stage) {
+            ui.separator();
+            field(ui, &mut s.id, "ID");
+            field(ui, &mut s.note, l.note);
+            for (label, end) in [(l.copy, ""), (l.silent, " false false false")] {
+                let command = format!("astages add @s {}{end}", s.id);
+                if ui.button(label).on_hover_text(&command).clicked() {
+                    ui.ctx().copy_text(command)
+                }
+            }
+            ui.toggle_value(&mut self.confirm, l.remove);
+            if self.confirm && ui.button(l.confirm).clicked() {
+                self.doc.stages.remove(self.stage);
+                self.stage = self.stage.saturating_sub(1);
+                self.rule = 0;
+                self.confirm = false
+            }
+        }
+    }
+    fn rules(&mut self, ui: &mut Ui, l: &L) {
+        ui.heading(l.rules);
+        ui.horizontal_wrapped(|ui| {
+            for k in KINDS {
+                let button = ui.button(format!("+ {}", l.kinds[k as usize]));
+                #[cfg(test)]
+                if k == Item {
+                    self.buttons[1] = Some(button.rect)
+                }
+                if button.clicked() {
+                    self.doc.add(self.stage, k);
+                    self.rule = self.doc.stages[self.stage].restrictions.len() - 1;
+                    self.search.clear();
+                    self.query.clear();
+                    self.filter = None;
+                    self.replace = false
+                }
+            }
+        });
+        ui.separator();
+        ComboBox::from_id_salt("type")
+            .selected_text(self.filter.map_or(l.all, |k| l.kinds[k as usize]))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.filter, None, l.all);
+                for k in KINDS {
+                    ui.selectable_value(&mut self.filter, Some(k), l.kinds[k as usize]);
+                }
+            });
+        ui.add(
+            TextEdit::singleline(&mut self.search)
+                .hint_text(l.search)
+                .desired_width(f32::INFINITY),
+        );
+        for (i, r) in self.doc.stages[self.stage].restrictions.iter().enumerate() {
+            let label = format!(
+                "{} · {}\n{}",
+                l.kinds[r.kind as usize],
+                r.id,
+                r.targets.join(", ")
+            );
+            if self.filter.is_some_and(|k| k != r.kind)
+                || !label.to_lowercase().contains(&self.search.to_lowercase())
+            {
+                continue;
+            }
+            let button = Button::new(label)
+                .wrap()
+                .selected(i == self.rule)
+                .min_size(vec2(ui.available_width(), 42.));
+            if ui.add(button).clicked() {
+                self.rule = i;
+                self.query.clear();
+                self.replace = false
+            }
+        }
+    }
+}
+fn pick(r: &mut StageRestriction, id: &str) {
+    if !r.kind.multi() {
+        r.targets.clear()
+    }
+    if !r.targets.iter().any(|s| s == id) {
+        r.targets.push(id.into())
+    }
+}
+#[derive(Default)]
+struct Choices {
+    key: Option<(RestrictionKind, String, usize)>,
+    rows: Vec<(String, String)>,
+}
+fn catalog(
+    ui: &mut Ui,
+    l: &L,
+    r: &mut StageRestriction,
+    query: &mut String,
+    cache: &mut Choices,
+    dump: Option<&Dump>,
+    regs: Option<&Registries>,
+    files: &[ProjectFile],
+) {
+    ui.add(
+        TextEdit::singleline(query)
+            .hint_text(l.search)
+            .desired_width(f32::INFINITY),
+    );
+    let kind = r.kind;
+    let key = (
+        kind,
+        query.clone(),
+        dump.map_or(0, |d| std::ptr::from_ref(d) as usize),
+    );
+    if cache.key.as_ref() != Some(&key) || matches!(kind, Mod | ModRecipe) {
+        let mut entries: Vec<(&str, &str)> = match kind {
+            Tag => dump
+                .into_iter()
+                .flat_map(|d| d.tags.keys())
+                .map(|id| (id.as_str(), ""))
+                .collect(),
+            Mod | ModRecipe => files
+                .iter()
+                .filter(|f| f.enabled == Some(true) && f.path.starts_with("mods/"))
+                .flat_map(|f| &f.mods)
+                .map(|m| (m.id.as_str(), ""))
+                .collect(),
+            Recipe => dump
+                .into_iter()
+                .flat_map(|d| &d.categories)
+                .flat_map(|c| &c.recipes)
+                .filter(|v| {
+                    matches!(v.source, crate::recipe_dump::Source::RecipeManager)
+                        && crate::recipe_dump::exact_id(&v.id)
+                })
+                .map(|v| {
+                    let ty = v
+                        .raw_json
+                        .as_ref()
+                        .and_then(|raw| raw["type"].as_str())
+                        .unwrap_or(&v.category_id);
+                    let ty = match ty {
+                        "minecraft:crafting_shaped" | "minecraft:crafting_shapeless" => {
+                            "minecraft:crafting"
+                        }
+                        "minecraft:smithing_trim" | "minecraft:smithing_transform" => {
+                            "minecraft:smithing"
+                        }
+                        _ if ty.starts_with("minecraft:crafting_special_") => "minecraft:crafting",
+                        _ => ty,
+                    };
+                    (v.id.as_str(), ty)
+                })
+                .collect(),
+            Dimension | Structure => regs
+                .into_iter()
+                .flat_map(|d| {
+                    if kind == Dimension {
+                        &d.dimensions
+                    } else {
+                        &d.structures
+                    }
+                })
+                .map(|s| (s.as_str(), ""))
+                .collect(),
+            Mob => regs
+                .into_iter()
+                .flat_map(|d| &d.entities)
+                .map(|e| (e.id.as_str(), e.name.as_str()))
+                .collect(),
+            _ => vec![],
+        };
+        let q = query.to_lowercase();
+        entries.retain(|(id, name)| id.contains(&q) || name.to_lowercase().contains(&q));
+        entries.sort_unstable();
+        entries.dedup();
+        cache.rows = entries
+            .into_iter()
+            .map(|(id, name)| (id.to_owned(), name.to_owned()))
+            .collect();
+        cache.key = Some(key);
+    }
+    let entries = &cache.rows;
+    ScrollArea::vertical()
+        .id_salt("choices")
+        .max_height(145.)
+        .show_rows(ui, 20., entries.len(), |ui, range| {
+            for (id, name) in &entries[range] {
+                let (id, name) = (id.as_str(), name.as_str());
+                let compatible = kind != Recipe
+                    || r.targets.is_empty()
+                    || r.recipe_type.is_empty()
+                    || r.recipe_type == name;
+                if ui
+                    .add_enabled(compatible, Button::new(id).truncate())
+                    .on_hover_text(format!("{id} {name}"))
+                    .clicked()
+                {
+                    if kind == Recipe {
+                        r.recipe_type = name.into()
+                    }
+                    pick(r, id)
+                }
+            }
+        });
+}
+fn options(ui: &mut Ui, l: &L, r: &mut StageRestriction) {
+    let kind = r.kind;
+    if matches!(kind, Tag | Mod | ModRecipe) {
+        list(
+            ui,
+            &mut r.ignore_items,
+            if kind == ModRecipe {
+                l.exceptrecipes
+            } else {
+                l.except
+            },
+        )
+    }
+    if kind == Mod {
+        list(ui, &mut r.ignore_tags, l.excepttags)
+    }
+    let flags = r.flags();
+    for &i in kind.flags() {
+        ui.checkbox(flags[i].1, l.flags[i]);
+    }
+    let mut messages = r.messages();
+    let mut message = |ui: &mut Ui, i: usize| {
+        let value = &mut *messages[i].1;
+        let mut s = value.clone().unwrap_or_default();
+        field(ui, &mut s, l.msg[i]);
+        *value = (!s.is_empty()).then_some(s);
+    };
+    if kind.item_like() {
+        message(ui, 0);
+        ui.collapsing(l.messages, |ui| {
+            for i in 1..6 {
+                message(ui, i)
+            }
+        });
+    } else if kind == Dimension {
+        message(ui, 6)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn astages_editor_and_preview() {
+    use crate::locale::Language;
+    for lang in [Language::Russian, Language::English] {
+        for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
+            let ctx = Context::default();
+            let tmp = tempfile::tempdir().unwrap();
+            let assets = Source {
+                game: tmp.path().into(),
+                client: None,
+                asset_sources: Default::default(),
+            };
+            let mut view = RecipeView::default();
+            view.browser.error = Some(String::new());
+            let mut editor = StageView {
+                root: assets.game.clone(),
+                ..Default::default()
+            };
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let mut frame = |editor: &mut StageView, events| {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        SidePanel::left("nav").exact_width(206.).show(ctx, |_| {});
+                        CentralPanel::default().show(ctx, |ui| {
+                            let bounds = ui.available_rect_before_wrap();
+                            editor.show(
+                                ui,
+                                lang.text(),
+                                &mut view,
+                                Some(&Registry::default()),
+                                &[],
+                                &assets,
+                                true,
+                            );
+                            assert!(
+                                bounds.expand(1.).contains_rect(ui.min_rect()),
+                                "{:?} {:?}",
+                                bounds,
+                                ui.min_rect()
+                            );
+                        });
+                    },
+                );
+            };
+            for i in 0..3 {
+                frame(&mut editor, vec![]);
+                let rect = editor.buttons[i].unwrap();
+                assert!(screen.contains_rect(rect));
+                let pos = rect.center();
+                for pressed in [true, false] {
+                    frame(
+                        &mut editor,
+                        vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                match i {
+                    0 => assert_eq!(editor.doc.stages.len(), 1),
+                    1 => {
+                        assert_eq!(editor.doc.stages[0].restrictions.len(), 1);
+                        editor.doc.stages[0].restrictions[0]
+                            .targets
+                            .push("demo:a".into());
+                    }
+                    _ => assert!(editor.preview),
+                }
+            }
+            frame(&mut editor, vec![]);
+        }
+    }
+}

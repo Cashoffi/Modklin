@@ -209,6 +209,7 @@ pub struct ConfigEditor {
     pub tags: recipe_view::tag_view::TagView,
     pub loot: recipe_view::loot_rules_view::LootView,
     pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
+    pub stages: recipe_view::astages_view::StageView,
     pub quests: recipe_view::ftb_quests_view::QuestView,
     recipe_visible: bool,
     recipe_registry_requested: bool,
@@ -950,6 +951,7 @@ impl ConfigEditor {
             && !self.loot.open
             && !self.worldgen.open
             && !self.quests.open
+            && !self.stages.open
         {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
@@ -984,6 +986,12 @@ impl ConfigEditor {
             {
                 self.quests.open = true;
             }
+            if ui
+                .add(Button::new(t.stages().title).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.stages.open = true;
+            }
         }
 
         if self.recipe_visible
@@ -991,6 +999,7 @@ impl ConfigEditor {
             || self.loot.open
             || self.worldgen.open
             || self.quests.open
+            || self.stages.open
         {
             if !ui.visuals().dark_mode {
                 *ui.visuals_mut() = crate::design::visuals(false);
@@ -1032,6 +1041,21 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
+            if self.stages.open {
+                if self.stages.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    &assets,
+                    writable,
+                ) {
+                    self.stages.open = false;
+                    self.recipe_registry_requested = false;
+                }
+                return;
+            }
             if self.quests.open {
                 if self.quests.show(
                     ui,

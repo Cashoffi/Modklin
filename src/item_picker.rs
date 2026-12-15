@@ -78,10 +78,11 @@ impl<'a> ItemPickerWidget<'a> {
     ) -> Selection<'a> {
         let state_id = ui.make_persistent_id(self.id);
         let favorites_id = Id::new("recipe_item_favorites");
+        let blocks = matches!(self.id, "worldgen_blocks" | "stage_blocks");
         let mut state = ui.data_mut(|data| {
             data.get_temp::<PickerState>(state_id)
                 .unwrap_or_else(|| PickerState {
-                    filter: usize::from(self.id == "worldgen_blocks"),
+                    filter: usize::from(blocks),
                     ..Default::default()
                 })
         });
@@ -90,7 +91,6 @@ impl<'a> ItemPickerWidget<'a> {
                 .unwrap_or_default()
         });
         let mut reset = false;
-        let blocks = self.id == "worldgen_blocks";
         let compact = self.id == "recipe_items" || extra.is_some() || blocks;
         let top = ui.cursor().top();
         let wide = ui.available_width() >= 410.;
