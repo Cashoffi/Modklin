@@ -47,6 +47,36 @@ fn green(ui: &Ui) -> Color32 {
     }
 }
 
+fn heap_slider(ui: &mut Ui, heap: &mut u32, cap: u32, need: u32, mode: usize) {
+    // Let egui handle pointer, keyboard and accessibility. The zero-width
+    // native handle maps the entire inner rail to the value range.
+    let response = Frame::new()
+        .inner_margin(Margin::symmetric(10, 0))
+        .show(ui, |ui| {
+            ui.set_opacity(0.);
+            ui.spacing_mut().slider_width = ui.available_width();
+            ui.spacing_mut().interact_size.y = 24.;
+            ui.add(
+                Slider::new(heap, 1024..=cap)
+                    .handle_shape(style::HandleShape::Rect { aspect_ratio: 0. })
+                    .step_by(256.)
+                    .show_value(false),
+            )
+        })
+        .inner;
+    let color = if *heap < need || excessive_heap(*heap, mode) {
+        ui.visuals().warn_fg_color
+    } else {
+        green(ui)
+    };
+    let fraction = if cap == 1024 {
+        1.
+    } else {
+        (*heap - 1024) as f32 / (cap - 1024) as f32
+    };
+    crate::design::paint_heap_slider(ui, &response, fraction, color);
+}
+
 fn forecast(
     ui: &mut Ui,
     l: &crate::locale::LaunchText,
@@ -305,28 +335,11 @@ impl View {
                 );
             });
         });
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = ui.available_width();
-            ui.add(
-                Slider::new(&mut heap, 1024..=cap)
-                    .step_by(256.)
-                    .show_value(false),
-            );
-        });
+        heap_slider(ui, &mut heap, cap, need, self.mode);
         if heap != max {
             self.status = None;
             self.heap = Some(heap);
         }
-        let color = if heap < need || excessive_heap(heap, self.mode) {
-            ui.visuals().warn_fg_color
-        } else {
-            green(ui)
-        };
-        ui.add(
-            ProgressBar::new(heap as f32 / cap as f32)
-                .desired_height(6.)
-                .fill(color),
-        );
         ui.label(format!(
             "Xms {} MB    Xmx {} / {} MB",
             initial_heap(heap),
@@ -484,6 +497,61 @@ impl View {
         if refresh {
             *self = Default::default();
         }
+    }
+}
+
+#[test]
+fn heap_handle_tracks_the_filled_rail() {
+    for light in [true, false] {
+        let ctx = Context::default();
+        crate::design::apply_theme(&ctx, light);
+        let mut heap = 8192;
+        let render = |events, heap: &mut u32| {
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 100.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| heap_slider(ui, heap, 22784, 8192, 0));
+                },
+            );
+            let handle = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius >= 7. && c.fill != Color32::TRANSPARENT => Some(c),
+                    _ => None,
+                })
+                .unwrap();
+            let lines: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::LineSegment { points, stroke } if stroke.width == 6. => Some(points),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[1][1], handle.center);
+            assert_eq!(lines[0][0].y, handle.center.y);
+            lines[0][0].lerp(lines[0][1], 0.5)
+        };
+        let pos = render(vec![], &mut heap);
+        render(
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            &mut heap,
+        );
+        assert!(heap.abs_diff(11904) <= 128);
     }
 }
 

@@ -280,6 +280,29 @@ fn square_in(rect: Rect) -> (Pos2, f32) {
     (pos2(c.x - side * 0.5, c.y - side * 0.5), side)
 }
 
+pub fn paint_heap_slider(ui: &Ui, response: &Response, fraction: f32, color: Color32) {
+    let p = ui.painter();
+    let rect = response.rect;
+    let center = pos2(lerp(rect.x_range(), fraction), rect.center().y);
+    let track = if ui.visuals().dark_mode {
+        Color32::from_rgb(63, 70, 86)
+    } else {
+        Color32::from_gray(211)
+    };
+    p.line_segment(
+        [rect.left_center(), rect.right_center()],
+        Stroke::new(6.0_f32, track),
+    );
+    p.line_segment([rect.left_center(), center], Stroke::new(6.0_f32, color));
+    let active = response.hovered() || response.dragged() || response.has_focus();
+    p.circle(
+        center,
+        if active { 9. } else { 7.5 },
+        color,
+        Stroke::new(2.0_f32, Color32::WHITE),
+    );
+}
+
 pub fn paint_check(p: &Painter, rect: Rect, color: Color32) {
     let point = |x: f32, y: f32| rect.min + vec2(rect.width() * x, rect.height() * y);
     p.add(eframe::egui::Shape::line(
