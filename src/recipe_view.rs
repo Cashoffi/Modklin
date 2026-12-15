@@ -32,6 +32,8 @@ pub mod loot_rules_view;
 pub mod tag_view;
 #[path = "unifier_view.rs"]
 pub mod unifier_view;
+#[path = "viewer_tooltips_view.rs"]
+pub mod viewer_tooltips_view;
 #[path = "worldgen_rules_view.rs"]
 pub mod worldgen_rules_view;
 type Icons = (String, Option<Icon>);

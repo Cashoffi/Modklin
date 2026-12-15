@@ -211,6 +211,7 @@ pub struct ConfigEditor {
     pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
     pub stages: recipe_view::astages_view::StageView,
     unifier: recipe_view::unifier_view::UnifierView,
+    viewer: recipe_view::viewer_tooltips_view::ViewerView,
     pub quests: recipe_view::ftb_quests_view::QuestView,
     recipe_visible: bool,
     recipe_registry_requested: bool,
@@ -954,6 +955,7 @@ impl ConfigEditor {
             && !self.quests.open
             && !self.stages.open
             && !self.unifier.open
+            && !self.viewer.open
         {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
@@ -1000,6 +1002,12 @@ impl ConfigEditor {
             {
                 self.unifier.open = true;
             }
+            if ui
+                .add(Button::new(t.viewer().title).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.viewer.open = true;
+            }
         }
 
         if self.recipe_visible
@@ -1009,6 +1017,7 @@ impl ConfigEditor {
             || self.quests.open
             || self.stages.open
             || self.unifier.open
+            || self.viewer.open
         {
             if !ui.visuals().dark_mode {
                 *ui.visuals_mut() = crate::design::visuals(false);
@@ -1050,6 +1059,21 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
+            if self.viewer.open {
+                if self.viewer.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    &assets,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    writable && !busy,
+                ) {
+                    self.viewer.open = false;
+                    self.recipe_registry_requested = false;
+                }
+                return;
+            }
             if self.unifier.open {
                 if self
                     .unifier

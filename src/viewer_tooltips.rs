@@ -1,0 +1,858 @@
+use crate::{
+    loot_rules::write_file,
+    mc_version_profile::{ModLoader, VersionProfile},
+    recipe_dump::{Tags, parse},
+    recipes::valid_id,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
+pub const CONFIG: &str = ".modklin/viewer_tooltips.json";
+const VIEWER: &str = "kubejs/client_scripts/modklin-viewer.js";
+pub const TIPS: &str = "kubejs/client_scripts/modklin-tooltips.js";
+const INDEX: &str = "kubejs/assets/emi/index/stacks/modklin_viewer.json";
+const LANG: &str = "kubejs/assets/modklin/lang/en_us.json";
+const PREFIX: &str = "modklin.viewer.info.";
+fn page(i: usize) -> String {
+    let suffix = if i == 0 {
+        String::new()
+    } else {
+        format!("_{i}")
+    };
+    format!("kubejs/assets/emi/recipe/additions/modklin_viewer_info{suffix}.json")
+}
+macro_rules! options {
+    ($name:ident, $first:ident $(, $other:ident)*) => {
+        #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            #[default]
+            $first,
+            $($other),*
+        }
+        impl $name {
+            pub const ALL: &'static [Self] = &[Self::$first, $(Self::$other),*];
+        }
+    };
+}
+options!(Kind, Item, Fluid, Category);
+options!(Mode, Id, Tag, Mod, Regex);
+options!(Modifier, Always, Shift, Alt, Ctrl);
+options!(
+    McTextColor,
+    White,
+    Gray,
+    DarkGray,
+    Gold,
+    Yellow,
+    Green,
+    DarkGreen,
+    Aqua,
+    DarkAqua,
+    Blue,
+    Red,
+    DarkRed,
+    LightPurple,
+    DarkPurple
+);
+impl Kind {
+    fn name(self) -> &'static str {
+        ["item", "fluid", "category"][self as usize]
+    }
+}
+impl McTextColor {
+    pub fn method(self) -> &'static str {
+        [
+            "white",
+            "gray",
+            "darkGray",
+            "gold",
+            "yellow",
+            "green",
+            "darkGreen",
+            "aqua",
+            "darkAqua",
+            "blue",
+            "red",
+            "darkRed",
+            "lightPurple",
+            "darkPurple",
+        ][self as usize]
+    }
+}
+#[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TooltipLine {
+    pub text: String,
+    pub color: McTextColor,
+    pub bold: bool,
+    pub italic: bool,
+}
+#[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct HideEntryRule {
+    pub kind: Kind,
+    pub target_mode: Mode,
+    pub target: String,
+    pub completely: bool,
+    pub enabled: bool,
+    pub note: String,
+}
+#[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct InfoPageRule {
+    pub kind: Kind,
+    pub targets: Vec<String>,
+    pub title: String,
+    pub lines: Vec<TooltipLine>,
+    pub enabled: bool,
+}
+#[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TooltipRule {
+    pub targets: Vec<String>,
+    pub modifier: Modifier,
+    #[serde(default)]
+    pub require_not_pressed: bool,
+    pub lines: Vec<TooltipLine>,
+    pub clear_existing: bool,
+    pub remove_lines: Vec<usize>,
+    pub enabled: bool,
+}
+#[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Document {
+    pub hide: Vec<HideEntryRule>,
+    pub info: Vec<InfoPageRule>,
+    pub tooltips: Vec<TooltipRule>,
+}
+#[derive(Default)]
+pub struct Catalog {
+    pub tags: Tags,
+    pub fluid_tags: Tags,
+    pub fluids: BTreeSet<String>,
+    pub items: BTreeSet<String>,
+}
+impl Catalog {
+    pub fn load(root: &Path) -> Self {
+        let mut c = Self::default();
+        let dir = root.join(".modklin/dump");
+        let mut budget = 128 * 1024 * 1024;
+        for (file, tags, ids) in [
+            ("tags.json", &mut c.tags, &mut c.items),
+            ("fluid_tags.json", &mut c.fluid_tags, &mut c.fluids),
+        ] {
+            if let Ok(data) = parse::<Tags>(&dir.join(file), &mut budget) {
+                for (tag, mut members) in data {
+                    members.retain(|id| valid_id(id));
+                    ids.extend(members.iter().cloned());
+                    tags.insert(format!("#{}", tag.trim_start_matches('#')), members);
+                }
+            }
+        }
+        #[derive(Deserialize)]
+        struct Reg {
+            fluids: Value,
+        }
+        if let Ok(reg) = parse::<Reg>(&dir.join("registries.json"), &mut budget) {
+            if let Some(arr) = reg.fluids.as_array() {
+                for f in arr {
+                    if let Some(id) = f
+                        .as_str()
+                        .or_else(|| f["id"].as_str())
+                        .filter(|s| valid_id(s))
+                    {
+                        c.fluids.insert(id.into());
+                    }
+                }
+            } else if let Some(map) = reg.fluids.as_object() {
+                c.fluids.extend(map.keys().filter(|s| valid_id(s)).cloned());
+            }
+        }
+        c
+    }
+    fn expand(&self, r: &HideEntryRule) -> Vec<String> {
+        let (ids, tags) = if r.kind == Kind::Fluid {
+            (&self.fluids, &self.fluid_tags)
+        } else {
+            (&self.items, &self.tags)
+        };
+        let s = &r.target;
+        match r.target_mode {
+            Mode::Id => vec![s.clone()],
+            Mode::Tag => tags.get(s).cloned().unwrap_or_default(),
+            Mode::Mod => ids
+                .iter()
+                .filter(|id| id.split(':').next() == s.strip_prefix('@'))
+                .cloned()
+                .collect(),
+            Mode::Regex => {
+                let re = regex_automata::meta::Regex::new(&s[1..s.len() - 1]).unwrap();
+                ids.iter()
+                    .filter(|id| re.is_match(id.as_bytes()))
+                    .cloned()
+                    .collect()
+            }
+        }
+    }
+}
+fn mode(s: &str) -> Option<Mode> {
+    if valid_id(s) {
+        Some(Mode::Id)
+    } else if s.strip_prefix('#').is_some_and(valid_id) {
+        Some(Mode::Tag)
+    } else if let Some(m) = s.strip_prefix('@')
+        && valid_id(&format!("{m}:x"))
+    {
+        Some(Mode::Mod)
+    } else if let Some(p) = s.strip_prefix('/').and_then(|s| s.strip_suffix('/'))
+        && !p.trim().is_empty()
+        && p.len() <= 512
+        && !p.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        && !p.chars().any(char::is_control)
+        && regex_automata::meta::Regex::new(p).is_ok()
+    {
+        let mut escaped = false;
+        for ch in p.chars() {
+            if !escaped && ch == '/' {
+                return None;
+            }
+            escaped = !escaped && ch == '\\';
+        }
+        Some(Mode::Regex)
+    } else {
+        None
+    }
+}
+fn quote(s: &str) -> String {
+    format!(
+        "'{}'",
+        s.chars()
+            .map(|c| match c {
+                '\\' => "\\\\".into(),
+                '\'' => "\\'".into(),
+                '\n' => "\\n".into(),
+                '\r' => "\\r".into(),
+                c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') =>
+                    format!("\\u{:04x}", c as u32),
+                c => c.to_string(),
+            })
+            .collect::<String>()
+    )
+}
+fn target(s: &str) -> String {
+    if s.starts_with('/') {
+        s.into()
+    } else {
+        quote(s)
+    }
+}
+fn components(lines: &[TooltipLine]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| {
+            format!(
+                "Text.{}(Text.literal({})){}{}",
+                l.color.method(),
+                quote(&l.text),
+                if l.bold { ".bold()" } else { "" },
+                if l.italic { ".italic()" } else { "" }
+            )
+        })
+        .collect()
+}
+fn wrap(js: String) -> String {
+    if js.is_empty() {
+        js
+    } else {
+        format!("(() => {{\n{js}}})();\n")
+    }
+}
+fn guard(id: &str, event: &str, body: String) -> String {
+    if body.is_empty() {
+        body
+    } else {
+        format!("if (Platform.isLoaded('{id}') && typeof {event} !== 'undefined') {{\n{body}}}\n")
+    }
+}
+#[derive(Default)]
+pub struct Scripts {
+    pub viewer: String,
+    pub tips: String,
+    pub removed: BTreeSet<String>,
+    pub pages: Vec<Value>,
+    pub lang: BTreeMap<String, String>,
+}
+#[derive(Debug, PartialEq)]
+pub struct Invalid(pub usize, pub usize);
+impl Document {
+    pub fn load(game: &Path) -> Result<Self, String> {
+        let path = game.join(CONFIG);
+        if path.try_exists().map_err(|e| e.to_string())? {
+            parse(&path, &mut (16 * 1024 * 1024))
+        } else {
+            Ok(Self::default())
+        }
+    }
+    pub fn generate(&self, p: VersionProfile, c: &Catalog) -> Result<Scripts, Invalid> {
+        let legacy = p.kube == Some(6);
+        let mut out = Scripts::default();
+        let mut modern = String::new();
+        let mut jei = String::new();
+        let mut rei = String::new();
+        let mut categories = vec![];
+        for (i, r) in self.hide.iter().enumerate().filter(|(_, r)| r.enabled) {
+            if mode(&r.target) != Some(r.target_mode)
+                || r.kind == Kind::Category && r.target_mode != Mode::Id
+            {
+                return Err(Invalid(0, i));
+            }
+            if r.kind == Kind::Category {
+                categories.push(quote(&r.target));
+                continue;
+            }
+            let k = r.kind.name();
+            let arg = if r.kind == Kind::Fluid {
+                quote(&r.target)
+            } else {
+                target(&r.target)
+            };
+            if legacy {
+                let ids = c.expand(r);
+                if ids.is_empty() && r.kind == Kind::Fluid {
+                    return Err(Invalid(0, i));
+                }
+                for id in ids {
+                    out.removed.insert(format!("{k}:{id}"));
+                    if r.kind == Kind::Fluid {
+                        jei += &format!(
+                            "JEIEvents.hideFluids(event => {{ event.hide(Fluid.of('{id}')) }})\n"
+                        );
+                        rei += &format!(
+                            "REIEvents.hide('minecraft:fluid', event => {{ event.hide(Fluid.of('{id}')) }})\n"
+                        );
+                    }
+                }
+                if r.kind == Kind::Item {
+                    jei += &format!("JEIEvents.hideItems(event => {{ event.hide({arg}) }})\n");
+                    rei += &format!(
+                        "REIEvents.hide('minecraft:item', event => {{ event.hide({arg}) }})\n"
+                    );
+                }
+            } else {
+                let suffix = if r.completely { "Completely" } else { "" };
+                modern += &format!(
+                    "RecipeViewerEvents.removeEntries{suffix}('{k}', event => {{ event.remove({arg}) }})\n"
+                );
+            }
+        }
+        if !categories.is_empty() {
+            modern += &format!(
+                "RecipeViewerEvents.removeCategories(event => {{ event.remove([{}]) }})\n",
+                categories.join(", ")
+            );
+            for id in categories {
+                jei += &format!("JEIEvents.removeCategories(event => {{ event.remove({id}) }})\n");
+                rei += &format!("REIEvents.removeCategories(event => {{ event.remove({id}) }})\n");
+            }
+        }
+        for (i, r) in self.info.iter().enumerate().filter(|(_, r)| r.enabled) {
+            if r.kind == Kind::Category
+                || r.targets.is_empty()
+                || r.lines.is_empty()
+                || legacy && r.title.trim().is_empty()
+                || r.targets.iter().any(|s| {
+                    !valid_id(s)
+                        && !(r.kind == Kind::Item && s.strip_prefix('#').is_some_and(valid_id))
+                })
+            {
+                return Err(Invalid(1, i));
+            }
+            let k = r.kind.name();
+            let text = components(&r.lines).join(", ");
+            let mut stacks = BTreeSet::new();
+            for s in &r.targets {
+                let arg = quote(s);
+                if legacy {
+                    let (method, arg) = if r.kind == Kind::Fluid {
+                        ("addFluid", format!("Fluid.of({arg})"))
+                    } else {
+                        ("addItem", arg)
+                    };
+                    jei += &format!(
+                        "JEIEvents.information(event => {{ event.{method}({arg}, [{text}]) }})\n"
+                    );
+                    rei += &format!(
+                        "REIEvents.information(event => {{ event.{method}({arg}, {}, [{text}]) }})\n",
+                        quote(&r.title)
+                    );
+                    if s.starts_with('#') {
+                        if let Some(ids) = c.tags.get(s) {
+                            stacks.extend(ids.iter().map(|id| format!("item:{id}")));
+                        }
+                    } else {
+                        stacks.insert(format!("{k}:{s}"));
+                    }
+                } else {
+                    modern += &format!(
+                        "RecipeViewerEvents.addInformation('{k}', event => {{ event.add({arg}, [{text}]) }})\n"
+                    );
+                }
+            }
+            if !stacks.is_empty() {
+                let key = format!("{PREFIX}{}", out.pages.len());
+                out.pages
+                    .push(json!({"type":"emi:info","stacks":stacks,"text":key}));
+                out.lang.insert(
+                    key,
+                    r.lines
+                        .iter()
+                        .map(|l| l.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        }
+        out.viewer = wrap(if legacy {
+            let mut body = guard("roughlyenoughitems", "REIEvents", rei);
+            if p.loader == ModLoader::Forge {
+                body += &guard("jei", "JEIEvents", jei)
+            }
+            body
+        } else {
+            modern
+        });
+        let mut body = String::new();
+        for (i, r) in self.tooltips.iter().enumerate().filter(|(_, r)| r.enabled) {
+            if r.targets.is_empty()
+                || r.targets.iter().any(|id| mode(id).is_none())
+                || r.lines.is_empty() && !r.clear_existing && r.remove_lines.is_empty()
+                || r.remove_lines.iter().any(|i| *i > i32::MAX as usize)
+            {
+                return Err(Invalid(2, i));
+            }
+            let lines = components(&r.lines);
+            let text = lines.join(", ");
+            let key = ["", "shift", "alt", "ctrl"][r.modifier as usize];
+            let req = if key.is_empty() {
+                String::new()
+            } else {
+                format!("{{ {key}: {} }}, ", !r.require_not_pressed)
+            };
+            let mut remove = r.remove_lines.clone();
+            remove.sort_unstable();
+            remove.dedup();
+            remove.reverse();
+            let edit = r.clear_existing || !remove.is_empty();
+            let targets = r.targets.iter().map(|id| target(id)).collect::<Vec<_>>();
+            let arg = if targets.len() == 1 {
+                targets[0].clone()
+            } else {
+                format!("[{}]", targets.join(", "))
+            };
+            if legacy && (edit || !key.is_empty()) {
+                body += &format!("  event.addAdvanced({arg}, (stack, advanced, text) => {{\n");
+                if !key.is_empty() {
+                    let test = ["", "isShift", "isAlt", "isCtrl"][r.modifier as usize];
+                    let neg = if r.require_not_pressed { "!" } else { "" };
+                    body += &format!("    if ({neg}event.{test}()) {{\n");
+                }
+                if r.clear_existing {
+                    body += "      text.clear()\n"
+                } else {
+                    for n in remove {
+                        body += &format!("      if (text.size() > {n}) text.remove({n})\n")
+                    }
+                }
+                for line in lines {
+                    body += &format!("      text.add({line})\n")
+                }
+                if !key.is_empty() {
+                    body += "    }\n"
+                }
+                body += "  })\n";
+            } else if edit {
+                body += &format!("  event.modify({arg}, {req}tip => {{\n");
+                if r.clear_existing {
+                    body += "    tip.clear()\n"
+                } else {
+                    for n in remove {
+                        body += &format!("    tip.removeLine({n})\n")
+                    }
+                }
+                if !lines.is_empty() {
+                    body += &format!("    tip.add([{text}])\n")
+                }
+                body += "  })\n";
+            } else {
+                body += &format!("  event.add({arg}, {req}[{text}])\n")
+            }
+        }
+        if !body.is_empty() {
+            let method = if legacy { "tooltip" } else { "modifyTooltips" };
+            out.tips = wrap(format!("ItemEvents.{method}(event => {{\n{body}}})\n"))
+        }
+        Ok(out)
+    }
+}
+
+fn read(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let Some(path) = crate::tooltips::existing_safe_path(root, name)? else {
+        return Ok(None);
+    };
+    if path.metadata()?.len() > 16 * 1024 * 1024 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    fs::read(path).map(Some)
+}
+// Stable FNV-1a checksums detect manual edits between exports.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
+}
+#[derive(Default, Deserialize, Serialize)]
+struct Generated {
+    files: BTreeMap<String, u64>,
+    translations: BTreeMap<String, u64>,
+}
+impl Document {
+    pub fn save(&self, game: &Path, p: VersionProfile, c: &Catalog) -> io::Result<()> {
+        let out = self
+            .generate(p, c)
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut files = BTreeMap::<String, Vec<u8>>::new();
+        let old = read(game, CONFIG)?;
+        #[derive(Deserialize, Default)]
+        struct Saved {
+            #[serde(default)]
+            generated: Generated,
+        }
+        let previous: Saved = old
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?
+            .unwrap_or_default();
+        let previous = previous.generated;
+        let mut generated = Generated::default();
+        let old_tips = read(game, TIPS)?;
+        if let Some(raw) = old_tips {
+            if raw.starts_with(b"// Generated by Modklin")
+                && raw.windows(13).any(|s| s == b"MODKLIN_NOTES")
+            {
+                if read(game, crate::tooltips::SCRIPT_REL)?.is_some() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                files.insert(crate::tooltips::SCRIPT_REL.into(), raw);
+            }
+        }
+        let migrating = files.contains_key(crate::tooltips::SCRIPT_REL);
+        files.insert(VIEWER.into(), out.viewer.into_bytes());
+        files.insert(TIPS.into(), out.tips.into_bytes());
+        if !out.removed.is_empty() || previous.files.contains_key(INDEX) {
+            files.insert(
+                INDEX.into(),
+                if out.removed.is_empty() {
+                    vec![]
+                } else {
+                    serde_json::to_vec_pretty(&json!({"removed":out.removed}))?
+                },
+            );
+        }
+        for i in 0..previous.translations.len().max(out.pages.len()) {
+            files.insert(
+                page(i),
+                out.pages
+                    .get(i)
+                    .map(serde_json::to_vec_pretty)
+                    .transpose()?
+                    .unwrap_or_default(),
+            );
+        }
+        if !out.lang.is_empty() || !previous.translations.is_empty() {
+            let raw = read(game, LANG)?;
+            let mut lang: BTreeMap<String, Value> = raw
+                .as_deref()
+                .map(serde_json::from_slice)
+                .transpose()?
+                .unwrap_or_default();
+            let before = lang.clone();
+            for (key, hash) in previous.translations {
+                if key.starts_with(PREFIX)
+                    && lang
+                        .get(&key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| fingerprint(s.as_bytes()) == hash)
+                {
+                    lang.remove(&key);
+                }
+            }
+            for (key, v) in out.lang {
+                generated
+                    .translations
+                    .insert(key.clone(), fingerprint(v.as_bytes()));
+                if lang.insert(key, Value::String(v)).is_some() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+            }
+            if lang != before {
+                files.insert(
+                    LANG.into(),
+                    if lang.is_empty() {
+                        vec![]
+                    } else {
+                        serde_json::to_vec_pretty(&lang)?
+                    },
+                );
+            }
+        }
+        let mut changes = vec![];
+        for (name, bytes) in files {
+            let prior = read(game, &name)?;
+            if name != LANG && name != crate::tooltips::SCRIPT_REL {
+                if let Some(raw) = &prior
+                    && !(migrating && name == TIPS)
+                    && previous.files.get(&name) != Some(&fingerprint(raw))
+                {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                if !bytes.is_empty() {
+                    generated.files.insert(name.clone(), fingerprint(&bytes));
+                }
+            }
+            if prior.as_deref().unwrap_or_default() == bytes {
+                continue;
+            }
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            changes.push((game.join(name), bytes, prior));
+        }
+        let mut config = serde_json::to_value(self)?;
+        config["generated"] = serde_json::to_value(generated)?;
+        let data = serde_json::to_vec_pretty(&config)?;
+        if data.len() > 16 * 1024 * 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        changes.push((game.join(CONFIG), data, old));
+        for (i, (path, data, _)) in changes.iter().enumerate() {
+            let result = if data.is_empty() {
+                fs::remove_file(path)
+            } else {
+                write_file(path, data)
+            };
+            if let Err(e) = result {
+                for (path, _, prior) in changes[..i].iter().rev() {
+                    if let Some(bytes) = prior {
+                        write_file(path, bytes)?
+                    } else {
+                        fs::remove_file(path)?
+                    }
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Document {
+        let line = TooltipLine {
+            text: "It's \\ gold".into(),
+            color: McTextColor::Gold,
+            ..Default::default()
+        };
+        Document {
+            hide: [
+                (Kind::Item, "minecraft:dirt"),
+                (Kind::Item, "@demo"),
+                (Kind::Fluid, "minecraft:water"),
+                (Kind::Fluid, "minecraft:lava"),
+                (Kind::Category, "emi:crafting"),
+                (Kind::Category, "emi:smelting"),
+            ]
+            .into_iter()
+            .map(|(kind, id)| HideEntryRule {
+                kind,
+                target_mode: mode(id).unwrap(),
+                target: id.into(),
+                enabled: true,
+                completely: id == "@demo",
+                ..Default::default()
+            })
+            .collect(),
+            info: vec![InfoPageRule {
+                kind: Kind::Item,
+                title: "About".into(),
+                targets: vec!["minecraft:dirt".into()],
+                lines: vec![line.clone()],
+                enabled: true,
+            }],
+            tooltips: vec![TooltipRule {
+                modifier: Modifier::Shift,
+                targets: vec!["#c:ingots/steel".into()],
+                lines: vec![line],
+                enabled: true,
+                ..Default::default()
+            }],
+        }
+    }
+    #[test]
+    fn modern_and_empty_filters() {
+        let mut d = sample();
+        let c = Catalog::default();
+        for version in ["1.21.1", "26.1.2"] {
+            let s = d
+                .generate(VersionProfile::detect(Some(version), None), &c)
+                .unwrap();
+            assert!(s.viewer.starts_with("(() => {") && s.viewer.ends_with("})();\n"));
+            for fragment in [
+                "RecipeViewerEvents.removeEntries('item'",
+                "removeEntriesCompletely('item'",
+                "removeCategories(event => { event.remove(['emi:crafting', 'emi:smelting'])",
+                "addInformation('item'",
+                "event.remove('minecraft:water')",
+                "event.remove('minecraft:lava')",
+            ] {
+                assert!(s.viewer.contains(fragment), "{fragment}")
+            }
+            assert!(!s.viewer.contains("hideItems"));
+            assert!(
+                s.tips.contains("ItemEvents.modifyTooltips")
+                    && s.tips
+                        .contains(r"{ shift: true }, [Text.gold(Text.literal('It\'s \\ gold'))]")
+            );
+        }
+        let t = &mut d.tooltips[0];
+        t.require_not_pressed = true;
+        t.remove_lines = vec![0, 3, 3];
+        t.lines[0].bold = true;
+        t.lines[0].italic = true;
+        let js = d.generate(Default::default(), &c).unwrap().tips;
+        assert!(
+            js.contains("{ shift: false }, tip =>")
+                && js.contains(".bold().italic()")
+                && js.find("removeLine(3)") < js.find("removeLine(0)")
+        );
+        for targets in [
+            vec![],
+            vec!["".into()],
+            vec![" ".into()],
+            vec!["//".into()],
+            vec!["/foo/); bad(); //".into()],
+            vec!["minecraft:dirt".into(), "#".into()],
+        ] {
+            d.tooltips[0].targets = targets;
+            assert!(matches!(
+                d.generate(Default::default(), &c),
+                Err(Invalid(2, 0))
+            ));
+        }
+        d.tooltips[0].enabled = false;
+        assert!(d.generate(Default::default(), &c).unwrap().tips.is_empty());
+    }
+    #[test]
+    fn legacy_export_and_roundtrip() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let d = sample();
+        let c = Catalog::default();
+        write_file(&root.join(LANG), br#"{"other.key":"other"}"#)?;
+        let p = VersionProfile::detect(Some("1.20.1"), Some("Forge"));
+        let s = d.generate(p, &c).unwrap();
+        for f in [
+            "JEIEvents.hideItems",
+            "JEIEvents.hideFluids",
+            "Fluid.of('minecraft:water')",
+            "REIEvents.hide('minecraft:item'",
+            "REIEvents.hide('minecraft:fluid'",
+            "event.addItem('minecraft:dirt', 'About',",
+        ] {
+            assert!(s.viewer.contains(f), "{f}")
+        }
+        assert!(
+            s.tips.contains("ItemEvents.tooltip")
+                && s.tips.contains("event.addAdvanced")
+                && s.tips.contains("if (event.isShift())")
+        );
+        let fabric = d
+            .generate(VersionProfile::detect(Some("1.20.1"), Some("Fabric")), &c)
+            .unwrap();
+        assert!(!fabric.viewer.contains("JEIEvents") && fabric.viewer.contains("REIEvents"));
+        d.save(root, p, &c)?;
+        assert_eq!(Document::load(root).unwrap(), d);
+        assert!(fs::read_to_string(root.join(INDEX))?.contains("fluid:minecraft:water"));
+        assert!(fs::read_to_string(root.join(page(0)))?.contains("emi:info"));
+        assert!(fs::read_to_string(root.join(LANG))?.contains(PREFIX));
+        Document::default().save(root, p, &c)?;
+        for name in [VIEWER, TIPS, INDEX, &page(0)] {
+            assert!(!root.join(name).exists())
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(root.join(LANG))?)?,
+            json!({"other.key":"other"})
+        );
+        Ok(())
+    }
+    #[test]
+    fn fluid_filters_and_manual_changes() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let game = tmp.path();
+        write_file(
+            &game.join(".modklin/dump/registries.json"),
+            br#"{"fluids":["demo:oil",{"id":"demo:water"}]}"#,
+        )?;
+        let catalog = Catalog::load(game);
+        let mut d = sample();
+        d.hide.push(HideEntryRule {
+            kind: Kind::Fluid,
+            target_mode: Mode::Regex,
+            target: "/^demo:.*$/".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(
+            d.generate(Default::default(), &catalog)
+                .unwrap()
+                .viewer
+                .contains("event.remove('/^demo:.*$/')")
+        );
+        let p = VersionProfile::detect(Some("1.20.1"), Some("Forge"));
+        let js = d.generate(p, &catalog).unwrap();
+        assert!(js.removed.contains("fluid:demo:water") && js.removed.contains("fluid:demo:oil"));
+        d.save(game, p, &catalog)?;
+        write_file(&game.join(VIEWER), b"manual edit")?;
+        assert!(Document::default().save(game, p, &catalog).is_err());
+        assert_eq!(fs::read(game.join(VIEWER))?, b"manual edit");
+        assert_eq!(Document::load(game).unwrap(), d);
+        Ok(())
+    }
+    #[test]
+    fn preserve_gameplay_notes_and_foreign_files() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let notes = vec![crate::tooltips::NoteEntry {
+            id: "demo:test".into(),
+            tooltip: "old".into(),
+            info: String::new(),
+        }];
+        let old = crate::tooltips::script_preview(Some("1.21.1"), &notes);
+        write_file(&root.join(TIPS), b"other code")?;
+        let d = sample();
+        assert!(
+            d.save(root, Default::default(), &Catalog::default())
+                .is_err()
+        );
+        assert_eq!(fs::read(root.join(TIPS))?, b"other code");
+        write_file(&root.join(TIPS), old.as_bytes())?;
+        assert_eq!(crate::tooltips::load(root)?, notes);
+        d.save(root, Default::default(), &Catalog::default())?;
+        assert_eq!(crate::tooltips::load(root)?, notes);
+        crate::tooltips::save(root, Some("1.21.1"), &[])?;
+        assert!(fs::read_to_string(root.join(TIPS))?.contains("modifyTooltips"));
+        Ok(())
+    }
+}
