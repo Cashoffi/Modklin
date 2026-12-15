@@ -11,6 +11,25 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 
+struct Filters([bool; 4]);
+impl Default for Filters {
+    fn default() -> Self {
+        Self([true, true, false, true])
+    }
+}
+
+fn level_color(ui: &Ui, level: Level) -> Color32 {
+    match (ui.visuals().dark_mode, level) {
+        (true, Level::Fatal | Level::Error) => Color32::from_rgb(248, 113, 113),
+        (true, Level::Warn) => Color32::from_rgb(251, 191, 36),
+        (true, Level::Noise | Level::Info) => Color32::from_rgb(148, 163, 184),
+        (true, Level::Plain) => Color32::from_rgb(229, 231, 235),
+        (false, Level::Fatal | Level::Error) => Color32::from_rgb(176, 42, 42),
+        (false, Level::Warn) => Color32::from_rgb(144, 83, 0),
+        (false, Level::Noise | Level::Info) => Color32::from_rgb(74, 94, 115),
+        _ => ui.visuals().text_color(),
+    }
+}
 #[derive(Default)]
 pub struct View {
     pub active: bool,
@@ -26,11 +45,13 @@ pub struct View {
     page: usize,
     query: String,
     filtered: Vec<usize>,
+    filters: Filters,
+    repeats: std::collections::HashMap<usize, usize>,
     issue: usize,
 }
 enum Update {
     List(io::Result<Vec<Log>>),
-    Count(usize, Option<usize>),
+    Count(usize, Option<Counts>),
 }
 
 impl View {
@@ -62,7 +83,7 @@ impl View {
                             .unwrap_or_default(),
                         &Mods::new(),
                     )
-                    .errors
+                    .counts
                 });
                 if tx.send(Update::Count(i, count)).is_err() {
                     break;
@@ -181,10 +202,33 @@ impl View {
             1 => r.stack.clone(),
             _ => (0..r.lines.len().saturating_sub(1)).collect(),
         };
-        if !q.is_empty() {
-            self.filtered
-                .retain(|&i| r.line(i).to_lowercase().contains(&q))
-        }
+        self.repeats.clear();
+        let [errors, warnings, noise, group] = self.filters.0;
+        let mut first = std::collections::HashMap::new();
+        self.filtered.retain(|&i| {
+            let level = r.levels[i];
+            if self.page == 0
+                && !match level {
+                    Level::Noise => noise,
+                    Level::Warn => warnings,
+                    Level::Info => false,
+                    _ => errors,
+                }
+            {
+                return false;
+            }
+            if !q.is_empty() && !r.line(i).to_lowercase().contains(&q) {
+                return false;
+            }
+            if self.page == 0 && group {
+                let row = *first.entry((level, r.repeat_key(i))).or_insert(i);
+                if row != i {
+                    *self.repeats.entry(row).or_insert(1) += 1;
+                    return false;
+                }
+            }
+            true
+        });
     }
     pub fn show(&mut self, ui: &mut Ui, t: &Text, p: &Project, idle: bool) -> Option<Edit> {
         let l = t.logs();
@@ -277,16 +321,25 @@ impl View {
                                 FontId::proportional(12.),
                                 ui.visuals().weak_text_color(),
                             );
-                            let count = log.count.map_or(
-                                if self.scan.is_some() { "…" } else { "!" }.to_string(),
-                                |n| n.to_string(),
-                            );
+                            let (count, level) = match log.count {
+                                Some(c) if c.errors > 0 => {
+                                    (format!("ERR {}", c.errors), Level::Error)
+                                }
+                                Some(c) if c.warnings > 0 => {
+                                    (format!("WARN {}", c.warnings), Level::Warn)
+                                }
+                                Some(_) => ("0".to_string(), Level::Info),
+                                None => (
+                                    (if self.scan.is_some() { "…" } else { "!" }).to_string(),
+                                    Level::Info,
+                                ),
+                            };
                             painter.text(
                                 rect.right_bottom() - vec2(8., 9.),
                                 Align2::RIGHT_BOTTOM,
                                 count,
-                                FontId::monospace(13.),
-                                ui.visuals().error_fg_color,
+                                FontId::monospace(12.),
+                                level_color(ui, level),
                             );
                             res.on_hover_text(format!("{}\n{}", log.path.display(), l.errors));
                         }
@@ -374,17 +427,29 @@ impl View {
                                 }
                                 let Some(x) = r.issues.get(self.issue) else {
                                     ui.label(l.none);
+                                    if !r.recipes.is_empty() {
+                                        ui.colored_label(
+                                            level_color(ui, Level::Warn),
+                                            r.recipe_summary(t),
+                                        );
+                                    }
                                     return;
                                 };
                                 let (title, why, steps) = t.verdict(x.cause);
                                 ui.heading(format!("{title} {}", x.detail));
                                 ui.colored_label(
-                                    ui.visuals().error_fg_color,
+                                    level_color(ui, Level::Error),
                                     if x.fatal { l.fatal } else { l.issue },
                                 );
                                 ui.monospace(&x.evidence);
                                 ui.label(why);
                                 ui.label(steps);
+                                if !r.recipes.is_empty() {
+                                    ui.colored_label(
+                                        level_color(ui, Level::Warn),
+                                        r.recipe_summary(t),
+                                    );
+                                }
                                 if let Some(js) = &x.script {
                                     ui.label(js.location());
                                     if ui.button(l.script).clicked()
@@ -446,13 +511,28 @@ impl View {
                         ui.selectable_value(&mut self.page, i, *label);
                     }
                 });
+                let mut changed = false;
+                if self.page == 0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        for (n, (on, label)) in self.filters.0.iter_mut().zip(l.filters).enumerate()
+                        {
+                            let response = ui.checkbox(on, RichText::new(label).small());
+                            changed |= response.changed();
+                            if n == 2 {
+                                response.on_hover_text(l.noise);
+                            }
+                        }
+                    });
+                }
                 if ui
                     .add(
                         TextEdit::singleline(&mut self.query)
-                            .hint_text(t.search)
+                            .hint_text(l.log_search)
                             .desired_width(f32::INFINITY),
                     )
                     .changed()
+                    || changed
                     || old != self.page
                 {
                     self.filter()
@@ -467,11 +547,27 @@ impl View {
                         self.filtered.len(),
                         |ui, range| {
                             for &i in &self.filtered[range] {
-                                let mut text = RichText::new(r.line(i)).monospace();
-                                if r.keys.binary_search(&i).is_ok() {
-                                    text = text.color(ui.visuals().error_fg_color)
+                                let level = r.levels[i];
+                                let text = RichText::new(r.line(i))
+                                    .monospace()
+                                    .color(level_color(ui, level));
+                                if let Some(n) = self.repeats.get(&i) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().interact_size.y =
+                                            ui.text_style_height(&TextStyle::Monospace);
+                                        ui.label(
+                                            RichText::new(format!(" ×{n} "))
+                                                .monospace()
+                                                .background_color(ui.visuals().selection.bg_fill),
+                                        );
+                                        ui.add(Label::new(text).extend());
+                                    });
+                                } else {
+                                    let row = ui.add(Label::new(text).extend());
+                                    if level == Level::Noise {
+                                        row.on_hover_text(l.noise);
+                                    }
                                 }
-                                ui.add(Label::new(text).extend());
                             }
                         },
                     );
@@ -485,6 +581,23 @@ impl View {
 mod tests {
     use super::*;
     use crate::{locale::Language, project};
+    #[test]
+    fn filter_before_grouping_and_keep_full_log() {
+        let mut v=View{report:Some(analyze("[01:00] [WARN] sample\n[01:01] [WARN] sample\n[INFO] ok\n[WARN] @Mixin target test was not found\n[ERROR] problem".into(),false,"latest.log",&Mods::new())),..Default::default()};
+        v.filter();
+        assert_eq!(v.filtered, [0, 4]);
+        assert_eq!(v.repeats[&0], 2);
+        v.filters.0 = [false, true, true, false];
+        v.filter();
+        assert_eq!(v.filtered, [0, 1, 3]);
+        v.query = "01:01".into();
+        v.filter();
+        assert_eq!(v.filtered, [1]);
+        v.query.clear();
+        v.page = 2;
+        v.filter();
+        assert_eq!(v.filtered, [0, 1, 2, 3, 4]);
+    }
     #[test]
     fn crash_tab_and_verdict_fit_both_languages() {
         let d = tempfile::tempdir().unwrap();
@@ -538,6 +651,8 @@ mod tests {
                     t.logs().copy,
                     t.verdict(Cause::Heap).0,
                     t.logs().views[0],
+                    t.logs().filters[2],
+                    t.logs().log_search,
                     t.logs().refresh,
                 ] {
                     assert!(output.iter().any(|shape|matches!(&shape.shape,Shape::Text(txt) if txt.galley.text().contains(expected)&&shape.clip_rect.intersects(txt.visual_bounding_rect()))),"missing {expected}");

@@ -18,11 +18,90 @@ pub enum Kind {
     Jvm,
     Latest,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    Plain,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+    Noise,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Counts {
+    pub errors: usize,
+    pub warnings: usize,
+}
+
+fn prefix(mut s: &str) -> (Level, &str) {
+    // Only inspect header fields. A message may quote a different log level.
+    while let Some((field, rest)) = s.strip_prefix('[').and_then(|v| v.split_once(']')) {
+        s = rest.trim_start();
+        let token = field.rsplit('/').next().unwrap_or_default().trim();
+        if let Some(level) = parse_level(token).or_else(|| parse_level(field.split('/').next()?)) {
+            return (level, s);
+        }
+    }
+    let token = s.split([' ', ':', '\t']).next().unwrap_or_default();
+    if let Some(level) = parse_level(token) {
+        (level, s[token.len()..].trim_start())
+    } else {
+        (Level::Plain, s)
+    }
+}
+fn parse_level(token: &str) -> Option<Level> {
+    if token.eq_ignore_ascii_case("INFO")
+        || token.eq_ignore_ascii_case("DEBUG")
+        || token.eq_ignore_ascii_case("TRACE")
+    {
+        Some(Level::Info)
+    } else if token.eq_ignore_ascii_case("WARN") || token.eq_ignore_ascii_case("WARNING") {
+        Some(Level::Warn)
+    } else if token.eq_ignore_ascii_case("ERROR") {
+        Some(Level::Error)
+    } else if token.eq_ignore_ascii_case("FATAL") {
+        Some(Level::Fatal)
+    } else {
+        None
+    }
+}
+fn mixin_noise(l: &str) -> bool {
+    (l.contains("reference map") && l.contains("could not be read"))
+        || (l.contains("mixin")
+            && l.contains("error loading class:")
+            && l.contains("classnotfoundexception"))
+        || (l.contains("@mixin target") && l.contains("was not found"))
+}
+
+fn fallback(l: &str) -> Option<(&str, &str)> {
+    if !l.contains("falling back to vanilla") {
+        return None;
+    }
+    let id = l
+        .split_once("failed to parse recipe")?
+        .1
+        .trim_start()
+        .trim_start_matches(['\'', '"'])
+        .split(['\'', '"', ' '])
+        .next()?;
+    let (namespace, path) = id.split_once(':')?;
+    if namespace.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some((namespace, id))
+}
+
+pub struct RecipeGroup {
+    pub namespace: String,
+    pub count: usize,
+}
+
 pub struct Log {
     pub path: PathBuf,
     pub kind: Kind,
     pub date: String,
-    pub count: Option<usize>,
+    pub count: Option<Counts>,
 }
 
 fn date(time: SystemTime) -> String {
@@ -198,7 +277,9 @@ pub struct CrashReportAnalysis {
     pub lines: Vec<usize>,
     pub keys: Vec<usize>,
     pub stack: Vec<usize>,
-    pub errors: usize,
+    pub counts: Counts,
+    pub levels: Vec<Level>,
+    pub recipes: Vec<RecipeGroup>,
 }
 
 pub type Mods = BTreeMap<String, Vec<String>>;
@@ -343,6 +424,10 @@ pub fn analyze(
     let mut offset = 0;
     let mut mixin = String::new();
     let mut driver = "";
+    let mut recipes = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    let mut tagged = false;
+    let mut untagged_errors = 0;
+    let mut fatal = false;
     let mut timestamp = None;
     let mut mc = None;
     let mut java = None;
@@ -350,6 +435,9 @@ pub fn analyze(
         report.lines.push(offset);
         offset += line.len();
         let s = line.trim();
+        let (level, _) = prefix(s);
+        report.levels.push(level);
+        tagged |= level != Level::Plain;
         if s.is_empty() {
             suspected = false;
             continue;
@@ -407,6 +495,39 @@ pub fn analyze(
                 loader = "Forge"
             }
         }
+        if level == Level::Info {
+            continue;
+        }
+        let hard_mixin = l.contains("mixinapplyerror")
+            || l.contains("mixintransformererror")
+            || l.contains("invalidinjectionexception");
+        if level != Level::Fatal && !hard_mixin {
+            if mixin_noise(l) {
+                report.levels[i] = Level::Noise;
+                report.keys.push(i);
+                continue;
+            }
+            if let Some((namespace, id)) = fallback(l) {
+                recipes
+                    .entry(namespace.to_owned())
+                    .or_default()
+                    .insert(id.to_owned());
+                report.levels[i] = Level::Warn;
+                report.counts.warnings += 1;
+                report.keys.push(i);
+                continue;
+            }
+            if level == Level::Warn {
+                report.counts.warnings += 1;
+                report.keys.push(i);
+                continue;
+            }
+            if level == Level::Plain && l.contains("disabling ") && l.contains("incompatible with")
+            {
+                report.levels[i] = Level::Info;
+                continue;
+            }
+        }
         let trace = s.starts_with("at ")
             || s.contains("] at ")
             || s.starts_with("Caused by:")
@@ -415,18 +536,12 @@ pub fn analyze(
         if trace {
             report.stack.push(i)
         }
-        let error = l.contains("error:")
+        let error = matches!(level, Level::Fatal | Level::Error)
+            || hard_mixin
+            || l.contains("error:")
             || l.contains("exception:")
-            || l.contains("/error]")
-            || l.contains("[error]")
-            || l.contains(" fatal ")
-            || l.contains("/fatal]")
-            || l.contains("] error ")
-            || l.contains("[error/")
-            || l.contains("] [error")
-            || l.starts_with("error ")
-            || l.contains("/error] [")
             || l.contains("caused by:");
+        fatal |= level == Level::Fatal;
         if exception.is_none()
             && (l.contains("exception") || l.contains("error"))
             && !s.starts_with("at ")
@@ -577,11 +692,18 @@ pub fn analyze(
         } else {
             classify(l)
         };
-        if error || found.is_some() || l.contains("suspected mod") || l.contains("mixins.json") {
-            report.keys.push(i)
-        }
         if error || found.is_some() {
-            report.errors += 1
+            report.keys.push(i);
+            if level == Level::Plain {
+                untagged_errors += 1
+            } else {
+                report.counts.errors += 1
+            }
+            if level != Level::Fatal {
+                report.levels[i] = Level::Error
+            }
+        } else if l.contains("suspected mod") || l.contains("mixins.json") {
+            report.keys.push(i)
         }
         if let Some((cause, detail)) = found
             && report.issues.len() < 64
@@ -592,15 +714,16 @@ pub fn analyze(
                 detail,
                 evidence: clipped(s),
                 script: js,
-                fatal: matches!(
-                    cause,
-                    Cause::Native
-                        | Cause::Heap
-                        | Cause::Meta
-                        | Cause::Memory
-                        | Cause::Direct
-                        | Cause::Java
-                ),
+                fatal: level == Level::Fatal
+                    || matches!(
+                        cause,
+                        Cause::Native
+                            | Cause::Heap
+                            | Cause::Meta
+                            | Cause::Memory
+                            | Cause::Direct
+                            | Cause::Java
+                    ),
                 suspects: vec![],
                 stack: vec![],
             });
@@ -626,8 +749,19 @@ pub fn analyze(
     report.lines.push(raw.len());
     report.keys.dedup();
     report.raw = raw;
+    report.recipes = recipes
+        .into_iter()
+        .map(|(namespace, ids)| RecipeGroup {
+            namespace,
+            count: ids.len(),
+        })
+        .collect();
+    report.recipes.sort_by_key(|g| std::cmp::Reverse(g.count));
+    if !tagged {
+        report.counts.errors = untagged_errors
+    }
     if report.issues.is_empty()
-        && (report.errors > 0
+        && (report.counts.errors > 0
             || source.starts_with("crash-")
             || report.meta.iter().any(|m| m.starts_with("Description:")))
     {
@@ -636,10 +770,11 @@ pub fn analyze(
             detail: String::new(),
             evidence: report
                 .keys
-                .first()
+                .iter()
+                .find(|&&i| matches!(report.levels[i], Level::Error | Level::Fatal))
                 .map_or(String::new(), |&i| clipped(report.line(i))),
             script: None,
-            fatal: false,
+            fatal,
             suspects: vec![],
             stack: vec![],
         });
@@ -697,6 +832,27 @@ pub fn analyze(
     report
 }
 impl CrashReportAnalysis {
+    pub fn repeat_key(&self, i: usize) -> std::borrow::Cow<'_, str> {
+        let message = prefix(self.line(i).trim()).1;
+        if !self.recipes.is_empty() {
+            let lower = message.to_ascii_lowercase();
+            if let Some((namespace, _)) = fallback(&lower) {
+                return std::borrow::Cow::Owned(format!("KubeRecipe:{namespace}"));
+            }
+        }
+        std::borrow::Cow::Borrowed(message)
+    }
+    pub fn recipe_summary(&self, t: &Text) -> String {
+        let l = t.logs();
+        let mut lines = vec![l.recipe_title.to_owned()];
+        lines.extend(
+            self.recipes
+                .iter()
+                .map(|g| format!("{} · {} {}", g.namespace, l.recipe_count, g.count)),
+        );
+        lines.push(l.recipe_hint.to_owned());
+        lines.join("\n")
+    }
     pub fn line(&self, i: usize) -> &str {
         self.raw[self.lines[i]..self.lines[i + 1]].trim_end()
     }
@@ -708,6 +864,9 @@ impl CrashReportAnalysis {
         }
         if self.issues.is_empty() {
             out.push_str(t.logs().none)
+        }
+        if !self.recipes.is_empty() {
+            out.push_str(&format!("\n\n{}\n", self.recipe_summary(t)))
         }
         for issue in self.issues.iter().take(10) {
             let (title, why, steps) = t.verdict(issue.cause);
@@ -838,6 +997,50 @@ mod tests {
         let r =
             parse("# EXCEPTION_ACCESS_VIOLATION\n# Problematic frame:\n# C [nvoglv64.dll+0x1234]");
         assert_eq!(r.issues[0].detail, "NVIDIA");
+    }
+    #[test]
+    fn create_plus_compatibility_and_optional_mixins() {
+        let log = r#"[12:10:01] [main/INFO] [BadOptimizations/]: Disabling feature because mod "test" is incompatible with it (built-in)
+[main/INFO] [C2ME Config System/]: Disabling config option: Incompatible with test
+[main/WARN] [mixin/]: Reference map 'test' for mixins.json could not be read. If this is a development environment you can ignore this message
+[main/WARN] [mixin/]: Error loading class: org.iris.Test (java.lang.ClassNotFoundException)
+[main/WARN] [mixin/]: @Mixin target org.iris.Test was not found
+[main/WARN] other warning"#;
+        let r = analyze(log.into(), false, "latest.log", &Mods::new());
+        assert_eq!((r.counts.errors, r.counts.warnings), (0, 1));
+        assert!(r.issues.is_empty());
+        assert_eq!(
+            r.levels,
+            [
+                Level::Info,
+                Level::Info,
+                Level::Noise,
+                Level::Noise,
+                Level::Noise,
+                Level::Warn
+            ]
+        );
+        let r = parse(&format!(
+            "{log}\n[main/FATAL] [mixin/]: MixinApplyError: @Mixin target X was not found\nCaused by: java.lang.Exception: foo\n[main/ERROR] failure"
+        ));
+        assert_eq!(r.counts.errors, 2);
+        assert_eq!(r.issues[0].cause, Cause::Mixin);
+        assert!(r.issues[0].fatal);
+    }
+    #[test]
+    fn create_plus_kube_recipe_fallbacks() {
+        let raw=(0..42).map(|i|format!("[12:20:00] [WARN] KubeRecipe.java#90: Failed to parse recipe 'brick_and_mortar:r{i}'! Falling back to vanilla\n")).collect::<String>();
+        let r = parse(&raw);
+        assert_eq!((r.counts.errors, r.counts.warnings), (0, 42));
+        assert!(r.issues.is_empty());
+        assert_eq!(r.recipes.len(), 1);
+        assert_eq!(r.recipes[0].namespace, "brick_and_mortar");
+        assert_eq!(r.recipes[0].count, 42);
+        assert_eq!(r.repeat_key(0), r.repeat_key(41));
+        for lang in [Language::Russian, Language::English] {
+            let md = r.format_markdown_summary(lang.text());
+            assert!(md.contains(lang.text().logs().recipe_title) && md.contains("42"));
+        }
     }
     #[test]
     fn fabric_and_non_errors() {
