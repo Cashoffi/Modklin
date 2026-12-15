@@ -175,9 +175,17 @@ pub struct Estimate {
     pub limit: usize,
     pub load: f32,
 }
+pub fn excessive_heap(max: u32, mode: usize) -> bool {
+    max > 12288 && mode != 1
+}
+
+pub fn low_vram(vram: u32, quality: usize) -> bool {
+    vram > 0 && vram < [6144, 6144, 8192][quality]
+}
+
 impl Audit {
     // Approximate throughput ceilings at 12 chunks, uncapped. Slowest subsystem limits each phase.
-    pub fn fps(&self, pc: &Pc, res: usize, shader: bool, max: u32) -> [Estimate; 4] {
+    pub fn fps(&self, pc: &Pc, res: usize, quality: usize, max: u32) -> [Estimate; 4] {
         let gain = |ids: &str, x: f32| if self.has(ids) { x } else { 1. };
         let weight = self.jars as f32 / 500.;
         let heavy = self.heavy.len() as f32;
@@ -195,23 +203,46 @@ impl Audit {
             * gain("c2me", 1.25)
             * gain("noisium", 1.1);
         let pixels = [1., 1.78, 4.][res];
-        let required = pixels * 1000. + self.hd as f32 * 600. + if shader { 3000. } else { 0. };
-        let gpu = [50., 130., 245., 390.][pc.g]
-            * gain("sodium embeddium rubidium", 1.45)
-            * gain("entityculling moreculling", 1.12)
-            / f32::sqrt(pixels)
-            * (pc.vram as f32 / required).clamp(0.35, 1.)
-            * if shader { 0.32 } else { 1. };
-        let budget = max as f32 / self.memory(pc.ram, shader).0 as f32
-            * gain("modernfix", 1.08)
-            * gain("ferritecore", 1.12);
+        let graphics = [50., 130., 245., 390.][pc.g] * gain("sodium embeddium rubidium", 1.45)
+            / f32::sqrt(pixels);
+        let heap = max as f32 * gain("modernfix", 1.08) * gain("ferritecore", 1.12);
+        let machines = [
+            "create",
+            "mekanism",
+            "ae2",
+            "appliedenergistics2",
+            "gregtech",
+            "gtceu",
+        ]
+        .iter()
+        .filter(|&&id| self.heavy.contains(id))
+        .count() as f32;
+        // The shader scenario uses the same base as stage two, so quality can be compared directly.
         std::array::from_fn(|i| {
+            let shaders = i == 3;
+            let (shader_rate, extra_vram) = if shaders {
+                [(0.56, 2048.), (0.32, 4096.), (0.17, 6144.)][quality]
+            } else {
+                (1., 0.)
+            };
+            let required = pixels * 1024. + self.hd as f32 * 600. + extra_vram;
+            let vram = (pc.vram as f32 / required).clamp(0.35, 1.);
+            let budget = heap / self.memory(pc.ram, shaders).0 as f32;
+            let entities = if i == 2 {
+                gain("entityculling", 1.17)
+            } else {
+                1.
+            };
             let limits = [
-                single
-                    / (1. + weight + heavy * [0.025, 0.02, 0.08, 0.16][i] + [0., 0., 0.42, 1.][i]),
-                parallel * [0.52, 0.94, 2., 2.][i] / (1. + weight + heavy * 0.04),
-                gpu / (1. + weight * 0.55 + [0., 0., 0.28, 0.58][i]),
-                240. * budget.min(1.4).powi(3) / (1. + i as f32 * 0.23),
+                single * entities
+                    / (1.
+                        + weight
+                        + heavy * [0.025, 0.04, 0.1, 0.04][i]
+                        + [0., 0.15, 0.8 + machines * 0.16, 0.15][i]),
+                parallel * [0.52, 1.3, 2., 1.3][i] / (1. + weight + heavy * 0.04),
+                graphics * vram * shader_rate * entities * gain("moreculling", 1.08)
+                    / (1. + weight * 0.55 + [0., 0.12, 0.48, 0.12][i]),
+                260. * budget.min(1.4).powi(3) / [1., 1.12, 1.45, 1.12][i],
             ];
             let (limit, &mid) = limits
                 .iter()
@@ -599,6 +630,8 @@ mod tests {
         for (mc, j) in [
             ("1.16.5", 8),
             ("1.17", 17),
+            ("1.20.1", 17),
+            ("1.21.1", 21),
             ("1.20.4", 17),
             ("1.20.5", 21),
             ("1.21.11", 21),
@@ -677,12 +710,53 @@ mod tests {
         assert_eq!(a.memory(32768, false).1, 24576);
         assert_eq!(a.memory(2048, false).1, 0);
         let pc = Pc::preset(2);
-        let normal = a.fps(&pc, 0, false, 8192);
+        let normal = a.fps(&pc, 0, 1, 8192);
         assert!(normal.iter().all(|e| e.low < e.high));
-        assert!(a.fps(&pc, 2, true, 8192)[1].high < normal[1].high);
-        assert_eq!(a.fps(&pc, 0, false, 1024)[1].limit, 3);
+        assert!(a.fps(&pc, 2, 2, 8192)[3].high < normal[1].high);
+        assert_eq!(a.fps(&pc, 0, 1, 1024)[1].limit, 3);
         a.opt.insert("c2me".into());
-        assert!(a.fps(&pc, 0, false, 8192)[0].low > normal[0].low);
+        assert!(a.fps(&pc, 0, 1, 8192)[0].low > normal[0].low);
         Ok(())
+    }
+
+    #[test]
+    fn heap_limits_and_gc_warning() {
+        let a = Audit {
+            jars: 900,
+            ..Default::default()
+        };
+        for (ram, expected) in [(8192, 4096), (16384, 12288), (32768, 24576)] {
+            let (need, cap) = a.memory(ram, true);
+            assert_eq!(cap, expected);
+            assert!(need.min(cap) <= ram - 4096);
+            assert!(need.min(cap) <= ram * 3 / 4);
+        }
+        assert!(!excessive_heap(12288, 0));
+        assert!(excessive_heap(12544, 2));
+        assert!(!excessive_heap(16384, 1));
+    }
+    #[test]
+    fn bases_and_shader_quality() {
+        let pc = Pc::preset(2);
+        let mut a = Audit {
+            jars: 180,
+            ..Default::default()
+        };
+        a.heavy.insert("create".into());
+        let base = a.fps(&pc, 0, 1, 8192);
+        a.opt.extend(["sodium".into(), "lithium".into()]);
+        let tuned = a.fps(&pc, 0, 1, 8192);
+        for i in [1, 2] {
+            assert!(tuned[i].low > base[i].low && tuned[i].high > base[i].high);
+        }
+        let light = a.fps(&pc, 2, 0, 8192);
+        let medium = a.fps(&pc, 2, 1, 8192);
+        let high = a.fps(&pc, 2, 2, 8192);
+        assert_eq!(high[3].limit, 2);
+        assert!(light[3].high > medium[3].high && medium[3].high > high[3].high);
+        for i in 0..3 {
+            assert_eq!(light[i].high, high[i].high);
+        }
+        assert!(low_vram(4096, 0) && low_vram(6144, 2) && !low_vram(8192, 2));
     }
 }

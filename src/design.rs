@@ -280,6 +280,14 @@ fn square_in(rect: Rect) -> (Pos2, f32) {
     (pos2(c.x - side * 0.5, c.y - side * 0.5), side)
 }
 
+pub fn paint_check(p: &Painter, rect: Rect, color: Color32) {
+    let point = |x: f32, y: f32| rect.min + vec2(rect.width() * x, rect.height() * y);
+    p.add(eframe::egui::Shape::line(
+        vec![point(0.1, 0.52), point(0.39, 0.8), point(0.92, 0.2)],
+        Stroke::new(1.9_f32, color),
+    ));
+}
+
 pub fn paint_lock(p: &Painter, rect: Rect, color: Color32) {
     let (o, s) = square_in(rect);
     let u = s / 12.;

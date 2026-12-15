@@ -11,6 +11,7 @@ pub struct View {
     manual: Pc,
     res: usize,
     shader: bool,
+    quality: usize,
     mode: usize,
     heap: Option<u32>,
     pick: Option<usize>,
@@ -28,7 +29,374 @@ fn combo(ui: &mut Ui, id: &str, i: &mut usize, labels: &[&str]) {
 fn value(n: u32) -> String {
     if n == 0 { "—".into() } else { n.to_string() }
 }
+const INDIGO: Color32 = Color32::from_rgb(99, 102, 241);
+fn card(ui: &Ui) -> Frame {
+    Frame::new()
+        .inner_margin(10)
+        .corner_radius(8)
+        .fill(if ui.visuals().dark_mode {
+            crate::design::BG_CARD
+        } else {
+            ui.visuals().faint_bg_color
+        })
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+}
+fn green(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(82, 211, 149)
+    } else {
+        Color32::from_rgb(14, 116, 76)
+    }
+}
+
+fn forecast(
+    ui: &mut Ui,
+    l: &crate::locale::LaunchText,
+    a: &Audit,
+    pc: &Pc,
+    res: usize,
+    quality: &mut usize,
+    max: u32,
+) {
+    ui.strong(l.estimate);
+    ui.weak(l.hint);
+    if max >= 1024 {
+        for (i, e) in a.fps(pc, res, *quality, max).iter().enumerate() {
+            card(ui).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("{}   {}", i + 1, l.stages[i]));
+                    ui.label(
+                        RichText::new(format!("{}–{} FPS", e.low, e.high))
+                            .strong()
+                            .color(if e.load >= 1. {
+                                ui.visuals().warn_fg_color
+                            } else {
+                                green(ui)
+                            }),
+                    );
+                });
+                if i == 3 {
+                    ui.horizontal_wrapped(|ui| {
+                        for (n, title) in l.quality.iter().enumerate() {
+                            ui.selectable_value(quality, n, *title);
+                        }
+                    });
+                    if low_vram(pc.vram, *quality) {
+                        ui.colored_label(ui.visuals().warn_fg_color, l.low_vram);
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        ProgressBar::new(e.load)
+                            .desired_width(96.)
+                            .desired_height(7.)
+                            .fill(if e.load >= 1. {
+                                ui.visuals().error_fg_color
+                            } else if e.load > 0.75 {
+                                ui.visuals().warn_fg_color
+                            } else {
+                                green(ui)
+                            }),
+                    );
+                    ui.label(l.limits[e.limit]);
+                });
+                ui.small(l.tips[i]);
+            });
+        }
+    } else {
+        ui.weak(l.unknown);
+    }
+    card(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.strong(l.audit);
+        ui.horizontal_wrapped(|ui| {
+            for (name, n) in l.counts.iter().zip([a.jars, a.hd, a.shaders]) {
+                ui.label(format!("{name}  {n}"));
+            }
+        });
+        if a.hd + a.shaders > 0 {
+            ui.weak(l.packhint);
+        }
+        if !a.heavy.is_empty() {
+            ui.label(format!(
+                "{}  ·  {}",
+                l.heavy,
+                a.heavy.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        ui.strong(format!("{}  ·  {}", l.opt, a.opt.len()));
+        ui.horizontal_wrapped(|ui| {
+            for id in &a.opt {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(14., 14.), Sense::hover());
+                    crate::design::paint_check(ui.painter(), rect, green(ui));
+                    ui.label(id);
+                });
+            }
+        });
+        if !a.missing.is_empty() {
+            ui.label(l.missing);
+            ui.horizontal_wrapped(|ui| {
+                for id in &a.missing {
+                    Frame::new()
+                        .fill(INDIGO.gamma_multiply(0.23))
+                        .inner_margin(Margin::symmetric(7, 3))
+                        .corner_radius(5)
+                        .show(ui, |ui| {
+                            ui.label(*id);
+                        });
+                }
+            });
+        }
+    });
+}
 impl View {
+    fn hardware(&mut self, ui: &mut Ui, t: &Text, refresh: &mut bool) -> Pc {
+        let l = t.launch();
+        let data = self.data.as_ref().unwrap();
+        ui.set_min_width(ui.available_width());
+        let previous = self.profile;
+        ui.horizontal_wrapped(|ui| {
+            combo(ui, "pc", &mut self.profile, &l.profiles);
+            combo(ui, "resolution", &mut self.res, &["1080p", "1440p", "4K"]);
+
+            *refresh = ui.button(t.logs().refresh).clicked();
+        });
+        if previous != self.profile {
+            self.heap = None;
+            self.status = None
+        }
+        if self.profile == 4 {
+            let m = &mut self.manual;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("CPU");
+                combo(ui, "cpu", &mut m.c, &l.classes);
+                ui.label("GPU");
+                combo(ui, "gpu", &mut m.g, &l.classes);
+                combo(ui, "disk", &mut m.disk, &l.disk);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(l.cores);
+                ui.add(DragValue::new(&mut m.cores).range(1..=256));
+                ui.add(DragValue::new(&mut m.threads).range(m.cores..=512));
+                ui.label(l.ram);
+                if ui
+                    .add(DragValue::new(&mut m.ram).range(1024..=1048576).speed(256))
+                    .changed()
+                {
+                    self.heap = None
+                }
+                ui.label("VRAM (MB)");
+                ui.add(DragValue::new(&mut m.vram).range(128..=131072).speed(128));
+            });
+        }
+        let pc = match self.profile {
+            0 => data.pc.clone(),
+            4 => self.manual.clone(),
+            n => Pc::preset(n),
+        };
+        if self.profile != 4 {
+            ui.columns(3, |cols| {
+                let [cpu, gpu, ram] = cols else {
+                    unreachable!()
+                };
+                cpu.strong(format!("CPU  ·  {}", l.classes[pc.c]));
+                if !pc.cpu.is_empty() {
+                    cpu.label(&pc.cpu);
+                }
+                cpu.small(format!(
+                    "{}  {} / {}",
+                    l.cores,
+                    value(pc.cores),
+                    value(pc.threads)
+                ));
+                if self.profile == 0 {
+                    cpu.small(format!(
+                        "{}  {} / {}",
+                        l.freq,
+                        value(pc.base),
+                        value(pc.boost)
+                    ));
+                }
+                gpu.strong(format!("GPU  ·  {}", l.classes[pc.g]));
+                gpu.label(&pc.gpu);
+                gpu.small(format!("VRAM  {} MB", value(pc.vram)));
+                ram.strong(format!("{}  {}", l.ram, value(pc.ram)));
+                if self.profile == 0 {
+                    ram.label(format!("{}  {}", l.free, value(pc.free)));
+                }
+                ram.small(l.disk[pc.disk]);
+            });
+            if pc.ram == 0 || pc.cores == 0 || pc.vram == 0 {
+                ui.weak(l.unknown);
+            }
+        }
+        pc
+    }
+    fn settings(
+        &mut self,
+        ui: &mut Ui,
+        l: &crate::locale::LaunchText,
+        p: &Project,
+        idle: bool,
+        pc: &Pc,
+    ) {
+        let data = self.data.as_mut().unwrap();
+        let a = &self.audit;
+        ui.set_min_width(ui.available_width());
+        ui.strong(l.launch);
+        let j = p.minecraft.as_deref().and_then(java);
+        ui.vertical(|ui| {
+            ui.label(format!(
+                "{}  {}   ·   {}  {}",
+                l.required,
+                value(j.unwrap_or(0)),
+                l.current,
+                value(data.current.unwrap_or(0))
+            ));
+            if j.is_none() || data.current.is_none() {
+                ui.weak(l.none);
+            } else if j != data.current {
+                ui.colored_label(ui.visuals().warn_fg_color, l.wrong);
+            }
+        });
+        if j.is_some() && !data.jvms.iter().any(|e| Some(e.0) == j) {
+            ui.label(l.nojava);
+        }
+        if !data.jvms.is_empty() {
+            ui.collapsing(l.installed, |ui| {
+                for (i, (ver, path)) in data.jvms.iter().enumerate() {
+                    ui.label(format!("Java {ver}  ·  {path}"));
+                    if data.cfg.is_some() && j == Some(*ver) {
+                        let mut picked = self.pick == Some(i);
+                        if ui.checkbox(&mut picked, l.choose).changed() {
+                            self.pick = picked.then_some(i);
+                        }
+                    }
+                }
+            });
+        }
+        ui.separator();
+        if ui.checkbox(&mut self.shader, l.shader).changed() {
+            self.heap = None;
+            self.status = None;
+        }
+        let (need, cap) = a.memory(pc.ram, self.shader);
+        let recommended = need.min(cap);
+        let max = self.heap.unwrap_or(recommended).min(cap);
+        if need > max {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("{}  {need}", l.lack));
+        }
+        if cap < 1024 {
+            return;
+        }
+        ui.strong(format!(
+            "{}   Xms {} MB  ·  Xmx {} MB",
+            l.recommended,
+            (recommended / 2).min(2048),
+            recommended
+        ));
+        let mut heap = max;
+        ui.label(l.heap);
+        ui.spacing_mut().slider_width = (ui.available_width() - 90.).max(60.);
+        if ui
+            .add(
+                Slider::new(&mut heap, 1024..=cap)
+                    .step_by(256.)
+                    .suffix(" MB"),
+            )
+            .changed()
+        {
+            self.heap = Some(heap);
+        }
+        let color = if heap < need || excessive_heap(heap, self.mode) {
+            ui.visuals().warn_fg_color
+        } else {
+            green(ui)
+        };
+        ui.add(
+            ProgressBar::new(heap as f32 / cap as f32)
+                .desired_height(6.)
+                .fill(color),
+        );
+        ui.small(format!(
+            "Xms {} MB    Xmx {} / {} MB",
+            (heap / 2).min(2048),
+            heap,
+            cap
+        ));
+        ui.separator();
+        let ver = if self.pick.is_some() {
+            j
+        } else {
+            data.current.or(j)
+        }
+        .unwrap_or_default();
+        let zgc = flags(1, ver, max).is_some() && j.is_none_or(|v| v >= 21);
+        if !zgc && self.mode == 1 {
+            self.mode = 0
+        }
+        ui.vertical(|ui| {
+            for (i, name) in l.modes.iter().enumerate() {
+                ui.add_enabled_ui(i != 1 || zgc, |ui| {
+                    ui.selectable_value(&mut self.mode, i, *name);
+                });
+            }
+        });
+        if !zgc {
+            ui.weak(l.zgc);
+        }
+        if excessive_heap(max, self.mode) {
+            ui.colored_label(ui.visuals().warn_fg_color, l.excess);
+        }
+        let args = flags(self.mode, ver, max).unwrap();
+        let path = self.pick.map(|i| data.jvms[i].1.as_str());
+        let values = changes(max, args, path);
+        ui.add(Label::new(RichText::new(args).monospace()).wrap());
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(l.copy).clicked() {
+                ui.ctx()
+                    .copy_text(format!("-Xms{}M -Xmx{max}M {args}", values[1].1));
+            }
+        });
+        if let Some(cfg) = &mut data.cfg {
+            ui.separator();
+            ui.strong(format!("instance.cfg    {} → {}", l.before, l.after));
+            ui.weak("instance.cfg.bak");
+            for (k, v) in &values {
+                ui.monospace(format!("{k}    {} → {v}", cfg.old(k)));
+            }
+            let simulation = (1..=3).contains(&self.profile)
+                || (self.profile == 4
+                    && data.pc.ram > 0
+                    && max > a.memory(data.pc.ram, self.shader).1);
+            if simulation {
+                ui.weak(l.simulation);
+            }
+            if ui
+                .add_enabled(
+                    idle && !simulation
+                        && heap == max
+                        && (self.mode != 1 || path.is_some() || data.current == Some(ver)),
+                    Button::new(RichText::new(l.apply).color(Color32::WHITE)).fill(INDIGO),
+                )
+                .clicked()
+            {
+                let ok = cfg.save(&values).is_ok();
+                if ok && path.is_some() {
+                    data.current = j
+                }
+                self.status = Some(ok);
+            }
+        } else if data.prism {
+            ui.label(l.failed);
+        }
+        if let Some(ok) = self.status {
+            ui.label(if ok { l.saved } else { l.failed });
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, t: &Text, p: &Project, idle: bool) {
         let l = t.launch();
         if self.data.is_none() {
@@ -61,256 +429,54 @@ impl View {
                 });
             }
         }
-        let Some(data) = &mut self.data else {
+        if self.data.is_none() {
             ui.spinner();
             ui.label(l.busy);
             return;
-        };
-        let a = &self.audit;
+        }
         let mut refresh = false;
         ScrollArea::vertical()
+            .id_salt("launch_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(8.);
-                let previous = (self.profile, self.shader);
-                ui.horizontal_wrapped(|ui| {
-                    combo(ui, "pc", &mut self.profile, &l.profiles);
-                    combo(ui, "resolution", &mut self.res, &["1080p", "1440p", "4K"]);
-                    ui.checkbox(&mut self.shader, l.shader);
-                    refresh = ui.button(t.logs().refresh).clicked();
+                ui.visuals_mut().selection.bg_fill = INDIGO;
+                let pc = card(ui)
+                    .show(ui, |ui| self.hardware(ui, t, &mut refresh))
+                    .inner;
+                ui.add_space(6.);
+                let width = ui.available_width() - ui.spacing().item_spacing.x;
+                let left = (width * 0.46).floor();
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left, 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(left);
+                            card(ui).show(ui, |ui| {
+                                self.settings(ui, &l, p, idle, &pc);
+                            });
+                        },
+                    );
+                    let right = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        vec2(right, 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right);
+                            let (need, cap) = self.audit.memory(pc.ram, self.shader);
+                            forecast(
+                                ui,
+                                &l,
+                                &self.audit,
+                                &pc,
+                                self.res,
+                                &mut self.quality,
+                                self.heap.unwrap_or(need).min(cap),
+                            );
+                        },
+                    );
                 });
-                if previous != (self.profile, self.shader) {
-                    self.heap = None;
-                    self.status = None
-                }
-                if self.profile == 4 {
-                    let m = &mut self.manual;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("CPU");
-                        combo(ui, "cpu", &mut m.c, &l.classes);
-                        ui.label("GPU");
-                        combo(ui, "gpu", &mut m.g, &l.classes);
-                        combo(ui, "disk", &mut m.disk, &l.disk);
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(l.cores);
-                        ui.add(DragValue::new(&mut m.cores).range(1..=256));
-                        ui.add(DragValue::new(&mut m.threads).range(m.cores..=512));
-                        ui.label(l.ram);
-                        if ui
-                            .add(DragValue::new(&mut m.ram).range(1024..=1048576).speed(256))
-                            .changed()
-                        {
-                            self.heap = None
-                        }
-                        ui.label("VRAM (MB)");
-                        ui.add(DragValue::new(&mut m.vram).range(128..=131072).speed(128));
-                    });
-                }
-                let pc = match self.profile {
-                    0 => data.pc.clone(),
-                    4 => self.manual.clone(),
-                    n => Pc::preset(n),
-                };
-                if self.profile != 4 {
-                    ui.label(format!(
-                        "CPU  {} · {} · {}  {} / {}",
-                        pc.cpu,
-                        l.classes[pc.c],
-                        l.cores,
-                        value(pc.cores),
-                        value(pc.threads)
-                    ));
-                    if self.profile == 0 {
-                        ui.label(format!(
-                            "{}  {} / {}   ·   {}  {}",
-                            l.freq,
-                            value(pc.base),
-                            value(pc.boost),
-                            l.free,
-                            value(pc.free)
-                        ));
-                    }
-                    ui.label(format!(
-                        "GPU  {} · {} · VRAM {} MB   ·   {}  {}   ·   {}",
-                        pc.gpu,
-                        l.classes[pc.g],
-                        value(pc.vram),
-                        l.ram,
-                        value(pc.ram),
-                        l.disk[pc.disk]
-                    ));
-                    if pc.ram == 0 || pc.cores == 0 || pc.vram == 0 {
-                        ui.weak(l.unknown);
-                    }
-                }
-                ui.separator();
-                ui.strong(l.audit);
-                ui.horizontal_wrapped(|ui| {
-                    for (name, n) in l.counts.iter().zip([a.jars, a.hd, a.shaders]) {
-                        ui.label(format!("{name}  {n}    "));
-                    }
-                });
-                if a.hd + a.shaders > 0 {
-                    ui.weak(l.packhint);
-                }
-                for (name, set) in [(l.heavy, &a.heavy), (l.opt, &a.opt)] {
-                    ui.label(format!(
-                        "{name}  ·  {}",
-                        if set.is_empty() {
-                            "—".into()
-                        } else {
-                            set.iter().cloned().collect::<Vec<_>>().join(", ")
-                        }
-                    ));
-                }
-                if !a.missing.is_empty() {
-                    ui.label(format!("{}  ·  {}", l.missing, a.missing.join(", ")));
-                }
-                let (need, cap) = a.memory(pc.ram, self.shader);
-                let max = self.heap.unwrap_or(need).min(cap);
-                ui.separator();
-                ui.strong(l.estimate);
-                ui.weak(l.hint);
-                if max >= 1024 {
-                    Grid::new("estimates")
-                        .striped(true)
-                        .spacing([16., 6.])
-                        .show(ui, |ui| {
-                            for (i, e) in a.fps(&pc, self.res, self.shader, max).iter().enumerate()
-                            {
-                                ui.label(l.stages[i]);
-                                ui.strong(format!("{}–{} FPS", e.low, e.high));
-                                ui.add(ProgressBar::new(e.load).desired_width(90.).fill(
-                                    if e.load >= 1. {
-                                        ui.visuals().warn_fg_color
-                                    } else {
-                                        ui.visuals().selection.bg_fill
-                                    },
-                                ));
-                                ui.label(l.limits[e.limit]);
-                                ui.end_row();
-                            }
-                        });
-                } else {
-                    ui.label(l.unknown);
-                }
-                ui.separator();
-                ui.strong(l.launch);
-                let j = p.minecraft.as_deref().and_then(java);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "{}  {}   ·   {}  {}",
-                        l.required,
-                        value(j.unwrap_or(0)),
-                        l.current,
-                        value(data.current.unwrap_or(0))
-                    ));
-                    if j.is_none() || data.current.is_none() {
-                        ui.weak(l.none);
-                    } else if j != data.current {
-                        ui.colored_label(ui.visuals().warn_fg_color, l.wrong);
-                    }
-                });
-                if j.is_some() && !data.jvms.iter().any(|e| Some(e.0) == j) {
-                    ui.label(l.nojava);
-                }
-                if !data.jvms.is_empty() {
-                    ui.collapsing(l.installed, |ui| {
-                        for (i, (ver, path)) in data.jvms.iter().enumerate() {
-                            ui.label(format!("Java {ver}  ·  {path}"));
-                            if data.cfg.is_some() && j == Some(*ver) {
-                                let mut picked = self.pick == Some(i);
-                                if ui.checkbox(&mut picked, l.choose).changed() {
-                                    self.pick = picked.then_some(i);
-                                }
-                            }
-                        }
-                    });
-                }
-                if need > max {
-                    ui.colored_label(ui.visuals().warn_fg_color, format!("{}  {need}", l.lack));
-                }
-                if cap < 1024 {
-                    return;
-                }
-                let mut heap = max;
-                if ui
-                    .add(
-                        Slider::new(&mut heap, 1024..=cap)
-                            .step_by(256.)
-                            .text(l.heap),
-                    )
-                    .changed()
-                {
-                    self.heap = Some(heap);
-                }
-                let ver = if self.pick.is_some() {
-                    j
-                } else {
-                    data.current.or(j)
-                }
-                .unwrap_or_default();
-                let zgc = flags(1, ver, max).is_some() && j.is_none_or(|v| v >= 21);
-                if !zgc && self.mode == 1 {
-                    self.mode = 0
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for (i, name) in l.modes.iter().enumerate() {
-                        ui.add_enabled_ui(i != 1 || zgc, |ui| {
-                            ui.selectable_value(&mut self.mode, i, *name);
-                        });
-                    }
-                });
-                if !zgc {
-                    ui.weak(l.zgc);
-                }
-                if max > 12288 && self.mode != 1 {
-                    ui.colored_label(ui.visuals().warn_fg_color, l.excess);
-                }
-                let args = flags(self.mode, ver, max).unwrap();
-                let path = self.pick.map(|i| data.jvms[i].1.as_str());
-                let values = changes(max, args, path);
-                ui.horizontal_wrapped(|ui| {
-                    ui.monospace(args);
-                    if ui.button(l.copy).clicked() {
-                        ui.ctx()
-                            .copy_text(format!("-Xms{}M -Xmx{max}M {args}", values[1].1));
-                    }
-                });
-                if let Some(cfg) = &mut data.cfg {
-                    ui.strong(format!("instance.cfg    {} → {}", l.before, l.after));
-                    for (k, v) in &values {
-                        ui.monospace(format!("{k}    {} → {v}", cfg.old(k)));
-                    }
-                    let simulation = (1..=3).contains(&self.profile)
-                        || (self.profile == 4
-                            && data.pc.ram > 0
-                            && max > a.memory(data.pc.ram, self.shader).1);
-                    if simulation {
-                        ui.weak(l.simulation);
-                    }
-                    if ui
-                        .add_enabled(
-                            idle && !simulation
-                                && heap == max
-                                && (self.mode != 1 || path.is_some() || data.current == Some(ver)),
-                            Button::new(l.apply),
-                        )
-                        .clicked()
-                    {
-                        let ok = cfg.save(&values).is_ok();
-                        if ok && path.is_some() {
-                            data.current = j
-                        }
-                        self.status = Some(ok);
-                    }
-                } else if data.prism {
-                    ui.label(l.failed);
-                }
-                if let Some(ok) = self.status {
-                    ui.label(if ok { l.saved } else { l.failed });
-                }
             });
         if refresh {
             *self = Default::default();
@@ -335,24 +501,54 @@ fn launch_tab_in_both_languages() {
                 }),
                 ..Default::default()
             };
-            let output = ctx.run(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                    ..Default::default()
-                },
-                |ctx| {
-                    SidePanel::left("nav").exact_width(232.).show(ctx, |_| {});
-                    CentralPanel::default().show(ctx, |ui| {
-                        ui.add_space(140.);
-                        let bounds = ui.available_rect_before_wrap();
-                        crate::workspace::diagnostic_tabs(ui, t, &mut 2);
-                        v.show(ui, t, &p, true);
-                        assert!(ui.min_rect().right() <= bounds.right() + 1.);
-                    });
-                },
-            );
-            for expected in [t.launch().tab, t.launch().audit, t.launch().stages[3]] {
-                assert!(output.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(txt) if txt.galley.text().contains(expected)&&s.clip_rect.intersects(txt.visual_bounding_rect()))),"missing {expected}");
+            v.audit.opt.insert("sodium".into());
+            v.audit.missing.push("lithium");
+            let mut shapes = Vec::new();
+            for frame in 0..3 {
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        SidePanel::left("nav").exact_width(232.).show(ctx, |_| {});
+                        CentralPanel::default().show(ctx, |ui| {
+                            ui.add_space(140.);
+                            let bounds = ui.available_rect_before_wrap();
+                            crate::workspace::diagnostic_tabs(ui, t, &mut 2);
+                            if frame == 1 {
+                                let id = ui.make_persistent_id(Id::new("launch_scroll"));
+                                let mut scroll = scroll_area::State::load(ctx, id).unwrap();
+                                scroll.offset.y = 300.;
+                                scroll.store(ctx, id);
+                            }
+                            v.show(ui, t, &p, true);
+                            assert!(
+                                ui.min_rect().right() <= bounds.right() + 1.,
+                                "{:?} > {:?}",
+                                ui.min_rect(),
+                                bounds
+                            );
+                        });
+                    },
+                );
+                shapes.extend(output.shapes);
+            }
+            let l = t.launch();
+            for expected in [
+                l.tab,
+                l.launch,
+                l.estimate,
+                l.recommended,
+                l.quality[2],
+                l.audit,
+                "sodium",
+                "lithium",
+            ]
+            .into_iter()
+            .chain(l.stages)
+            {
+                assert!(shapes.iter().any(|s|matches!(&s.shape,Shape::Text(txt) if txt.galley.text().contains(expected)&&s.clip_rect.intersects(txt.visual_bounding_rect()))),"missing {expected}");
             }
         }
     }
