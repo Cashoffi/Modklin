@@ -1340,7 +1340,7 @@ impl RecipeView {
                                 .summary,
                             );
                         } else if slot.supports_chance {
-                            let mut chance = slot.chance.unwrap_or(1.0).clamp(0.0, 1.0);
+                            let mut chance = slot.chance.unwrap_or(1.0).max(0.0);
                             ui.label(
                                 RichText::new(t.recipe_chance)
                                     .size(12.)
@@ -1486,7 +1486,9 @@ impl RecipeView {
                         Color32::WHITE,
                     );
                 }
-                if let Some(percent) = &display.badge {
+                if role == Role::Output
+                    && let Some(percent) = &display.badge
+                {
                     painter.text(
                         slot.left_top() + vec2(2., 2.),
                         Align2::LEFT_TOP,

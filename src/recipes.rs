@@ -468,7 +468,7 @@ pub fn set_machine_slot_count(recipe: &mut Value, slot: &MachineSlot, count: u64
 }
 
 pub fn set_machine_slot_chance(recipe: &mut Value, slot: &MachineSlot, chance: f64) -> bool {
-    let clamped = chance.clamp(0.0, 1.0);
+    let clamped = chance.max(0.0);
     let rounded = (clamped * 1000.0).round() / 1000.0;
     if let Some(ptr) = &slot.chance_pointer
         && let Some(target) = recipe.pointer_mut(ptr)
@@ -479,7 +479,7 @@ pub fn set_machine_slot_chance(recipe: &mut Value, slot: &MachineSlot, chance: f
         }
         return false;
     }
-    if rounded < 1.0
+    if rounded != 1.0
         && let Some(Value::Object(map)) = recipe.pointer_mut(&slot.entry_pointer)
         && let Some(number) = serde_json::Number::from_f64(rounded)
     {

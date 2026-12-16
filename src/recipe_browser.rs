@@ -1357,7 +1357,9 @@ impl RecipeView {
                                         true,
                                     )
                                 }
-                                if let Some(percent) = &display.badge {
+                                if s.output()
+                                    && let Some(percent) = &display.badge
+                                {
                                     badge(
                                         rect.right_top() + vec2(-4., 3.),
                                         Align2::RIGHT_TOP,
@@ -1725,8 +1727,34 @@ mod tests {
             assert_eq!(OutputDisplay::new(s.count, s.chance).summary, summary);
         }
         assert_eq!(OutputDisplay::new(1, 1.1).badge.as_deref(), Some("+10%"));
-        assert_eq!(OutputDisplay::new(2, 2.).summary, "× 4");
-        assert_eq!(OutputDisplay::new(1, 0.5).summary, "× 1 · 50.0%");
+        assert_eq!(OutputDisplay::new(2, 2.).summary, "× 2");
+        assert_eq!(OutputDisplay::new(1, 0.25).summary, "× 1 · 25%");
+        assert_eq!(OutputDisplay::new(1, 1.).summary, "× 1 · 100%");
+    }
+
+    #[test]
+    fn thermal_lapis_guaranteed_count_is_applied_once() {
+        use serde_json::json;
+        for count in [8, 1, 3] {
+            let dump = bridge_catalog(
+                json!([{
+                    "id":"thermal:machine/smelter/smelter_lapis_ore",
+                    "source":"recipe_manager", "recipe_type":"thermal:smelter",
+                    "raw_json":{"type":"thermal:smelter","result":[{"item":"minecraft:lapis_lazuli","chance":8.5}]},
+                    "slots":[{"kind":"item","role":"output","index":4,"x":114,"y":14,"width":18,"height":18,
+                              "entries":["minecraft:lapis_lazuli"],"count":count}],
+                    "outputs":[{"kind":"item","id":"minecraft:lapis_lazuli","count":count,"chance":8.5}]
+                }]),
+                json!([]),
+            );
+            let slot = &dump.categories[0].recipes[0].slots[0];
+            assert_eq!((slot.count, slot.chance), (count, 8.5));
+            let display = crate::recipe_ir::OutputDisplay::new(slot.count, slot.chance);
+            let expected = if count == 3 { 3 } else { 8 };
+            assert_eq!(display.count, expected);
+            assert_eq!(display.badge.as_deref(), Some("+50%"));
+            assert_eq!(display.summary, format!("× {expected} (+50%)"));
+        }
     }
 
     #[test]
@@ -1896,7 +1924,7 @@ mod tests {
         )?;
         let data = recipe_dump::load(game).unwrap();
         assert_eq!(data.viewer, "EMI");
-        assert_eq!(data.categories[0].recipes[0].slots[1].chance, 1.);
+        assert_eq!(data.categories[0].recipes[0].slots[1].chance, 120.);
         assert_eq!(data.categories[1].recipes.len(), 1);
         fs::write(
             root.join("recipes.json"),

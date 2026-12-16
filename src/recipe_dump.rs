@@ -243,7 +243,7 @@ fn load_at(game: &Path) -> Result<Dump, String> {
                     {
                         s.count = amount;
                     }
-                    s.chance = s.chance.clamp(0., 1.);
+                    s.chance = s.chance.max(0.);
                 }
                 // EMI Loot reports negative heights for empty drops. Keep the visible slot bounds.
                 if r.height <= 0 {

@@ -83,7 +83,12 @@ impl OutputDisplay {
     pub fn new(count: u64, chance: f64) -> Self {
         let chance = chance.max(0.);
         if chance > 1. {
-            let count = count.saturating_mul(chance.floor() as u64);
+            // JEI can already include the guaranteed items in the stack size.
+            let count = if count == 1 {
+                chance.floor() as u64
+            } else {
+                count
+            };
             let percent = (chance.fract() * 10000.).round() / 100.;
             let badge = (percent > 0.).then(|| format!("+{percent}%"));
             let summary = match &badge {
@@ -96,10 +101,11 @@ impl OutputDisplay {
                 summary,
             }
         } else {
+            let percent = (chance * 10000.).round() / 100.;
             Self {
                 count,
-                badge: (chance < 1.).then(|| format!("{:.0}%", chance * 100.)),
-                summary: format!("× {count} · {:.1}%", chance * 100.),
+                badge: Some(format!("{percent}%")),
+                summary: format!("× {count} · {percent}%"),
             }
         }
     }
