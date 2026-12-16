@@ -8,6 +8,7 @@ mod bulk;
 mod config_editor;
 mod config_files;
 mod config_text;
+mod crafttweaker_gen;
 mod crash_analyzer;
 mod crash_view;
 mod design;
@@ -307,9 +308,10 @@ impl Modklin {
                     self.configs
                         .loot
                         .start(project.prism_game.as_ref().unwrap_or(&project.source));
-                    self.configs
-                        .tags
-                        .start(project.prism_game.as_ref().unwrap_or(&project.source));
+                    self.configs.tags.start(
+                        project.prism_game.as_ref().unwrap_or(&project.source),
+                        project.profile,
+                    );
                 }
                 home::remember(&mut self.recent, &project);
                 self.project = Some(project);

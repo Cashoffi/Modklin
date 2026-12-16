@@ -122,6 +122,7 @@ fn tag_slot(
     res
 }
 fn preview(
+    profile: crate::mc_version_profile::VersionProfile,
     center: &mut Ui,
     t: &Text,
     kind: &str,
@@ -135,10 +136,13 @@ fn preview(
     card(center, |center| {
         center.horizontal_wrapped(|ui| {
             ui.strong(t.tag_preview);
+            if profile.ct() {
+                ui.monospace("tags.zs");
+            }
             copy = ui.button(t.recipe_copy).clicked();
             save_all = ui
                 .add_enabled(writable, Button::new(t.tag_save).fill(TAG_ACCENT))
-                .on_hover_text(PATH)
+                .on_hover_text(if profile.ct() { ZS } else { PATH })
                 .clicked();
         });
         Frame::new()
@@ -158,7 +162,7 @@ fn preview(
                                 kind.to_owned(),
                                 TagPatchset([(id.to_owned(), p.clone())].into()),
                             )]);
-                            if let Ok(code) = KubeJsTagExporter.export(&fragment) {
+                            if let Ok(code) = generate(profile, &fragment) {
                                 ui.monospace(code);
                             }
                         } else {
@@ -223,6 +227,7 @@ fn header(ui: &mut Ui, t: &Text, id: &str, set: &mut TagPatchset) {
 
 #[derive(Default)]
 pub struct TagView {
+    profile: crate::mc_version_profile::VersionProfile,
     pub open: bool,
     root: PathBuf,
     loading: Option<Receiver<io::Result<Data>>>,
@@ -244,11 +249,12 @@ struct Form {
     invalid: bool,
 }
 impl TagView {
-    pub fn start(&mut self, root: &Path) {
-        if self.root == root {
+    pub fn start(&mut self, root: &Path, profile: crate::mc_version_profile::VersionProfile) {
+        if self.root == root && self.profile == profile {
             return;
         }
         *self = Self {
+            profile,
             root: root.into(),
             open: self.open,
             kind: "item".into(),
@@ -258,7 +264,7 @@ impl TagView {
         let (tx, rx) = mpsc::channel();
         self.loading = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(load(&path));
+            let _ = tx.send(load_for(&path, profile));
         });
     }
     #[allow(clippy::too_many_arguments)]
@@ -280,7 +286,7 @@ impl TagView {
             match result {
                 Ok(data) => {
                     if !data.catalogs.contains_key("item") {
-                        self.kind = "fluid".into()
+                        self.kind = data.catalogs.keys().next().cloned().unwrap_or_default()
                     }
                     self.data = Some(data)
                 }
@@ -342,7 +348,7 @@ impl TagView {
             ui.columns(3, |cols| {
                 let [left, center, right] = cols else { return };
                 left.horizontal(|ui| {
-                    for key in ["item", "fluid"] {
+                    for key in ["item", "block", "fluid"] {
                         if data.catalogs.contains_key(key)
                             && ui
                                 .selectable_value(&mut self.kind, key.into(), key)
@@ -465,6 +471,7 @@ impl TagView {
                             });
                         }
                         (copy, save_all) = preview(
+                            view.profile,
                             center,
                             t,
                             kind,
@@ -508,7 +515,9 @@ impl TagView {
         view.load_icons(ui.ctx(), assets, visible);
 
         if copy || save_all {
-            match KubeJsTagExporter.export(&data.changes) {
+            let profile = view.profile;
+            let changes = data.changes.clone();
+            match generate(profile, &changes) {
                 Err(e) => self.error = Some(e.to_string()),
                 Ok(text) if copy => ui.ctx().copy_text(text),
                 Ok(text) => {
@@ -519,7 +528,7 @@ impl TagView {
                     self.error = None;
                     self.saved = false;
                     std::thread::spawn(move || {
-                        let _ = tx.send(save(&root, original, text));
+                        let _ = tx.send(save_for(&root, profile, original, text, &changes));
                     });
                 }
             }
@@ -569,6 +578,7 @@ impl Form {
         });
         if !self.new.is_empty()
             && (!crate::recipes::valid_id(self.new.trim())
+                && !crate::crafttweaker_gen::ore(self.new.trim())
                 || tags.contains_key(self.new.trim())
                 || set.0.contains_key(self.new.trim()))
         {

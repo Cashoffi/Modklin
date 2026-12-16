@@ -11,13 +11,25 @@ pub struct LootExportWarning {
 }
 #[derive(Default, Debug)]
 pub struct LootExportOutput {
+    pub ct: bool,
+    disabled: bool,
     pub script: String,
     pub warnings: Vec<LootExportWarning>,
 }
 impl LootExportOutput {
     pub fn write_script(&self, game: &Path) -> io::Result<()> {
+        if self.disabled {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if self.ct && self.script.is_empty() && !game.join("scripts/modklin/loot.zs").exists() {
+            return Ok(());
+        }
         write_file(
-            &game.join("kubejs/server_scripts/modklin-loot.js"),
+            &game.join(if self.ct {
+                "scripts/modklin/loot.zs"
+            } else {
+                "kubejs/server_scripts/modklin-loot.js"
+            }),
             self.script.as_bytes(),
         )
     }
@@ -42,7 +54,171 @@ pub enum Version {
     V2,
     V3,
 }
-pub fn exporter(profile: &VersionProfile, manual: Option<Version>) -> &'static dyn LootExporter {
+pub struct Dispatcher(VersionProfile, Option<Version>);
+pub fn exporter(profile: &VersionProfile, manual: Option<Version>) -> Dispatcher {
+    Dispatcher(*profile, manual)
+}
+impl Dispatcher {
+    pub fn export(&self, project: &LootPatchset) -> LootExportOutput {
+        let Self(profile, manual) = self;
+        if !profile.capabilities.supports_loot_scripts {
+            return LootExportOutput {
+                disabled: true,
+                ..Default::default()
+            };
+        }
+        if profile.ct() {
+            return zen(*profile, project);
+        }
+        if profile.legacy_js() {
+            let mut out = Version::V2.render(project);
+            out.script = out
+                .script
+                .replace("LootJS.modifiers(", "onEvent('lootjs', ");
+            return out;
+        }
+        js_exporter(profile, *manual).export(project)
+    }
+}
+fn zen(p: VersionProfile, project: &LootPatchset) -> LootExportOutput {
+    let mut out = LootExportOutput {
+        ct: true,
+        ..Default::default()
+    };
+    let seven = p.crafttweaker == crate::mc_version_profile::CraftTweakerDialect::Ct7_16;
+    let mut imports = std::collections::BTreeSet::new();
+    for (i, r) in project.rules.iter().enumerate().filter(|(_, r)| r.enabled) {
+        let skip = |message: &str| LootExportWarning {
+            rule_id: r.id.clone(),
+            message: message.into(),
+        };
+        if p.capabilities.requires_loottweaker {
+            out.warnings.push(skip("Requires LootTweaker"));
+            continue;
+        }
+        let unsupported = skip("Unsupported CraftTweaker loot rule");
+        let (ids, types): (&Vec<String>, &[&str]) = match &r.target {
+            LootTarget::Table {
+                ids,
+                regex: None,
+                mod_id: None,
+                loot_types,
+            } if loot_types.is_empty() && seven => (
+                ids,
+                &[
+                    "conditions.LootConditionBuilder",
+                    "conditions.vanilla.LootTableId",
+                    "modifiers.CommonLootModifiers",
+                ],
+            ),
+            LootTarget::Table {
+                ids,
+                regex: None,
+                mod_id: None,
+                loot_types,
+            } if loot_types.is_empty() && p.capabilities.supports_loot_table_id_condition => {
+                (ids, &["condition.LootTableIdLootCondition"])
+            }
+            LootTarget::Block {
+                ids,
+                tag: None,
+                regex: None,
+            } if !seven => (ids, &["condition.BlockStatePropertyLootCondition"]),
+            LootTarget::Entity { ids, tag: None } if !seven => (
+                ids,
+                &["condition.EntityPropertyLootCondition", "EntityTarget"],
+            ),
+            _ => {
+                out.warnings.push(unsupported);
+                continue;
+            }
+        };
+        let actions = r
+            .actions
+            .iter()
+            .map(|a| zen_action(p, a))
+            .collect::<Option<Vec<_>>>();
+        let Some(actions) = actions.filter(|a| {
+            !a.is_empty()
+                && !ids.is_empty()
+                && ids.iter().all(|s| crate::recipes::valid_id(s))
+                && r.conditions.is_empty()
+                && r.mode == LootMode::Modifier
+        }) else {
+            out.warnings.push(unsupported);
+            continue;
+        };
+        for ty in types {
+            imports.insert(format!("import crafttweaker.api.loot.{ty};\n"));
+        }
+        if !seven {
+            imports.insert("import crafttweaker.api.loot.condition.LootConditions;\n".into());
+            imports.insert("import crafttweaker.api.loot.modifier.CommonLootModifiers;\n".into());
+        }
+        for (k, id) in ids.iter().enumerate() {
+            let cond = match r.target {
+                LootTarget::Block { .. } => format!(
+                    "LootConditions.only(BlockStatePropertyLootCondition.create(<block:{id}>))"
+                ),
+                LootTarget::Entity { .. } => {
+                    imports.insert("import crafttweaker.api.predicate.EntityPredicate;\n".into());
+                    format!(
+                        "LootConditions.only(EntityPropertyLootCondition.create(EntityTarget.THIS, EntityPredicate.create(<entitytype:{id}>)))"
+                    )
+                }
+                _ if seven => format!(
+                    "LootConditionBuilder.create().add<LootTableId>(c => c.withTableId(<resource:{id}>))"
+                ),
+                _ => {
+                    format!("LootConditions.only(LootTableIdLootCondition.create(<resource:{id}>))")
+                }
+            };
+            for (j, action) in actions.iter().enumerate() {
+                out.script += &format!(
+                    "loot.modifiers.register(\"modklin_{i}_{j}_{k}\", {cond}, CommonLootModifiers.{action});\n"
+                )
+            }
+        }
+    }
+    out.script
+        .insert_str(0, &imports.into_iter().collect::<String>());
+    out
+}
+fn zen_action(p: VersionProfile, a: &LootActionRule) -> Option<String> {
+    use crate::crafttweaker_gen::{stack, tag};
+    let item = |e: &LootEntrySpec| match e {
+        LootEntrySpec::Item {
+            id,
+            count,
+            chance: None,
+            looting_bonus: None,
+            ore_fortune: false,
+        } if count.min == count.max && count.min > 0 => {
+            Some(format!("{} * {}", stack(id, false)?, count.min))
+        }
+        _ => None,
+    };
+    let ingredient = |f: &ItemFilterSpec| match f {
+        ItemFilterSpec::Id(id) => stack(id, false),
+        ItemFilterSpec::Tag(id) => tag(p, "item", id.trim_start_matches('#')),
+        _ => None,
+    };
+    Some(match a {
+        LootActionRule::AddEntry(e) => format!("add({})", item(e)?),
+        LootActionRule::RemoveLoot { filter } => format!("remove({})", ingredient(filter)?),
+        LootActionRule::ReplaceLoot {
+            filter,
+            replacement,
+            preserve_count: false,
+        } => format!(
+            "replaceWith({}, {})",
+            ingredient(filter)?,
+            item(replacement)?
+        ),
+        _ => return None,
+    })
+}
+fn js_exporter(profile: &VersionProfile, manual: Option<Version>) -> &'static dyn LootExporter {
     match manual.unwrap_or(if profile.version >= McVersion(1, 21, 0) {
         Version::V3
     } else {
@@ -759,7 +935,7 @@ mod tests {
     }
     #[test]
     fn legacy_and_override() {
-        let profile = VersionProfile::detect(Some("1.20.1"), None);
+        let profile = VersionProfile::detect(Some("1.20.1"), Some("Forge"));
         let mut rules = vec![rule()];
         for action in [
             ClearTable,
@@ -788,5 +964,81 @@ mod tests {
                 .script
                 .contains("addEntityModifier")
         );
+    }
+
+    #[test]
+    fn fabric_block_condition() {
+        use crate::mc_version_profile::{
+            ModLoader::Fabric, ScriptBackend::CraftTweaker, parse_version,
+        };
+        for v in ["1.18.2", "1.19.2", "1.20.1", "1.21.1"] {
+            let p = VersionProfile::new(parse_version(v).unwrap(), Fabric, Some(CraftTweaker));
+            let mut r = rule();
+            r.target = LootTarget::Block {
+                ids: vec!["demo:ore".into()],
+                tag: None,
+                regex: None,
+            };
+            r.actions = vec![AddEntry(item())];
+            let o = exporter(&p, None).export(&LootPatchset { rules: vec![r] });
+            assert!(o.script.contains(
+                "LootConditions.only(BlockStatePropertyLootCondition.create(<block:demo:ore>))"
+            ));
+            assert!(!o.script.contains("LootTableIdLootCondition"))
+        }
+    }
+    #[test]
+    fn table_condition_matrix() {
+        use crate::mc_version_profile::{ModLoader::*, ScriptBackend::*, parse_version};
+        let mut r = rule();
+        r.target = LootTarget::Table {
+            ids: vec!["demo:chest".into()],
+            regex: None,
+            mod_id: None,
+            loot_types: vec![],
+        };
+        r.actions = vec![AddEntry(item())];
+        let data = LootPatchset { rules: vec![r] };
+        for v in [
+            "1.12.2", "1.16.5", "1.18.2", "1.19.2", "1.20.1", "1.21.1", "26.1.2",
+        ] {
+            for l in [Forge, Fabric, NeoForge] {
+                for backend in [KubeJS, CraftTweaker, DatapackOnly] {
+                    let p = VersionProfile::new(parse_version(v).unwrap(), l, Some(backend));
+                    if p.script_backend != backend {
+                        continue;
+                    }
+                    let o = exporter(&p, None).export(&data);
+                    if p.disabled() || !p.capabilities.supports_loot_scripts {
+                        assert!(o.script.is_empty());
+                        continue;
+                    }
+                    if p.ct() {
+                        let supported =
+                            v == "1.21.1" || l == Forge && !matches!(v, "1.12.2" | "1.16.5");
+                        assert_eq!(o.script.contains("LootTableIdLootCondition"), supported);
+                        assert_eq!(
+                            o.script
+                                .contains("LootConditionBuilder.create().add<LootTableId>"),
+                            v == "1.16.5"
+                        );
+                        assert_eq!(
+                            o.script.contains("loot.modifiers.register"),
+                            supported || v == "1.16.5"
+                        );
+                        assert_eq!(o.warnings.is_empty(), !o.script.is_empty());
+                    } else {
+                        assert!(
+                            o.script.contains(if p.legacy_js() {
+                                "onEvent('lootjs'"
+                            } else {
+                                "LootJS.modifiers"
+                            }),
+                            "{v} {l:?}"
+                        )
+                    }
+                }
+            }
+        }
     }
 }

@@ -65,6 +65,12 @@ fn namespace(id: &str) -> &str {
     id.split(':').next().unwrap()
 }
 pub fn category(tag: &str) -> Option<usize> {
+    if !tag.contains(':') {
+        return ["ingot", "ore", "plate", "dust", "nugget", "block", "gem"]
+            .iter()
+            .position(|k| tag.starts_with(k))
+            .map(|n| n + 1);
+    }
     let (kind, name) = tag.split_once(':')?.1.split_once('/')?;
     if name.is_empty() {
         return None;
@@ -138,7 +144,9 @@ impl Scan {
         let mut mods = BTreeSet::new();
         for (tag, ids) in tags {
             let tag = tag.trim_start_matches('#');
-            if !crate::recipes::valid_id(tag) {
+            if !crate::recipes::valid_id(tag)
+                && !(profile.ct() && crate::crafttweaker_gen::ore(tag))
+            {
                 continue;
             }
             let members = index.entry(tag.to_owned()).or_default();
@@ -168,7 +176,9 @@ impl Scan {
             .map(|g| (g.tag_id.clone(), g))
             .collect();
         for (tag, ids) in &index {
-            if !(tag.starts_with("c:") || profile.kube == Some(6) && tag.starts_with("forge:"))
+            if !(tag.starts_with("c:")
+                || profile.kube.is_some_and(|v| v <= 6) && tag.starts_with("forge:")
+                || profile.ct() && crate::crafttweaker_gen::ore(tag))
                 || category(tag).is_none()
                 || ids
                     .iter()
@@ -261,6 +271,20 @@ impl Scan {
         }
     }
     pub fn generate(&self) -> Scripts {
+        if self.profile.disabled() {
+            return Scripts::default();
+        }
+        if self.profile.ct() {
+            return Scripts {
+                server: crate::crafttweaker_gen::unify(self),
+                ..Default::default()
+            };
+        }
+        let exact = if self.profile.capabilities.supports_exact_input_replacement {
+            ", true"
+        } else {
+            ""
+        };
         let mut tags = String::new();
         let mut recipes = String::new();
         let mut hidden = BTreeSet::new();
@@ -272,10 +296,11 @@ impl Scan {
                     tags += &format!("    event.remove('{tag}', '{id}')\n")
                 }
                 if g.replace_inputs {
-                    recipes += &format!("    event.replaceInput({{}}, '{id}', '#{tag}')\n")
+                    recipes += &format!("    event.replaceInput({{}}, '{id}', '#{tag}'{exact})\n")
                 }
                 if g.replace_outputs {
-                    recipes += &format!("    event.replaceOutput({{}}, '{id}', '{canonical}')\n")
+                    recipes +=
+                        &format!("    event.replaceOutput({{}}, '{id}', '{canonical}'{exact})\n")
                 }
                 if g.hide_duplicates {
                     hidden.insert(id);
@@ -291,6 +316,25 @@ impl Scan {
                 "(() => {{\n  ServerEvents.tags('item', event => {{\n{tags}  }})\n  ServerEvents.recipes(event => {{\n{recipes}  }})\n}})();\n"
             );
         }
+        if self.profile.legacy_js() {
+            scripts.server = scripts
+                .server
+                .replace("ServerEvents.tags('item',", "onEvent('item.tags',")
+                .replace("ServerEvents.recipes(", "onEvent('recipes', ");
+            for (name, on) in [
+                ("jei", self.profile.capabilities.supports_jei),
+                ("rei", self.profile.capabilities.supports_rei),
+            ] {
+                if on && !hidden.is_empty() {
+                    scripts.client += &format!("onEvent('{name}.hide.items', event => {{\n");
+                    for id in &hidden {
+                        scripts.client += &format!("event.hide('{id}')\n")
+                    }
+                    scripts.client += "})\n"
+                }
+            }
+            return scripts;
+        }
         if !hidden.is_empty() {
             let legacy = self.profile.kube == Some(6);
             let action = if legacy { "hide" } else { "remove" };
@@ -301,18 +345,28 @@ impl Scan {
             scripts.client = if legacy {
                 let removed: Vec<_> = hidden.iter().map(|s| format!("item:{s}")).collect();
                 scripts.emi = serde_json::json!({"removed": removed}).to_string();
-                format!(
-                    "(() => {{
-  if (Platform.isLoaded('jei') && typeof JEIEvents !== 'undefined') {{
-    JEIEvents.hideItems(event => {{
-{entries}    }})
-  }}
-  if (Platform.isLoaded('roughlyenoughitems') && typeof REIEvents !== 'undefined') {{
-    REIEvents.hide('minecraft:item', event => {{
-{entries}    }})
-  }}
-}})();\n"
-                )
+                let mut body = String::from("(() => {\n");
+                for (on, name, events, hide) in [
+                    (
+                        self.profile.capabilities.supports_jei,
+                        "jei",
+                        "JEIEvents",
+                        "hideItems(",
+                    ),
+                    (
+                        self.profile.capabilities.supports_rei,
+                        "roughlyenoughitems",
+                        "REIEvents",
+                        "hide('minecraft:item', ",
+                    ),
+                ] {
+                    if on {
+                        body += &format!(
+                            "  if (Platform.isLoaded('{name}') && typeof {events} !== 'undefined') {{\n    {events}.{hide}event => {{\n{entries}    }})\n  }}\n"
+                        )
+                    }
+                }
+                body + "})();\n"
             } else {
                 format!(
                     "(() => {{\n  RecipeViewerEvents.removeEntries('item', event => {{\n{entries}  }})\n}})();\n"
@@ -322,15 +376,28 @@ impl Scan {
         scripts
     }
     pub fn save(&self, game: &Path) -> io::Result<()> {
+        if self.profile.disabled() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let scripts = self.generate();
         let config = serde_json::to_string_pretty(&self.config)?;
         let mut backups = vec![];
         for (name, data) in [
-            (SERVER, scripts.server),
+            (
+                if self.profile.ct() {
+                    "scripts/modklin/unify.zs"
+                } else {
+                    SERVER
+                },
+                scripts.server,
+            ),
             (CLIENT, scripts.client),
             (EMI, scripts.emi),
             (CONFIG, config),
         ] {
+            if self.profile.ct() && (name == CLIENT || name == EMI) {
+                continue;
+            }
             let path = game.join(name);
             let result = (|| -> io::Result<()> {
                 let old = match fs::read(&path) {
@@ -457,11 +524,12 @@ mod tests {
             let mut loaded = Scan::load(game, profile).unwrap();
             assert!(loaded.config == scan.config);
             let js = fs::read_to_string(game.join(CLIENT)).unwrap();
-            assert_eq!(js.matches("event.hide('thermal:copper')").count(), 2);
-            assert!(
-                js.contains("JEIEvents.hideItems")
-                    && js.contains("REIEvents.hide('minecraft:item'")
+            assert_eq!(
+                js.matches("event.hide('thermal:copper')").count(),
+                if loader == "Forge" { 2 } else { 1 }
             );
+            assert_eq!(js.contains("JEIEvents.hideItems"), loader == "Forge");
+            assert!(js.contains("REIEvents.hide('minecraft:item'"));
             assert_eq!(
                 parse::<serde_json::Value>(&game.join(EMI), &mut 1024).unwrap(),
                 serde_json::json!({"removed":["item:thermal:copper"]})

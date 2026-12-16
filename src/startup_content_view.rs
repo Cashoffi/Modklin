@@ -642,6 +642,13 @@ impl View {
         }
         let l = t.startup();
         let mut back = false;
+        if p.ct()
+            && (!self.data.items.is_empty()
+                || !self.data.blocks.is_empty()
+                || self.data.tab.enabled)
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, t.script_notes()[0]);
+        }
         let dirty = self.lang.dirty || self.data != self.saved;
         let accent = Color32::from_rgb(99, 102, 241);
         ui.visuals_mut().selection.bg_fill = accent;
@@ -693,11 +700,15 @@ impl View {
                 }
             }
         });
-        ui.weak(l.restart);
+        ui.weak(if p.ct() { t.ct_properties() } else { l.restart });
         if !self.error.is_empty() {
             ui.colored_label(Color32::GOLD, &self.error);
         }
-        let valid = self.data.validate();
+        let valid = if p.ct() {
+            self.data.validate_modifications()
+        } else {
+            self.data.validate()
+        };
         if let Err(e) = &valid {
             ui.colored_label(Color32::GOLD, format!("{} · {e}", l.invalid));
         }
@@ -734,10 +745,14 @@ impl View {
             }
             if self.page == 5 {
                 ui.horizontal(|ui| {
+                    if p.ct() {
+                        ui.monospace("properties.zs");
+                        return;
+                    }
                     ui.selectable_value(&mut self.modify_preview, false, "modklin-content.js");
                     ui.selectable_value(&mut self.modify_preview, true, "modklin-modify.js");
                 });
-                let script = if self.modify_preview {
+                let script = if p.ct() || self.modify_preview {
                     self.data.generate_modify(p)
                 } else {
                     self.data.generate(p)
@@ -884,13 +899,20 @@ fn startup_layout() {
     let dir = tempfile::tempdir().unwrap();
     for lang in [Language::Russian, Language::English] {
         for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
-            for page in 0..7 {
+            for page in 0..8 {
                 let assets = Source {
                     game: dir.path().into(),
                     client: None,
                     asset_sources: Default::default(),
                 };
                 let mut recipe = RecipeView::default();
+                if page == 7 {
+                    recipe.configure(
+                        VersionProfile::detect(Some("1.12.2"), Some("Forge")),
+                        false,
+                        true,
+                    );
+                }
                 let mut registry = Registry::default();
                 for (id, kind) in [
                     ("minecraft:stone", ResourceKind::Block),
@@ -914,7 +936,14 @@ fn startup_layout() {
                 };
                 view.data.item_modifications.push(ItemModifyRule {
                     enabled: true,
-                    targets: vec!["@minecraft".into()],
+                    targets: vec![
+                        if page == 7 {
+                            "minecraft:iron_sword"
+                        } else {
+                            "@minecraft"
+                        }
+                        .into(),
+                    ],
                     food: Some(Default::default()),
                     ..Default::default()
                 });
@@ -962,6 +991,15 @@ fn startup_layout() {
                             });
                         },
                     );
+                    if page == 7 && frame == 1 {
+                        for text in [
+                            "properties.zs",
+                            "definition.lightLevel",
+                            lang.text().script_notes()[0],
+                        ] {
+                            assert!(output.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains(text))),"{text}")
+                        }
+                    }
                     if page == 6 && frame == 1 {
                         assert!(output.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains("setLightEmission(9)"))));
                     }

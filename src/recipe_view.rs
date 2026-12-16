@@ -765,6 +765,7 @@ impl RecipeView {
         } else if kind == Kind::Smithing {
             for (index, role) in [t.recipe_template, t.recipe_base, t.recipe_addition]
                 .into_iter()
+                .skip(usize::from(!self.profile.smithing_has_template))
                 .enumerate()
             {
                 let at = pos2(first.x + index as f32 * (tile + gap), y - tile * 0.5);
@@ -2324,7 +2325,7 @@ impl RecipeView {
                     self.backend_selector(ui, t);
                     let (backend, p) = self.export();
                     if backend == Backend::CraftTweaker {
-                        ui.weak("scripts/modklin_recipes.zs");
+                        ui.weak("scripts/modklin/recipes.zs");
                     } else {
                         ui.add(TextEdit::singleline(&mut self.filename).desired_width(150.))
                             .on_hover_text(format!(
@@ -2875,7 +2876,7 @@ impl RecipeView {
                                             entry.id,
                                             entry.station,
                                             if ct_target {
-                                                "modklin_recipes.zs"
+                                                "recipes.zs"
                                             } else {
                                                 entry.target_file.as_str()
                                             }
@@ -3560,7 +3561,7 @@ impl RecipeView {
                     script = backend.preview(&self.draft, p, &id);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if backend == Backend::CraftTweaker {
-                            ui.weak("scripts/modklin_recipes.zs");
+                            ui.weak("scripts/modklin/recipes.zs");
                         } else {
                             ui.add(TextEdit::singleline(&mut self.filename).desired_width(145.))
                                 .on_hover_text(format!(

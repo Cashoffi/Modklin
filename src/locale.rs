@@ -120,7 +120,7 @@ impl Text {
             items: pick("Новые предметы", "New items"),
             blocks: pick("Новые блоки", "New blocks"),
             tab: pick("Вкладка креатива", "Creative tab"),
-            js: pick("Предпросмотр JS", "JS preview"),
+            js: pick("Предпросмотр скрипта", "Script preview"),
             restart: pick(
                 "После правок startup_scripts нужен полный перезапуск игры",
                 "Restart the game completely after editing startup_scripts",
@@ -275,7 +275,7 @@ impl Text {
                     "Скрытие в EMI/JEI",
                     "Инфо-страницы",
                     "Тултипы",
-                    "Предпросмотр JS",
+                    "Предпросмотр скрипта",
                 ],
                 kinds: ["Предмет", "Жидкость", "Категория"],
                 modes: ["ID из списка", "Тег", "Мод", "Regex"],
@@ -312,7 +312,12 @@ impl Text {
         } else {
             ViewerText {
                 title: "EMI / JEI and tooltips",
-                tabs: ["Hide in EMI/JEI", "Info pages", "Tooltips", "JS preview"],
+                tabs: [
+                    "Hide in EMI/JEI",
+                    "Info pages",
+                    "Tooltips",
+                    "Script preview",
+                ],
                 kinds: ["Item", "Fluid", "Category"],
                 modes: ["ID from list", "Tag", "Mod", "Regex"],
                 keys: ["Always", "With Shift", "With Alt", "With Ctrl"],
@@ -505,7 +510,7 @@ impl Text {
                 dirty: "Сначала сохраните изменения в редакторе стадий.",
                 missing: "AStages не найден в mods/. Редактирование доступно.",
                 editor: "Редактор",
-                preview: "Предпросмотр JS",
+                preview: "Предпросмотр скрипта",
                 save: "Сохранить",
                 stage: "+ Стадия",
                 note: "Заметка автора",
@@ -596,7 +601,7 @@ impl Text {
                 dirty: "Save pending changes in the stage editor first.",
                 missing: "AStages was not found in mods/. Editing is available.",
                 editor: "Editor",
-                preview: "JS preview",
+                preview: "Script preview",
                 save: "Save",
                 stage: "+ Stage",
                 note: "Author note",
@@ -1486,6 +1491,12 @@ pub struct LootText {
 }
 impl Text {
     pub fn loot_warning<'a>(&self, message: &'a str) -> &'a str {
+        if message == "Requires LootTweaker" && self.russian {
+            return "Требуется LootTweaker";
+        }
+        if message == "Unsupported CraftTweaker loot rule" && self.russian {
+            return "CraftTweaker не поддерживает это правило добычи";
+        }
         if message == "Missing ID" {
             return self.loot.invalid;
         }
@@ -2278,7 +2289,7 @@ const ENGLISH: Text = Text {
     recipe_no_matches: "No recipes match the filter.",
     recipe_without_card: "Recipes without a card in the current dump",
     recipe_restore: "Restore recipe",
-    recipe_preview_title: "KubeJS preview",
+    recipe_preview_title: "Script preview",
     recipe_not_modified: "Recipe not modified",
     recipe_mode_editing_crumb: "Editing",
     recipe_mode_new_crumb: "New recipe",
@@ -2537,7 +2548,7 @@ const ENGLISH: Text = Text {
             "Component",
         ],
         preserve: "Preserve count",
-        preview: "KubeJS preview",
+        preview: "Script preview",
         auto: "Auto",
         save: "Save all",
         copy: "Copy script",
@@ -2559,12 +2570,12 @@ const ENGLISH: Text = Text {
     tag_invalid: "Check the ID or duplicate tag",
     tag_hint: "Click to add · Right-click to find tags",
     tag_grid: "Right-click to remove or restore",
-    tag_preview: "KubeJS preview",
+    tag_preview: "Script preview",
     tag_none: "No matching tags",
     tag_missing: "Tag dump missing",
     tag_save: "Save all",
     tag_search: "Find tag by ID",
-    tag_error: "Check the dump and modklin-tags.js",
+    tag_error: "Check the dump and tag script",
     tag_contains: "Contains",
     recipe_builder: "Recipe builder",
     recipe_shaped: "Crafting table (3×3)",
@@ -2590,7 +2601,7 @@ const ENGLISH: Text = Text {
     recipe_manual: "Item ID or #item tag",
     recipe_clear: "Clear grid",
     recipe_unsupported: "This format cannot represent the recipe. Choose another script or JSON.",
-    recipe_code: "KubeJS preview",
+    recipe_code: "Script preview",
     recipe_copy: "Copy script",
     recipe_copied: "Script copied",
     recipe_save: "Save recipe",
@@ -2977,7 +2988,7 @@ const RUSSIAN: Text = Text {
     recipe_no_matches: "Нет рецептов, подходящих под фильтр.",
     recipe_without_card: "Рецепты без карточки в текущем дампе",
     recipe_restore: "Восстановить рецепт",
-    recipe_preview_title: "Предпросмотр KubeJS",
+    recipe_preview_title: "Предпросмотр скрипта",
     recipe_not_modified: "Рецепт не изменён",
     recipe_mode_editing_crumb: "Редактирование",
     recipe_mode_new_crumb: "Новый рецепт",
@@ -3244,7 +3255,7 @@ const RUSSIAN: Text = Text {
             "Компонент",
         ],
         preserve: "Сохранять количество",
-        preview: "Предпросмотр KubeJS",
+        preview: "Предпросмотр скрипта",
         auto: "Авто",
         save: "Сохранить всё",
         copy: "Копировать скрипт",
@@ -3266,12 +3277,12 @@ const RUSSIAN: Text = Text {
     tag_invalid: "Проверьте ID и наличие дубликата",
     tag_hint: "ЛКМ добавляет · ПКМ ищет теги",
     tag_grid: "ПКМ удаляет или восстанавливает",
-    tag_preview: "Предпросмотр KubeJS",
+    tag_preview: "Предпросмотр скрипта",
     tag_none: "Нет подходящих тегов",
     tag_missing: "Дамп тегов отсутствует",
     tag_save: "Сохранить всё",
     tag_search: "Поиск тега по ID",
-    tag_error: "Проверьте дамп и modklin-tags.js",
+    tag_error: "Проверьте дамп и скрипт тегов",
     tag_contains: "Содержит",
     recipe_builder: "Конструктор рецептов",
     recipe_shaped: "Верстак (3×3)",
@@ -3297,7 +3308,7 @@ const RUSSIAN: Text = Text {
     recipe_manual: "ID предмета или #тег",
     recipe_clear: "Очистить сетку",
     recipe_unsupported: "Формат не поддерживает этот рецепт. Выберите другой скрипт или JSON.",
-    recipe_code: "Предпросмотр KubeJS",
+    recipe_code: "Предпросмотр скрипта",
     recipe_copy: "Копировать скрипт",
     recipe_copied: "Скрипт скопирован",
     recipe_save: "Сохранить рецепт",
@@ -3766,6 +3777,32 @@ impl Text {
                 "No biome modifier registry for this version and loader.",
                 "Unsupported Bridge schema version. Expected 1.",
                 "CraftTweaker translations require an external resource pack.",
+            ]
+        }
+    }
+    pub fn ct_properties(&self) -> &'static str {
+        if self.russian {
+            "В .zs попадут только поддерживаемые свойства конкретных ID. Проверьте предпросмотр перед сохранением."
+        } else {
+            "Only supported properties of individual IDs are exported to .zs. Check the preview before saving."
+        }
+    }
+    pub fn script_notes(&self) -> [&'static str; 5] {
+        if self.russian {
+            [
+                "CraftTweaker изменяет только существующие предметы и блоки. Новые определения останутся в проекте.",
+                "Эта версия CraftTweaker заменяет только входы рецептов.",
+                "В 1.19.2 строгая замена недоступна. Сопоставление может быть шире.",
+                "Включите ресурс-пак modklin_lang для переводов.",
+                "JeiTweaker недоступен для этого профиля.",
+            ]
+        } else {
+            [
+                "CraftTweaker edits existing items and blocks only. New definitions stay in the project.",
+                "This CraftTweaker version replaces recipe inputs only.",
+                "Strict replacement is unavailable in 1.19.2. More items may match.",
+                "Enable the modklin_lang resource pack for translations.",
+                "JeiTweaker is unavailable for this profile.",
             ]
         }
     }

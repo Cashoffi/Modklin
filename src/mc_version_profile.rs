@@ -34,6 +34,19 @@ impl Default for VersionProfile {
     }
 }
 impl VersionProfile {
+    pub fn ct(self) -> bool {
+        self.script_backend == ScriptBackend::CraftTweaker
+    }
+    pub fn legacy_js(self) -> bool {
+        self.script_backend == ScriptBackend::KubeJS
+            && matches!(
+                self.kubejs,
+                KubeJsDialect::Legacy16 | KubeJsDialect::Legacy18
+            )
+    }
+    pub fn disabled(self) -> bool {
+        self.script_backend == ScriptBackend::DatapackOnly
+    }
     pub fn detect(mc: Option<&str>, loader: Option<&str>) -> Self {
         Self::new(
             mc.and_then(parse_version).unwrap_or(McVersion(0, 0, 0)),

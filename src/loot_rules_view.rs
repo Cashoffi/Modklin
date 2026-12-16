@@ -675,7 +675,11 @@ impl LootView {
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             close = ui.button(t.recipe_tools).clicked();
-            ui.heading(l.title);
+            ui.heading(if view.profile.ct() {
+                l.title.replace("LootJS", "CraftTweaker")
+            } else {
+                l.title.into()
+            });
             if self.loading.is_some() || self.saving.is_some() {
                 ui.spinner();
                 ui.ctx()
@@ -981,6 +985,16 @@ impl LootView {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.strong(l.preview);
+                if profile.ct() {
+                    ui.monospace("loot.zs");
+                    if profile.capabilities.requires_loottweaker {
+                        ui.weak(t.loot_warning("Requires LootTweaker"));
+                    }
+                    return;
+                }
+                if profile.disabled() || profile.legacy_js() {
+                    return;
+                }
                 for (v, name) in [
                     (None, l.auto),
                     (Some(Version::V3), "LootJS 3 (1.21+)"),

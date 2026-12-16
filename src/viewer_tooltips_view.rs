@@ -134,6 +134,15 @@ impl ViewerView {
         }) else {
             return back;
         };
+        if view.profile.ct() {
+            ui.weak(
+                t.script_notes()[if view.profile.capabilities.supports_jei {
+                    3
+                } else {
+                    4
+                }],
+            );
+        }
         let result = self.doc.generate(view.profile, &self.catalog);
         ui.horizontal_wrapped(|ui| {
             for (i, label) in l.tabs.iter().enumerate() {
@@ -178,14 +187,32 @@ impl ViewerView {
         if self.doc.needs_fluid_dump(view.profile, &self.catalog) {
             ui.colored_label(Color32::GOLD, l.fluid_dump);
         }
-        if view.profile.version == crate::mc_version_profile::McVersion(1, 20, 1) {
+        if !view.profile.ct()
+            && view.profile.version == crate::mc_version_profile::McVersion(1, 20, 1)
+        {
             ui.weak(l.legacy);
         }
         ui.separator();
         if self.tab == 3 {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.tips, false, "modklin-viewer.js");
-                ui.selectable_value(&mut self.tips, true, "modklin-tooltips.js");
+                ui.selectable_value(
+                    &mut self.tips,
+                    false,
+                    if view.profile.ct() {
+                        "jei.zs"
+                    } else {
+                        "modklin-viewer.js"
+                    },
+                );
+                ui.selectable_value(
+                    &mut self.tips,
+                    true,
+                    if view.profile.ct() {
+                        "tooltips.zs"
+                    } else {
+                        "modklin-tooltips.js"
+                    },
+                );
             });
             if let Ok(s) = result {
                 let js = if self.tips { s.tips } else { s.viewer };
@@ -596,110 +623,138 @@ fn lines(ui: &mut Ui, lang: &crate::pack_lang::Settings, l: &L, rows: &mut Vec<T
 fn viewer_tabs_and_creation() {
     use crate::locale::Language;
     for lang in [Language::Russian, Language::English] {
-        for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
-            let tmp = tempfile::tempdir().unwrap();
-            let assets = Source {
-                game: tmp.path().into(),
-                client: None,
-                asset_sources: Default::default(),
-            };
-            let ctx = Context::default();
-            let t = lang.text();
-            let l = t.viewer();
-            let mut editor = ViewerView {
-                root: assets.game.clone(),
-                ..Default::default()
-            };
-            let mut view = RecipeView::default();
-            let mut frame = |editor: &mut ViewerView, events| {
-                ctx.run(
-                    RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
-                        events,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        SidePanel::left("nav").exact_width(206.).show(ctx, |_| {});
-                        CentralPanel::default().show(ctx, |ui| {
-                            let bounds = ui.available_rect_before_wrap();
-                            editor.show(
-                                ui,
-                                t,
-                                &mut view,
-                                &assets,
-                                Some(&Registry::default()),
-                                &[],
-                                true,
-                            );
-                            assert!(
-                                bounds.expand(1.).contains_rect(ui.min_rect()),
-                                "{bounds:?} {:?} {}",
-                                ui.min_rect(),
-                                editor.tab
-                            );
-                        });
-                    },
-                )
-            };
-            let mut click = |e: &mut ViewerView, label: &str| {
-                let _ = frame(e, vec![]);
-                let out = frame(e, vec![]);
-                let pos = out
-                    .shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        Shape::Text(x) if x.galley.text() == label => {
-                            Some(x.pos + x.galley.size() * 0.5)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("{label}"));
-                for pressed in [true, false] {
-                    let _ = frame(
-                        e,
-                        vec![
-                            Event::PointerMoved(pos),
-                            Event::PointerButton {
-                                pos,
-                                button: PointerButton::Primary,
-                                pressed,
-                                modifiers: Modifiers::NONE,
-                            },
-                        ],
+        for ct in [false, true] {
+            for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
+                let tmp = tempfile::tempdir().unwrap();
+                let assets = Source {
+                    game: tmp.path().into(),
+                    client: None,
+                    asset_sources: Default::default(),
+                };
+                let ctx = Context::default();
+                let t = lang.text();
+                let l = t.viewer();
+                let mut editor = ViewerView {
+                    root: assets.game.clone(),
+                    ..Default::default()
+                };
+                let mut view = RecipeView::default();
+                if ct {
+                    use crate::mc_version_profile::{
+                        McVersion, ModLoader, ScriptBackend, VersionProfile,
+                    };
+                    view.configure(
+                        VersionProfile::new(
+                            McVersion(1, 20, 1),
+                            ModLoader::Forge,
+                            Some(ScriptBackend::CraftTweaker),
+                        ),
+                        false,
+                        true,
                     );
                 }
-            };
-            for i in [1, 0, 2] {
-                click(&mut editor, l.tabs[i]);
-                assert_eq!(editor.tab, i);
-                click(&mut editor, l.add);
-                match i {
-                    0 => editor.doc.hide[0].target = "minecraft:dirt".into(),
-                    1 => {
-                        editor.doc.info[0].targets[0] = "minecraft:dirt".into();
-                        editor.doc.info[0].lines[0].text = "Info".into();
+                let mut frame = |editor: &mut ViewerView, events| {
+                    ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            SidePanel::left("nav").exact_width(206.).show(ctx, |_| {});
+                            CentralPanel::default().show(ctx, |ui| {
+                                let bounds = ui.available_rect_before_wrap();
+                                editor.show(
+                                    ui,
+                                    t,
+                                    &mut view,
+                                    &assets,
+                                    Some(&Registry::default()),
+                                    &[],
+                                    true,
+                                );
+                                assert!(
+                                    bounds.expand(1.).contains_rect(ui.min_rect()),
+                                    "{bounds:?} {:?} {}",
+                                    ui.min_rect(),
+                                    editor.tab
+                                );
+                            });
+                        },
+                    )
+                };
+                let mut click = |e: &mut ViewerView, label: &str| {
+                    let _ = frame(e, vec![]);
+                    let out = frame(e, vec![]);
+                    let pos = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(x) if x.galley.text() == label => {
+                                Some(x.pos + x.galley.size() * 0.5)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{label}"));
+                    for pressed in [true, false] {
+                        let _ = frame(
+                            e,
+                            vec![
+                                Event::PointerMoved(pos),
+                                Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Modifiers::NONE,
+                                },
+                            ],
+                        );
                     }
-                    _ => {
-                        editor.doc.tooltips[0].targets[0] = "minecraft:dirt".into();
-                        editor.doc.tooltips[0].lines[0].text = "Test".into();
+                };
+                for i in [1, 0, 2] {
+                    click(&mut editor, l.tabs[i]);
+                    assert_eq!(editor.tab, i);
+                    click(&mut editor, l.add);
+                    match i {
+                        0 => editor.doc.hide[0].target = "minecraft:dirt".into(),
+                        1 => {
+                            editor.doc.info[0].targets[0] = "minecraft:dirt".into();
+                            editor.doc.info[0].lines[0].text = "Info".into();
+                        }
+                        _ => {
+                            editor.doc.tooltips[0].targets[0] = "minecraft:dirt".into();
+                            editor.doc.tooltips[0].lines[0].text = "Test".into();
+                        }
                     }
                 }
+                click(&mut editor, "en_us");
+                click(&mut editor, l.tabs[3]);
+                assert_eq!(editor.tab, 3);
+                click(
+                    &mut editor,
+                    if ct {
+                        "tooltips.zs"
+                    } else {
+                        "modklin-tooltips.js"
+                    },
+                );
+                assert!(editor.tips);
+                click(&mut editor, if ct { "jei.zs" } else { "modklin-viewer.js" });
+                assert!(!editor.tips);
+                click(&mut editor, t.stages().save);
+                assert_eq!(Document::load(tmp.path()).unwrap(), editor.doc);
+                if ct {
+                    assert!(tmp.path().join("scripts/modklin/tooltips.zs").is_file());
+                    assert!(tmp.path().join("scripts/modklin/jei.zs").is_file());
+                    assert!(!tmp.path().join("kubejs").exists())
+                }
+                assert_eq!(
+                    crate::pack_lang::Settings::load(tmp.path())
+                        .unwrap()
+                        .active_locale,
+                    "en_us"
+                );
             }
-            click(&mut editor, "en_us");
-            click(&mut editor, l.tabs[3]);
-            assert_eq!(editor.tab, 3);
-            click(&mut editor, "modklin-tooltips.js");
-            assert!(editor.tips);
-            click(&mut editor, "modklin-viewer.js");
-            assert!(!editor.tips);
-            click(&mut editor, t.stages().save);
-            assert_eq!(Document::load(tmp.path()).unwrap(), editor.doc);
-            assert_eq!(
-                crate::pack_lang::Settings::load(tmp.path())
-                    .unwrap()
-                    .active_locale,
-                "en_us"
-            );
         }
     }
 }

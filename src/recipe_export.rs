@@ -88,7 +88,19 @@ fn core_recipe(draft: &Draft, profile: VersionProfile) -> Result<String, Error> 
                 format!("{output}, {}, {keys}", json!(pattern))
             }
             Kind::Shapeless => format!("{output}, {}", json!(ingredients)),
-            Kind::Smithing if ingredients.len() != 3 => return Err(Error::Ingredient),
+            Kind::Smithing => {
+                if ingredients.len() != if profile.smithing_has_template { 3 } else { 2 } {
+                    return Err(Error::Ingredient);
+                }
+                format!(
+                    "{output}, {}",
+                    ingredients
+                        .iter()
+                        .map(|s| json!(s).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
             kind if kind.cooking()
                 && (draft.ticks == 0 || !draft.experience.is_finite() || draft.experience < 0.) =>
             {
@@ -120,7 +132,10 @@ pub enum RecipeExportBackend {
 use RecipeExportBackend::*;
 impl RecipeExportBackend {
     pub fn detect(p: VersionProfile, kube: bool, ct: bool) -> Self {
-        if !kube && ct && p.capabilities.supports_crafttweaker {
+        if p.disabled() {
+            return DatapackOnly;
+        }
+        if p.ct() || !kube && ct && p.capabilities.supports_crafttweaker {
             return CraftTweaker;
         }
         match p.kube {
@@ -148,15 +163,13 @@ impl RecipeExportBackend {
         }
     }
     pub fn preview(self, d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
-        if self == DatapackOnly {
+        if self == DatapackOnly || p.disabled() {
             return Err(Error::Unsupported);
         }
         if self == CraftTweaker {
             return zen(d, p, id);
         }
-        if !p.smithing_has_template && d.kind == Kind::Smithing {
-            return Err(Error::Unsupported);
-        }
+
         let fragment = KubeJsCoreExporter(p).export(&vec![RecipePatch::from_draft(d)])?;
         Ok(self.wrap(fragment))
     }
@@ -165,18 +178,17 @@ impl RecipeExportBackend {
     }
 
     fn render(self, entries: &[&CustomRecipeEntry], p: VersionProfile) -> Result<String, Error> {
-        if self == DatapackOnly {
+        if self == DatapackOnly || p.disabled() {
             return Err(Error::Unsupported);
         }
         if self == CraftTweaker {
             return entries
                 .iter()
                 .map(|e| match e.kind {
-                    CustomRecipeKind::Remove => remove(
-                        e.remove_filter.as_ref().ok_or(Error::Id)?,
-                        p.format == Format::Ore,
-                    )
-                    .ok_or(Error::Unsupported),
+                    CustomRecipeKind::Remove => {
+                        remove(e.remove_filter.as_ref().ok_or(Error::Id)?, p)
+                            .ok_or(Error::Unsupported)
+                    }
                     CustomRecipeKind::Add => zen(
                         &e.payload.as_ref().ok_or(Error::Custom)?.to_draft(),
                         p,
@@ -231,13 +243,13 @@ impl RecipeExportBackend {
         affected: &[String],
         p: VersionProfile,
     ) -> io::Result<Option<(String, config_files::Document)>> {
-        if self == DatapackOnly {
+        if self == DatapackOnly || p.disabled() {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let mut files = BTreeMap::<String, Vec<&CustomRecipeEntry>>::new();
         let target = |name: &str| -> io::Result<String> {
             if self == CraftTweaker {
-                return Ok("scripts/modklin_recipes.zs".into());
+                return Ok("scripts/modklin/recipes.zs".into());
             }
             let name = name.trim();
             if name.contains(['/', '\\', ':']) || name.contains("..") || !name.ends_with(".js") {
@@ -269,7 +281,7 @@ impl RecipeExportBackend {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let folders: &[&str] = if self == CraftTweaker {
-            &["scripts"]
+            &["scripts", "scripts/modklin"]
         } else {
             &["kubejs", "kubejs/server_scripts"]
         };
@@ -310,7 +322,55 @@ fn bracket(i: &Ingredient, old: bool) -> Option<String> {
         _ => None,
     }
 }
-fn remove(f: &RemoveFilter, old: bool) -> Option<String> {
+fn remove(f: &RemoveFilter, p: VersionProfile) -> Option<String> {
+    let old = p.format == Format::Ore;
+    let seven = p.crafttweaker == crate::mc_version_profile::CraftTweakerDialect::Ct7_16;
+    let manager = if f.furnace {
+        "furnace"
+    } else if old {
+        "recipes"
+    } else {
+        "craftingTable"
+    };
+    if f.recipe_type.is_some() {
+        return None;
+    }
+    if f.recipe_id.is_none() {
+        let arg = |s: &str| crate::crafttweaker_gen::stack(s, old);
+        let (method, args) = match (&f.output, &f.input, &f.mod_id) {
+            (Some(o), Some(i), None) if old && f.furnace => {
+                ("remove", format!("{}, {}", arg(o)?, arg(i)?))
+            }
+            (Some(o), None, None) => (if seven { "removeRecipe" } else { "remove" }, arg(o)?),
+            (None, Some(i), None) if !old => (
+                if seven {
+                    "removeRecipeByInput"
+                } else {
+                    "removeByInput"
+                },
+                arg(i)?,
+            ),
+            (None, None, Some(m)) if valid_id(&format!("{m}:x")) => (
+                if old { "removeByMod" } else { "removeByModid" },
+                json!(m).to_string(),
+            ),
+            _ => return None,
+        };
+        return Some(format!("{manager}.{method}({args});"));
+    }
+    if let Some(re) = f
+        .recipe_id
+        .as_deref()?
+        .strip_prefix('/')
+        .and_then(|s| s.strip_suffix('/'))
+        && !re.is_empty()
+        && f.output.is_none()
+        && f.input.is_none()
+        && f.mod_id.is_none()
+    {
+        return Some(format!("{manager}.removeByRegex({});", json!(re)));
+    }
+
     let id = f.exact_id()?;
     if f.furnace {
         return (!old).then(|| format!(r#"furnace.removeByName("{id}");"#));
@@ -323,25 +383,174 @@ fn remove(f: &RemoveFilter, old: bool) -> Option<String> {
 }
 fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
     let old = p.format == Format::Ore;
-    let raw = if d.kind == Kind::Smelting {
-        d.fragment()?;
-        serde_json::json!({"type":"smelting","ingredient":d.ingredients[0],"result":{"item":d.output,"count":d.count},"experience":d.experience,"cookingtime":d.ticks})
-    } else {
-        let v = p.version;
-        let json = d
-            .recipe_json(Some(&format!("{}.{}.{}", v.0, v.1, v.2)))
-            .ok_or(Error::Unsupported)?;
-        serde_json::from_str(&json).map_err(|_| Error::Custom)?
+    let mut name = id.replace([':', '/', '.', '-'], "_");
+    if !crate::crafttweaker_gen::ore(&name) {
+        return Err(Error::Id);
+    }
+    if !name.starts_with("modklin_") {
+        name.insert_str(0, "modklin_")
+    }
+    let prefix = |manager: &str| -> Result<String, Error> {
+        if !d.replaces {
+            return Ok(String::new());
+        }
+        if !crate::recipe_dump::exact_id(&d.id) {
+            return Err(Error::Id);
+        }
+        Ok(format!("{manager}.removeByName({});\n", json!(d.id)))
     };
+    if !old && d.kind == Kind::Custom {
+        let raw: Value = serde_json::from_str(&d.custom).map_err(|_| Error::Custom)?;
+        let ty = crate::recipe_ir::normalize(raw["type"].as_str().ok_or(Error::Custom)?);
+        if !valid_id(&ty) {
+            return Err(Error::Custom);
+        }
+        let manager = format!("<recipetype:{ty}>");
+        let method = if p.crafttweaker == crate::mc_version_profile::CraftTweakerDialect::Ct7_16 {
+            "addJSONRecipe"
+        } else {
+            "addJsonRecipe"
+        };
+        return Ok(format!(
+            "{}{manager}.{method}(\"{name}\", {raw});",
+            prefix(&manager)?
+        ));
+    }
+    if d.kind.cooking() || matches!(d.kind, Kind::Stonecutting | Kind::Smithing) {
+        let manager = match d.kind {
+            Kind::Smelting => "furnace",
+            _ if old => return Err(Error::Unsupported),
+            Kind::Blasting => "blastFurnace",
+            Kind::Smoking => "smoker",
+            Kind::Campfire => "campfire",
+            Kind::Stonecutting => "stoneCutter",
+            _ => "smithing",
+        };
+        let mut out =
+            crate::crafttweaker_gen::stack(d.output.as_deref().ok_or(Error::Output)?, old)
+                .ok_or(Error::Output)?;
+        if !(1..=64).contains(&d.count) {
+            return Err(Error::Output);
+        }
+        if d.count > 1 {
+            out += &format!(" * {}", d.count)
+        }
+        let inputs = d
+            .inputs()
+            .iter()
+            .flatten()
+            .map(|s| {
+                if let Some(t) = s.strip_prefix('#') {
+                    crate::crafttweaker_gen::tag(p, "item", t)
+                } else {
+                    crate::crafttweaker_gen::stack(s, old)
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Ingredient)?;
+        if inputs.len()
+            != if d.kind == Kind::Smithing {
+                2 + usize::from(p.smithing_has_template)
+            } else {
+                1
+            }
+        {
+            return Err(Error::Ingredient);
+        }
+        let args = inputs.join(", ");
+        if d.kind.cooking() && (!d.experience.is_finite() || d.experience < 0. || d.ticks == 0) {
+            return Err(Error::Cooking);
+        }
+        if old {
+            if d.replaces {
+                return Err(Error::Unsupported);
+            }
+            return Ok(format!(
+                "furnace.addRecipe({out}, {args}, {:?});",
+                d.experience
+            ));
+        }
+        let method = if d.kind == Kind::Smithing && p.smithing_has_template {
+            "addTransformRecipe"
+        } else {
+            "addRecipe"
+        };
+        let tail = if d.kind.cooking() {
+            format!(", {:?} as float, {}", d.experience, d.ticks)
+        } else {
+            String::new()
+        };
+        return Ok(format!(
+            "{}{manager}.{method}(\"{name}\", {out}, {args}{tail});",
+            prefix(manager)?
+        ));
+    }
+    if d.kind != Kind::Custom {
+        let mut result =
+            crate::crafttweaker_gen::stack(d.output.as_deref().ok_or(Error::Output)?, old)
+                .ok_or(Error::Output)?;
+        if !(1..=64).contains(&d.count) {
+            return Err(Error::Output);
+        }
+        if d.count > 1 {
+            result += &format!(" * {}", d.count)
+        }
+        let mut grid = vec![vec!["null".to_owned(); 3]; 3];
+        let mut args = vec![];
+        let (mut w, mut h) = (0, 0);
+        for (i, entry) in d.inputs().iter().enumerate() {
+            if let Some(id) = entry {
+                let arg = if let Some(t) = id.strip_prefix('#') {
+                    crate::crafttweaker_gen::tag(p, "item", t)
+                } else {
+                    crate::crafttweaker_gen::stack(id, old)
+                }
+                .ok_or(Error::Ingredient)?;
+                grid[i / 3][i % 3] = arg.clone();
+                args.push(arg);
+                w = w.max(i % 3 + 1);
+                h = h.max(i / 3 + 1)
+            }
+        }
+        if args.is_empty() {
+            return Err(Error::Ingredient);
+        }
+        let table = if old { "recipes" } else { "craftingTable" };
+        let mut code = if old && d.replaces {
+            remove(
+                &RemoveFilter {
+                    recipe_id: Some(d.id.clone()),
+                    ..Default::default()
+                },
+                p,
+            )
+            .ok_or(Error::Id)?
+                + "\n"
+        } else {
+            prefix(table)?
+        };
+        let (method, items) = if d.kind == Kind::Shapeless {
+            ("addShapeless", args.join(", "))
+        } else {
+            (
+                "addShaped",
+                grid[..h]
+                    .iter()
+                    .map(|r| format!("[{}]", r[..w].join(", ")))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
+        code += &format!("{table}.{method}(\"{name}\", {result}, [{items}]);");
+        return Ok(code);
+    }
+    let raw: Value = serde_json::from_str(&d.custom).map_err(|_| Error::Custom)?;
     let ir = UniversalRecipe::parse(id.into(), raw);
     let xp = ir.raw_json["experience"]
         .as_f64()
         .map(|n| n as f32)
         .unwrap_or(d.experience);
-    let ticks = ir.raw_json["cookingtime"]
-        .as_u64()
-        .unwrap_or(d.ticks as u64);
-    let name = id.replace([':', '/', '.', '-'], "_");
+
     if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         || ir.outputs.len() != 1
         || ir.inputs.is_empty()
@@ -363,7 +572,13 @@ fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
     }
     let mut args = vec![];
     for slot in &ir.inputs {
-        args.push(bracket(&slot.value, old).ok_or(Error::Unsupported)?)
+        args.push(
+            match &slot.value {
+                Ingredient::Tag(t) => crate::crafttweaker_gen::tag(p, "item", t),
+                other => bracket(other, old),
+            }
+            .ok_or(Error::Unsupported)?,
+        )
     }
     let table = if old { "recipes" } else { "craftingTable" };
     let mut code = String::new();
@@ -382,7 +597,7 @@ fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
                     recipe_id: Some(d.id.clone()),
                     ..Default::default()
                 },
-                old,
+                p,
             )
             .ok_or(Error::Unsupported)?;
             code.push('\n')
@@ -413,10 +628,6 @@ fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
             args.join(", ")
         ),
         "minecraft:smelting" if old => format!("furnace.addRecipe({result}, {}, {});", args[0], xp),
-        "minecraft:smelting" => format!(
-            "furnace.addRecipe(\"{name}\", {result}, {}, {}, {});",
-            args[0], xp, ticks
-        ),
         _ => return Err(Error::Unsupported),
     };
     Ok(code)
@@ -529,7 +740,7 @@ mod tests {
             output: Some("demo:b".into()),
             ..Default::default()
         };
-        assert!(remove(&f, true).is_none());
+        assert_eq!(remove(&f, old).unwrap(), "recipes.remove(<demo:b>);");
     }
     #[test]
     fn profile_choices() {
@@ -566,7 +777,7 @@ mod tests {
     fn legacy_and_zen_rebuild() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let p = VersionProfile::detect(Some("1.12.2"), None);
+        let p = VersionProfile::detect(Some("1.12.2"), Some("Forge"));
         let d=Draft{kind:Kind::Custom,custom:serde_json::json!({"type":"forge:ore_shaped","pattern":["A B"],"key":{"A":{"ore":"ingotIron","type":"forge:ore_dict"},"B":{"item":"minecraft:wool","data":32767}},"result":{"item":"minecraft:wool","data":5,"count":3}}).to_string(),..Default::default()};
         let mut entries = vec![CustomRecipeEntry {
             id: "test:r".into(),
@@ -581,7 +792,7 @@ mod tests {
             kubejs_fragment: "stale".into(),
         }];
         CraftTweaker.sync_scripts(root, &entries, &[], p)?;
-        let path = root.join("scripts/modklin_recipes.zs");
+        let path = root.join("scripts/modklin/recipes.zs");
         let code = std::fs::read_to_string(&path)?;
         assert!(code.contains("<ore:ingotIron>, null, <minecraft:wool:*>"));
         assert!(code.contains("<minecraft:wool:5> * 3"));
@@ -594,10 +805,106 @@ mod tests {
             root,
             &entries,
             &[],
-            VersionProfile::detect(Some("1.18.2"), None),
+            VersionProfile::detect(Some("1.18.2"), Some("Forge")),
         )?;
         let js = std::fs::read_to_string(root.join("kubejs/server_scripts/modklin-recipes.js"))?;
         assert!(js.contains("onEvent('recipes'") && !js.contains("stale"));
         Ok(())
+    }
+
+    #[test]
+    fn station_and_filter_dialects() {
+        use crate::mc_version_profile::{ModLoader::*, ScriptBackend, parse_version};
+        for v in [
+            "1.12.2", "1.16.5", "1.18.2", "1.19.2", "1.20.1", "1.21.1", "26.1.2",
+        ] {
+            let version = parse_version(v).unwrap();
+            let loader = if version.1 == 21 || version.0 == 26 {
+                NeoForge
+            } else {
+                Forge
+            };
+            for backend in [ScriptBackend::CraftTweaker, ScriptBackend::KubeJS] {
+                let p = VersionProfile::new(version, loader, Some(backend));
+                if p.script_backend != backend {
+                    continue;
+                }
+                let b = if p.ct() {
+                    CraftTweaker
+                } else {
+                    RecipeExportBackend::detect(p, true, false)
+                };
+                let mut d = Draft {
+                    kind: Kind::Smithing,
+                    output: Some("demo:out".into()),
+                    ..Default::default()
+                };
+                d.ingredients[0] = Some("demo:a".into());
+                d.ingredients[1] = Some("demo:b".into());
+                if p.smithing_has_template {
+                    d.ingredients[2] = Some("demo:c".into())
+                }
+                let result = b.preview(&d, p, "test:r");
+                if version.1 == 12 {
+                    assert!(result.is_err())
+                } else {
+                    let s = result.unwrap();
+                    assert!(s.contains(if !p.ct() {
+                        "event.smithing("
+                    } else if p.smithing_has_template {
+                        "smithing.addTransformRecipe("
+                    } else {
+                        "smithing.addRecipe("
+                    }));
+                    assert_eq!(s.contains("demo:c"), p.smithing_has_template);
+                }
+                if !p.ct() {
+                    continue;
+                }
+                for (kind, manager) in [
+                    (Kind::Blasting, "blastFurnace"),
+                    (Kind::Smoking, "smoker"),
+                    (Kind::Campfire, "campfire"),
+                    (Kind::Stonecutting, "stoneCutter"),
+                ] {
+                    d.kind = kind;
+                    let result = b.preview(&d, p, "test:r");
+                    if version.1 == 12 {
+                        assert!(result.is_err())
+                    } else {
+                        assert!(result.unwrap().contains(&format!("{manager}.addRecipe(")))
+                    }
+                }
+                let f = RemoveFilter {
+                    output: Some("demo:out".into()),
+                    ..Default::default()
+                };
+                assert!(remove(&f, p).unwrap().contains(if version.1 == 16 {
+                    ".removeRecipe("
+                } else {
+                    ".remove("
+                }));
+                if version.1 != 12 {
+                    d.kind = Kind::Custom;
+                    d.custom = json!({"type":"demo:press","unknown":42}).to_string();
+                    let s = b.preview(&d, p, "test:r").unwrap();
+                    assert!(
+                        s.contains(if version.1 == 16 {
+                            "addJSONRecipe"
+                        } else {
+                            "addJsonRecipe"
+                        }) && s.contains("unknown")
+                    )
+                } else {
+                    d.kind = Kind::Shapeless;
+                    d.ingredients[0] = Some("#ingotIron".into());
+                    d.ingredients[1] = Some("minecraft:wool:14".into());
+                    assert_eq!(
+                        b.preview(&d, p, "demo:r").unwrap(),
+                        "recipes.addShapeless(\"modklin_demo_r\", <demo:out>, [<ore:ingotIron>, <minecraft:wool:14>]);"
+                    )
+                }
+            }
+        }
     }
 }

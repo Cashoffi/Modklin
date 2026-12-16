@@ -326,6 +326,7 @@ pub fn save(
     validate(relative, &text)?;
     let mut bytes = Vec::new();
     if let Some(previous) = &original
+        && !relative.ends_with(".zs")
         && previous.original.starts_with(b"\xef\xbb\xbf")
     {
         bytes.extend_from_slice(b"\xef\xbb\xbf");

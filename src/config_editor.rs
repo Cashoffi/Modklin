@@ -1146,9 +1146,7 @@ impl ConfigEditor {
         if p.script_backend == DatapackOnly {
             return Some(t.scripts_disabled(c));
         }
-        if !self.recipe_visible && p.script_backend != KubeJS {
-            return Some(a[7]);
-        }
+
         if self.loot.open && !c.supports_loot_scripts {
             return Some(t.profile_limit(true));
         }
@@ -1425,7 +1423,7 @@ impl ConfigEditor {
                 return;
             }
             if self.tags.open {
-                self.tags.start(root);
+                self.tags.start(root, project.profile);
                 if self.tags.show(
                     ui,
                     t,

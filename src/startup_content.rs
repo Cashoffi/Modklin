@@ -187,11 +187,21 @@ impl Content {
     }
     pub fn generate_modify(&self, p: VersionProfile) -> io::Result<String> {
         self.validate_modifications()?;
-        let old = p.kube == Some(6);
+        if p.disabled() {
+            return Ok(String::new());
+        }
+        if p.ct() {
+            return crate::crafttweaker_gen::properties(p, self);
+        }
+        let old = matches!(p.kube, Some(5 | 6));
         let modern = p.version >= McVersion(26, 1, 0);
         let mut js = String::new();
         if self.item_modifications.iter().any(|r| r.enabled) {
-            js += "  ItemEvents.modification(event => {\n";
+            js += if p.legacy_js() {
+                "  onEvent('item.modification', event => {\n"
+            } else {
+                "  ItemEvents.modification(event => {\n"
+            };
             for r in self.item_modifications.iter().filter(|r| r.enabled) {
                 js += &format!("    event.modify({}, item => {{\n", js_targets(&r.targets));
                 let damageable = !old && r.make_damageable && r.max_damage.is_some();
@@ -271,7 +281,11 @@ impl Content {
             js += "  });\n";
         }
         if self.block_modifications.iter().any(|r| r.enabled) {
-            js += "  BlockEvents.modification(event => {\n";
+            js += if p.legacy_js() {
+                "  onEvent('block.modification', event => {\n"
+            } else {
+                "  BlockEvents.modification(event => {\n"
+            };
             for r in self.block_modifications.iter().filter(|r| r.enabled) {
                 js += &format!("    event.modify({}, block => {{\n", js_targets(&r.targets));
                 setter(&mut js, "block", "DestroySpeed", r.destroy_speed);
@@ -567,6 +581,32 @@ impl Content {
         profile: VersionProfile,
         settings: &Settings,
     ) -> io::Result<()> {
+        if profile.disabled() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        if profile.ct() {
+            let path = "scripts/modklin/properties.zs";
+            let mut changes = vec![];
+            for (name, data) in [
+                (CONFIG, serde_json::to_vec_pretty(self)?),
+                (path, self.generate_modify(profile)?.into_bytes()),
+            ] {
+                let prior = pack_lang::read(root, name)?;
+                if prior.is_some() || !data.is_empty() {
+                    changes.push((root.join(name), data, prior))
+                }
+            }
+            return pack_lang::sync_modklin_lang_files(
+                root,
+                settings,
+                pack_lang::Export {
+                    profile: Some(profile),
+                    changes,
+                    content: Some(self.entries()),
+                    ..Default::default()
+                },
+            );
+        }
         let js = self.generate(profile)?;
         let modify = self.generate_modify(profile)?;
         let mut changes = vec![];
@@ -700,14 +740,21 @@ fn create(id: &str, kind: &str) -> String {
 }
 impl Content {
     pub fn generate(&self, p: VersionProfile) -> io::Result<String> {
+        if p.disabled() || p.ct() {
+            return Ok(String::new());
+        }
         self.validate_new()?;
-        let old = p.kube == Some(6);
+        let old = matches!(p.kube, Some(5 | 6));
         let modern = p.version >= McVersion(26, 1, 0);
         let mut js = String::from("(() => {\n");
         let mut mods = String::new();
         let mut tabs = BTreeMap::<&str, Vec<String>>::new();
         if !self.items.is_empty() {
-            js += "  StartupEvents.registry('item', event => {\n";
+            js += if p.legacy_js() {
+                "  onEvent('item.registry', event => {\n"
+            } else {
+                "  StartupEvents.registry('item', event => {\n"
+            };
             for i in &self.items {
                 js += &create(&i.id, &i.kind.key());
                 if let Some(tab) = &i.creative_tab {
@@ -816,9 +863,25 @@ impl Content {
             js += "  });\n";
         }
         if !self.blocks.is_empty() {
-            js += "  StartupEvents.registry('block', event => {\n";
+            js += if p.legacy_js() {
+                "  onEvent('block.registry', event => {\n"
+            } else {
+                "  StartupEvents.registry('block', event => {\n"
+            };
             for b in &self.blocks {
                 js += &create(&b.id, &b.kind.key());
+                if p.legacy_js() {
+                    js += &format!(
+                        ".material('{}')",
+                        if matches!(b.sound_type.as_str(), "iron" | "metal") {
+                            "metal"
+                        } else if b.sound_type == "wood" {
+                            "wood"
+                        } else {
+                            "stone"
+                        }
+                    )
+                }
                 if let Some(tab) = &b.creative_tab {
                     tabs.entry(tab)
                         .or_default()
@@ -882,7 +945,7 @@ impl Content {
             js += &format!("  ItemEvents.modification(event => {{\n{mods}  }});\n");
         }
         let tab = &self.tab;
-        if tab.enabled {
+        if !p.legacy_js() && tab.enabled {
             let content = tabs.remove(tab.id.as_str()).unwrap_or_default();
             js += &format!(
                 "  StartupEvents.registry('creative_mode_tab', event => {{\n    event.create('{}').translationKey('{}').icon(() => Item.of('{}')).content(() => {});\n  }});\n",
@@ -893,6 +956,9 @@ impl Content {
             );
         }
         for (tab, items) in tabs {
+            if p.legacy_js() {
+                break;
+            }
             js += &format!(
                 "  StartupEvents.modifyCreativeTab('{tab}', event => {{ event.add({}); }});\n",
                 array(&items)
@@ -1011,7 +1077,7 @@ mod tests {
     #[test]
     fn modify_26() {
         let js = modifications()
-            .generate_modify(VersionProfile::detect(Some("26.1.2"), None))
+            .generate_modify(VersionProfile::detect(Some("26.1.2"), Some("NeoForge")))
             .unwrap();
         for s in [
             "set('minecraft:damage_resistant', { types: '#minecraft:is_fire' })",
@@ -1186,7 +1252,7 @@ mod tests {
     #[test]
     fn neo_26() {
         let js = sample()
-            .generate(VersionProfile::detect(Some("26.1.2"), None))
+            .generate(VersionProfile::detect(Some("26.1.2"), Some("NeoForge")))
             .unwrap();
         assert!(
             !js.contains(".tier(") && js.contains(".maxDamage(420)") && js.contains("t.uses = 420")
@@ -1280,6 +1346,59 @@ mod tests {
         for id in ["../bad", "Bad", "a:b", "a//b", "cube"] {
             d.items[0].id = id.into();
             assert!(d.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn properties_and_startup_dialects() -> io::Result<()> {
+        use crate::mc_version_profile::{ModLoader::*, ScriptBackend::*, parse_version};
+        let mut data = modifications();
+        data.item_modifications.truncate(1);
+        for v in ["1.12.2", "1.16.5", "1.18.2", "1.19.2", "1.20.1", "1.21.1"] {
+            let ver = parse_version(v).unwrap();
+            let p = VersionProfile::new(
+                ver,
+                if v == "1.21.1" { NeoForge } else { Forge },
+                Some(CraftTweaker),
+            );
+            let tmp = tempfile::tempdir()?;
+            data.save(tmp.path(), p, &Settings::default())?;
+            let s = std::fs::read_to_string(tmp.path().join("scripts/modklin/properties.zs"))?;
+            assert!(!tmp.path().join("kubejs").exists());
+            assert!(s.contains(match v {
+                "1.12.2" => "furnace.setFuel",
+                "1.16.5" => "new MCFood",
+                _ => "FoodProperties.create",
+            }));
+            assert_eq!(s.contains(".definition.maxDamage"), v == "1.21.1");
+            assert!(!s.contains(".definition.burnTime"));
+            assert_eq!(s.contains(".fireResistant"), ver.1 >= 20);
+            assert!(s.contains(match ver.1 {
+                12 => ".block.definition.lightLevel",
+                16 => ".blastResistance",
+                _ => ".defaultState.destroySpeed",
+            }));
+            if matches!(ver.1, 16 | 18) {
+                let js = VersionProfile::new(ver, Forge, Some(KubeJS));
+                let mut new = sample();
+                new.blocks[0].sound_type = "metal".into();
+                let code = new.generate(js)?;
+                for k in [
+                    "onEvent('item.registry'",
+                    "onEvent('block.registry'",
+                    ".material('metal')",
+                    ".hunger(",
+                    ".textureSide(",
+                ] {
+                    assert!(code.contains(k), "{k} {code}")
+                }
+                let code = data.generate_modify(js)?;
+                assert!(
+                    code.contains("onEvent('item.modification'")
+                        && code.contains("onEvent('block.modification'")
+                );
+            }
         }
         Ok(())
     }

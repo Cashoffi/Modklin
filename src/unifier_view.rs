@@ -46,7 +46,12 @@ impl UnifierView {
         assets: &Source,
         writable: bool,
     ) -> bool {
-        if self.root != assets.game {
+        if self.root != assets.game
+            || self
+                .scan
+                .as_ref()
+                .is_some_and(|s| s.profile != view.profile)
+        {
             *self = Self {
                 open: true,
                 root: assets.game.clone(),
@@ -156,8 +161,33 @@ impl UnifierView {
             return back;
         };
         ui.separator();
+        if scan.profile.ct()
+            && !scan.profile.capabilities.supports_recipe_output_replacement
+            && scan
+                .config
+                .groups
+                .iter()
+                .any(|g| g.enabled && g.replace_outputs)
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, t.script_notes()[1]);
+        }
+        if scan.profile.version == crate::mc_version_profile::McVersion(1, 19, 2)
+            && !scan.profile.ct()
+            && scan
+                .config
+                .groups
+                .iter()
+                .any(|g| g.enabled && (g.replace_inputs || g.replace_outputs))
+        {
+            ui.weak(t.script_notes()[2]);
+        }
         if self.preview {
             ui.horizontal(|ui| {
+                if scan.profile.ct() {
+                    self.client = false;
+                    ui.monospace("unify.zs");
+                    return;
+                }
                 ui.selectable_value(&mut self.client, false, "server_scripts");
                 ui.selectable_value(&mut self.client, true, "client_scripts");
             });

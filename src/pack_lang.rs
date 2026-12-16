@@ -191,6 +191,7 @@ fn commit(changes: Changes) -> io::Result<()> {
 
 #[derive(Default)]
 pub struct Export {
+    pub profile: Option<crate::mc_version_profile::VersionProfile>,
     pub content: Option<Entries>,
     pub viewer: Option<Entries>,
     pub stages: Option<Entries>,
@@ -202,6 +203,98 @@ pub struct Export {
 // The saving editor supplies its draft. Other editors contribute only persisted rules.
 // Commit languages alongside the module files so any failed write rolls back both.
 pub fn sync_modklin_lang_files(root: &Path, settings: &Settings, export: Export) -> io::Result<()> {
+    use crate::mc_version_profile::{
+        CraftTweakerDialect::{Ct4Legacy, Ct7_16, Ct9_18, Ct10_19, Ct14_20, Ct21_21},
+        LangFormat,
+    };
+    if let Some(p) = export.profile.filter(|p| p.ct()) {
+        let format = match p.crafttweaker {
+            Ct4Legacy => 3,
+            Ct7_16 => 6,
+            Ct9_18 => 8,
+            Ct10_19 => 9,
+            Ct14_20 => 15,
+            Ct21_21 => 34,
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        let mut changes = export.changes;
+        let mut entries = export.viewer.unwrap_or(
+            crate::viewer_tooltips::Document::load(root)
+                .map_err(io::Error::other)?
+                .entries(),
+        );
+        entries.extend(
+            export
+                .content
+                .unwrap_or(crate::startup_content::Content::load(root)?.entries()),
+        );
+        let order = settings
+            .locales
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let mut add = |path: String, bytes: Vec<u8>| -> io::Result<()> {
+            let old = read(root, &path)?;
+            if old.is_some() || !bytes.is_empty() {
+                changes.push((root.join(path), bytes, old))
+            }
+            Ok(())
+        };
+        add(
+            "resourcepacks/modklin_lang/pack.mcmeta".into(),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"pack":{"pack_format":format,"description":"Modklin"}}),
+            )?,
+        )?;
+        let legacy = p.lang_format == LangFormat::LegacyLang;
+        let mut locales = settings.locales.clone();
+        locales.extend([EN.into(), "ru_ru".into()]);
+        locales.sort();
+        locales.dedup();
+        for code in locales {
+            if !valid(&code) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let mut map = BTreeMap::new();
+            for (key, t) in &entries {
+                let v = if t.has_locale(&code) {
+                    t.get(&code)
+                } else if code == EN
+                    && let Some((_, s)) = t.first_non_empty(&order)
+                {
+                    s
+                } else {
+                    continue;
+                };
+                map.insert(key, v);
+            }
+            let (ext, bytes) = if legacy {
+                (
+                    "lang",
+                    if map.is_empty() {
+                        String::from("\n")
+                    } else {
+                        map.iter()
+                            .map(|(k, v)| {
+                                format!("{k}={}\n", v.replace('\r', "").replace('\n', "\\n"))
+                            })
+                            .collect::<String>()
+                    }
+                    .into_bytes(),
+                )
+            } else {
+                ("json", serde_json::to_vec_pretty(&map)?)
+            };
+            add(
+                format!("resourcepacks/modklin_lang/assets/modklin/lang/{code}.{ext}"),
+                bytes,
+            )?;
+        }
+        let mut saved = settings.clone();
+        saved.generated = Settings::load(root)?.generated;
+        add(CONFIG.into(), serde_json::to_vec_pretty(&saved)?)?;
+        return commit(changes);
+    }
     let mut entries = export.extra;
     entries.extend(match export.content {
         Some(entries) => entries,

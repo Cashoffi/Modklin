@@ -1,3 +1,4 @@
+use crate::mc_version_profile::VersionProfile;
 use crate::{
     config_files as files,
     recipes::valid_id,
@@ -8,10 +9,30 @@ use std::{
     fs, io,
     path::Path,
 };
+pub const ZS: &str = "scripts/modklin/tags.zs";
+const CONFIG: &str = ".modklin/tags.json";
+pub fn generate(p: VersionProfile, c: &Changes) -> io::Result<String> {
+    if p.disabled() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    if p.ct() {
+        return crate::crafttweaker_gen::tags(p, c);
+    }
+    let mut js = KubeJsTagExporter.export(c)?;
+    if p.legacy_js() {
+        for k in ["item", "block", "fluid"] {
+            js = js.replace(
+                &format!("ServerEvents.tags('{k}',"),
+                &format!("onEvent('{k}.tags',"),
+            )
+        }
+    }
+    Ok(js)
+}
 pub const PATH: &str = "kubejs/server_scripts/modklin-tags.js";
 pub type Members = BTreeSet<String>;
 pub type Tags = BTreeMap<String, Members>;
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Patch {
     pub new: bool,
     pub clear: bool,
@@ -30,11 +51,14 @@ impl Patch {
         }
     }
 }
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TagPatchset(pub BTreeMap<String, Patch>);
 impl TagPatchset {
     pub fn create(&mut self, b: &Tags, id: &str) -> bool {
-        if !valid_id(id) || b.contains_key(id) || self.0.contains_key(id) {
+        if (!valid_id(id) && !crate::crafttweaker_gen::ore(id))
+            || b.contains_key(id)
+            || self.0.contains_key(id)
+        {
             return false;
         }
         self.0.insert(
@@ -59,7 +83,9 @@ impl TagPatchset {
         );
     }
     pub fn set(&mut self, id: &str, b: &Members, e: &str, on: bool) -> bool {
-        if !valid_entry(e) || e.strip_prefix('#') == Some(id) {
+        if (!valid_entry(e) && crate::crafttweaker_gen::stack(e, true).is_none())
+            || e.strip_prefix('#') == Some(id)
+        {
             return false;
         }
         let p = self.0.entry(id.into()).or_default();
@@ -129,7 +155,7 @@ impl TagExporter for KubeJsTagExporter {
             if set.0.is_empty() {
                 continue;
             }
-            if !matches!(kind.as_str(), "item" | "fluid") {
+            if !matches!(kind.as_str(), "item" | "block" | "fluid") {
                 return Err(invalid());
             }
             out += &format!("ServerEvents.tags('{kind}', event => {{\n");
@@ -256,7 +282,11 @@ fn icons(dir: &Path, prefix: &str, ids: &mut Members, budget: &mut usize, depth:
         }
     }
 }
+#[cfg(test)]
 pub fn load(root: &Path) -> io::Result<Data> {
+    load_for(root, VersionProfile::default())
+}
+pub fn load_for(root: &Path, p: VersionProfile) -> io::Result<Data> {
     let dir = root.join(".modklin/dump");
     let mut catalogs = BTreeMap::new();
     let mut budget = 32 * 1024 * 1024;
@@ -265,10 +295,14 @@ pub fn load(root: &Path) -> io::Result<Data> {
     } else {
         None
     };
-    for (kind, name) in [("item", "tags.json"), ("fluid", "fluid_tags.json")] {
+    for (kind, name) in [
+        ("item", "tags.json"),
+        ("fluid", "fluid_tags.json"),
+        ("block", "block_tags.json"),
+    ] {
         let path = dir.join(name);
         let raw: Tags = if let Some(s) = &bridge {
-            if s.manifest["tag_system"] == "ore_dictionary" {
+            if kind != "item" && s.manifest["tag_system"] == "ore_dictionary" {
                 continue;
             }
             s.tags(kind)
@@ -281,11 +315,20 @@ pub fn load(root: &Path) -> io::Result<Data> {
             }
             crate::recipe_dump::parse(&path, &mut budget).map_err(io::Error::other)?
         };
+        if bridge.is_some() && raw.is_empty() && kind != "item" {
+            continue;
+        }
         let mut tags = Tags::new();
         let mut ids = Members::new();
         for (tag, entries) in raw {
             let id = tag.strip_prefix('#').unwrap_or(&tag);
-            if !valid_id(id) || !entries.iter().all(|e| valid_entry(e)) {
+            if !(valid_id(id) && entries.iter().all(|e| valid_entry(e))
+                || p.ct()
+                    && crate::crafttweaker_gen::ore(id)
+                    && entries
+                        .iter()
+                        .all(|e| crate::crafttweaker_gen::stack(e, true).is_some()))
+            {
                 return Err(invalid());
             }
             ids.extend(entries.iter().filter(|e| !e.starts_with('#')).cloned());
@@ -314,21 +357,61 @@ pub fn load(root: &Path) -> io::Result<Data> {
         picker.picker_order[0] = (0..picker.entries.len()).collect();
         catalogs.insert(kind.into(), Catalog { tags, picker });
     }
-    let original = match files::read(root, PATH) {
+    let original = match files::read(root, if p.ct() { ZS } else { PATH }) {
         Ok(doc) => Some(doc),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let changes = original
-        .as_ref()
-        .map(|doc| KubeJsTagExporter::parse(&doc.text))
-        .transpose()?
-        .unwrap_or_default();
+    let changes = if let Some(bytes) = crate::pack_lang::read(root, CONFIG)? {
+        serde_json::from_slice(&bytes)?
+    } else if p.ct() {
+        if original.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        match files::read(root, PATH) {
+            Ok(doc) => KubeJsTagExporter::parse(&doc.text)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Changes::new(),
+            Err(e) => return Err(e),
+        }
+    } else {
+        original
+            .as_ref()
+            .map(|doc| KubeJsTagExporter::parse(&doc.text))
+            .transpose()?
+            .unwrap_or_default()
+    };
     Ok(Data {
         catalogs,
         changes,
         original,
     })
+}
+pub fn save_for(
+    root: &Path,
+    p: VersionProfile,
+    original: Option<files::Document>,
+    text: String,
+    changes: &Changes,
+) -> io::Result<files::Document> {
+    if p.disabled() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let bytes = serde_json::to_vec_pretty(changes)?;
+    crate::pack_lang::read(root, CONFIG)?;
+    let doc = if p.ct() {
+        for dir in ["scripts", "scripts/modklin"] {
+            if let Err(e) = files::create_folder(root, dir)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+        }
+        files::save(root, ZS, original, text)?
+    } else {
+        save(root, original, text)?
+    };
+    crate::loot_rules::write_file(&root.join(CONFIG), &bytes)?;
+    Ok(doc)
 }
 pub fn save(
     root: &Path,

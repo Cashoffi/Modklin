@@ -319,7 +319,8 @@ impl Document {
         out
     }
     pub fn needs_fluid_dump(&self, p: VersionProfile, c: &Catalog) -> bool {
-        p.version == crate::mc_version_profile::McVersion(1, 20, 1)
+        !p.ct()
+            && p.version == crate::mc_version_profile::McVersion(1, 20, 1)
             && self.hide.iter().any(|r| {
                 r.enabled
                     && r.kind == Kind::Fluid
@@ -331,7 +332,13 @@ impl Document {
             })
     }
     pub fn generate(&self, p: VersionProfile, c: &Catalog) -> Result<Scripts, Invalid> {
-        let legacy = p.kube == Some(6);
+        if p.disabled() {
+            return Ok(Scripts::default());
+        }
+        if p.ct() {
+            return self.zen(p, c);
+        }
+        let legacy = matches!(p.kube, Some(5 | 6));
         let mut out = Scripts::default();
         let mut modern = String::new();
         let mut jei = String::new();
@@ -396,7 +403,7 @@ impl Document {
             if r.kind == Kind::Category
                 || r.targets.is_empty()
                 || r.lines.iter().all(|l| l.text.is_empty())
-                || legacy && r.title.is_empty()
+                || legacy && p.capabilities.supports_rei && r.title.is_empty()
                 || r.targets.iter().any(|s| {
                     !valid_id(s)
                         && !(r.kind == Kind::Item && s.strip_prefix('#').is_some_and(valid_id))
@@ -411,7 +418,20 @@ impl Document {
             if !legacy && !r.title.is_empty() {
                 parts.insert(0, title.clone())
             }
-            let text = parts.join(", ");
+            let text = if p.legacy_js() {
+                keyed(&base, &r.lines)
+                    .map(|(k, _)| {
+                        if p.kubejs == crate::mc_version_profile::KubeJsDialect::Legacy16 {
+                            quote(&k)
+                        } else {
+                            format!("Text.translate('{k}')")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                parts.join(", ")
+            };
             let mut stacks = BTreeSet::new();
             for s in &r.targets {
                 let arg = quote(s);
@@ -450,11 +470,35 @@ impl Document {
             }
         }
         out.viewer = wrap(if legacy {
-            let mut body = guard("roughlyenoughitems", "REIEvents", rei);
-            if p.loader == ModLoader::Forge {
-                body += &guard("jei", "JEIEvents", jei)
+            if p.legacy_js() {
+                let mut events = String::new();
+                if p.capabilities.supports_jei {
+                    events += &jei
+                        .replace("JEIEvents.hideItems(", "onEvent('jei.hide.items', ")
+                        .replace("JEIEvents.information(", "onEvent('jei.information', ")
+                }
+                if p.capabilities.supports_rei {
+                    events += &rei
+                        .replace(
+                            "REIEvents.hide('minecraft:item',",
+                            "onEvent('rei.hide.items',",
+                        )
+                        .replace("REIEvents.information(", "onEvent('rei.information', ")
+                }
+                out.pages.clear();
+                out.removed.clear();
+                events
+                    .lines()
+                    .filter(|s| s.starts_with("onEvent"))
+                    .map(|s| format!("{s}\n"))
+                    .collect()
+            } else {
+                let mut body = guard("roughlyenoughitems", "REIEvents", rei);
+                if p.loader == ModLoader::Forge {
+                    body += &guard("jei", "JEIEvents", jei)
+                }
+                body
             }
-            body
         } else {
             modern
         });
@@ -530,6 +574,145 @@ impl Document {
             let method = if legacy { "tooltip" } else { "modifyTooltips" };
             out.tips = wrap(format!("ItemEvents.{method}(event => {{\n{body}}})\n"))
         }
+        if p.legacy_js() {
+            out.tips = out
+                .tips
+                .replace("ItemEvents.tooltip(", "onEvent('item.tooltip', ")
+                .replace("Text.translatable(", "Text.translate(");
+            out.viewer = out.viewer.replace("Text.translatable(", "Text.translate(")
+        }
+        Ok(out)
+    }
+    fn zen(&self, p: VersionProfile, c: &Catalog) -> Result<Scripts, Invalid> {
+        use crate::{
+            crafttweaker_gen::{jei, stack},
+            mc_version_profile::CraftTweakerDialect::*,
+        };
+        let mut out = Scripts::default();
+        let old = p.crafttweaker == Ct4Legacy;
+        let (import, method) = match p.crafttweaker {
+            Ct4Legacy => ("", "game.localize"),
+            Ct7_16 => (
+                "import crafttweaker.api.util.text.MCTextComponent;\n",
+                "MCTextComponent.createTranslationTextComponent",
+            ),
+            Ct9_18 => (
+                "import crafttweaker.api.text.TranslatableComponent;\n",
+                "new TranslatableComponent",
+            ),
+            _ => (
+                "import crafttweaker.api.text.Component;\n",
+                "Component.translatable",
+            ),
+        };
+        let tr = |k: &str| format!("{method}(\"{k}\")");
+        for (i, r) in self.tooltips.iter().enumerate().filter(|(_, r)| r.enabled) {
+            for target in &r.targets {
+                let m = mode(target).ok_or(Invalid(2, i))?;
+                for id in c.expand(&HideEntryRule {
+                    target: target.clone(),
+                    target_mode: m,
+                    ..Default::default()
+                }) {
+                    let item = stack(&id, old).ok_or(Invalid(2, i))?;
+                    for (key, _) in keyed(&tip_key(i), &r.lines) {
+                        let text = tr(&key);
+                        if old {
+                            let add = if r.modifier == Modifier::Shift {
+                                "addShiftTooltip"
+                            } else {
+                                "addAdvancedTooltip"
+                            };
+                            out.tips +=
+                                &format!("{item}.{add}(function(stack) {{ return {text}; }});\n")
+                        } else {
+                            let add = if r.modifier == Modifier::Shift {
+                                "addShiftTooltip"
+                            } else {
+                                "addTooltip"
+                            };
+                            out.tips += &format!("{item}.{add}({text});\n")
+                        }
+                    }
+                }
+            }
+        }
+        if !out.tips.is_empty() {
+            out.tips.insert_str(0, import)
+        }
+        if !p.capabilities.supports_jei {
+            return Ok(out);
+        }
+        let (header, api) = jei(p);
+        for (i, r) in self.hide.iter().enumerate().filter(|(_, r)| r.enabled) {
+            if mode(&r.target) != Some(r.target_mode) {
+                return Err(Invalid(0, i));
+            }
+            if r.kind == Kind::Category {
+                if !valid_id(&r.target) {
+                    return Err(Invalid(0, i));
+                }
+                let category = if old {
+                    format!("\"{}\"", r.target)
+                } else {
+                    format!("<resource:{}>", r.target)
+                };
+                out.viewer += &format!("{api}.hideCategory({category});\n");
+                continue;
+            }
+            for id in c.expand(r) {
+                let arg = if r.kind == Kind::Fluid && !old && valid_id(&id) {
+                    format!("<fluid:{id}>")
+                } else {
+                    stack(&id, old).ok_or(Invalid(0, i))?
+                };
+                let hide = if !old {
+                    "hideIngredient"
+                } else if r.completely {
+                    "removeAndHide"
+                } else {
+                    "hide"
+                };
+                out.viewer += &format!("{api}.{hide}({arg});\n")
+            }
+        }
+        for (i, r) in self.info.iter().enumerate().filter(|(_, r)| r.enabled) {
+            let base = info_key(i);
+            let mut lines = vec![];
+            if !r.title.is_empty() {
+                lines.push(tr(&format!("{base}.title")))
+            }
+            lines.extend(keyed(&base, &r.lines).map(|(k, _)| tr(&k)));
+            if lines.is_empty() {
+                return Err(Invalid(1, i));
+            }
+            let add = if api == "Jei" {
+                "addIngredientInformation"
+            } else {
+                "addDescription"
+            };
+            for target in &r.targets {
+                for id in c.expand(&HideEntryRule {
+                    target: target.clone(),
+                    target_mode: mode(target).ok_or(Invalid(1, i))?,
+                    kind: r.kind,
+                    ..Default::default()
+                }) {
+                    let arg = if r.kind == Kind::Fluid && !old && valid_id(&id) {
+                        format!("<fluid:{id}>")
+                    } else {
+                        stack(&id, old).ok_or(Invalid(1, i))?
+                    };
+                    out.viewer += &format!("{api}.{add}({arg}, [{}]);\n", lines.join(", "))
+                }
+            }
+        }
+        if !out.viewer.is_empty() {
+            out.viewer.insert_str(0, header);
+            if out.viewer.contains(method) {
+                out.viewer.insert_str(0, import)
+            }
+        }
         Ok(out)
     }
 }
@@ -554,6 +737,9 @@ impl Document {
         p: VersionProfile,
         c: &Catalog,
     ) -> io::Result<()> {
+        if p.disabled() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let out = self
             .generate(p, c)
             .map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -571,43 +757,55 @@ impl Document {
             .unwrap_or_default();
         let previous = previous.generated;
         let mut generated = Generated::default();
-        let old_tips = read(game, TIPS)?;
-        if let Some(raw) = old_tips {
-            if crate::tooltips::is_legacy_notes(&raw) {
-                if read(game, crate::tooltips::SCRIPT_REL)?.is_some() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
+        let migrating;
+        if p.ct() {
+            migrating = false;
+            files.insert("scripts/modklin/jei.zs".into(), out.viewer.into_bytes());
+            files.insert("scripts/modklin/tooltips.zs".into(), out.tips.into_bytes());
+        } else {
+            let old_tips = read(game, TIPS)?;
+            if let Some(raw) = old_tips {
+                if crate::tooltips::is_legacy_notes(&raw) {
+                    if read(game, crate::tooltips::SCRIPT_REL)?.is_some() {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    files.insert(crate::tooltips::SCRIPT_REL.into(), raw);
                 }
-                files.insert(crate::tooltips::SCRIPT_REL.into(), raw);
+            }
+            migrating = files.contains_key(crate::tooltips::SCRIPT_REL);
+            files.insert(VIEWER.into(), out.viewer.into_bytes());
+            files.insert(TIPS.into(), out.tips.into_bytes());
+            if !out.removed.is_empty() || previous.files.contains_key(INDEX) {
+                files.insert(
+                    INDEX.into(),
+                    if out.removed.is_empty() {
+                        vec![]
+                    } else {
+                        serde_json::to_vec_pretty(&json!({"removed":out.removed}))?
+                    },
+                );
+            }
+            for i in 0..previous
+                .pages
+                .max(previous.translations.len())
+                .max(out.pages.len())
+            {
+                files.insert(
+                    page(i),
+                    out.pages
+                        .get(i)
+                        .map(serde_json::to_vec_pretty)
+                        .transpose()?
+                        .unwrap_or_default(),
+                );
+            }
+            generated.pages = out.pages.len();
+        }
+        for (name, hash) in &previous.files {
+            if !files.contains_key(name) {
+                generated.files.insert(name.clone(), *hash);
             }
         }
-        let migrating = files.contains_key(crate::tooltips::SCRIPT_REL);
-        files.insert(VIEWER.into(), out.viewer.into_bytes());
-        files.insert(TIPS.into(), out.tips.into_bytes());
-        if !out.removed.is_empty() || previous.files.contains_key(INDEX) {
-            files.insert(
-                INDEX.into(),
-                if out.removed.is_empty() {
-                    vec![]
-                } else {
-                    serde_json::to_vec_pretty(&json!({"removed":out.removed}))?
-                },
-            );
-        }
-        for i in 0..previous
-            .pages
-            .max(previous.translations.len())
-            .max(out.pages.len())
-        {
-            files.insert(
-                page(i),
-                out.pages
-                    .get(i)
-                    .map(serde_json::to_vec_pretty)
-                    .transpose()?
-                    .unwrap_or_default(),
-            );
-        }
-        generated.pages = out.pages.len();
         let mut changes = vec![];
         for (name, bytes) in files {
             let prior = read(game, &name)?;
@@ -641,6 +839,7 @@ impl Document {
             game,
             settings,
             pack_lang::Export {
+                profile: Some(p),
                 viewer: Some(self.entries()),
                 changes,
                 legacy_en: previous
@@ -709,7 +908,7 @@ mod tests {
         let c = Catalog::default();
         for version in ["1.21.1", "26.1.2"] {
             let s = d
-                .generate(VersionProfile::detect(Some(version), None), &c)
+                .generate(VersionProfile::detect(Some(version), Some("NeoForge")), &c)
                 .unwrap();
             assert!(s.viewer.starts_with("(() => {") && s.viewer.ends_with("})();\n"));
             for fragment in [
@@ -871,6 +1070,84 @@ var MODKLIN_NOTES = [{"id":"demo:test","tooltip":["old"],"info":[]}];
             old
         );
         assert!(fs::read_to_string(root.join(TIPS))?.contains("modifyTooltips"));
+        Ok(())
+    }
+
+    #[test]
+    fn language_pack_and_viewers() -> io::Result<()> {
+        use crate::mc_version_profile::{ModLoader::*, ScriptBackend::*, parse_version};
+        let mut doc = sample();
+        doc.hide.retain(|r| r.kind != Kind::Fluid);
+        doc.tooltips[0].targets = vec!["demo:test".into()];
+        doc.tooltips[0].lines[0].text.set("ru_ru", "Привет".into());
+        let c = Catalog::default();
+        for (v, format, translation) in [
+            ("1.12.2", 3, "game.localize"),
+            (
+                "1.16.5",
+                6,
+                "MCTextComponent.createTranslationTextComponent",
+            ),
+            ("1.18.2", 8, "new TranslatableComponent"),
+            ("1.19.2", 9, "Component.translatable"),
+            ("1.20.1", 15, "Component.translatable"),
+            ("1.21.1", 34, "Component.translatable"),
+        ] {
+            let version = parse_version(v).unwrap();
+            let p = VersionProfile::new(
+                version,
+                if format == 34 { NeoForge } else { Forge },
+                Some(CraftTweaker),
+            );
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            doc.save(root, p, &c)?;
+            doc.save(root, p, &c)?;
+            assert!(!root.join("kubejs").exists());
+            let zs = fs::read_to_string(root.join("scripts/modklin/tooltips.zs"))?;
+            assert!(zs.contains(translation) && !zs.starts_with('\u{feff}'));
+            let jei = fs::read_to_string(root.join("scripts/modklin/jei.zs"))?;
+            assert!(jei.contains(if format == 3 {
+                "mods.jei.JEI.hide("
+            } else if format <= 8 {
+                "JEI.hideIngredient"
+            } else {
+                "Jei.hideIngredient"
+            }));
+            let pack = root.join("resourcepacks/modklin_lang");
+            let meta: Value = serde_json::from_slice(&fs::read(pack.join("pack.mcmeta"))?)?;
+            assert_eq!(meta["pack"]["pack_format"], format);
+            for code in ["en_us", "ru_ru"] {
+                let ext = if format == 3 { "lang" } else { "json" };
+                let s = fs::read_to_string(pack.join(format!("assets/modklin/lang/{code}.{ext}")))?;
+                assert!(s.contains(if code == "ru_ru" {
+                    "Привет"
+                } else {
+                    "gold"
+                }));
+                if format == 3 {
+                    assert!(s.contains('=') && !s.starts_with('\u{feff}'))
+                } else {
+                    serde_json::from_str::<Value>(&s)?;
+                }
+            }
+            for l in [Forge, Fabric] {
+                let js = VersionProfile::new(version, l, Some(KubeJS));
+                if js.legacy_js() {
+                    let out = doc.generate(js, &c).unwrap();
+                    assert!(
+                        out.tips.contains("onEvent('item.tooltip'")
+                            && out.tips.contains("Text.translate(")
+                    );
+                    assert_eq!(out.viewer.contains("onEvent('jei.information'"), l == Forge);
+                    assert_eq!(
+                        out.viewer.contains("onEvent('rei.hide.items'"),
+                        format == 8 || l == Fabric
+                    );
+                    assert_eq!(out.viewer.contains("[Text.translate("), format == 8);
+                }
+            }
+        }
         Ok(())
     }
 }
