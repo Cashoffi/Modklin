@@ -1793,6 +1793,61 @@ mod tests {
     }
 
     #[test]
+    fn bridge_station_visibility_requires_complete_categories() {
+        use serde_json::json;
+        let row = |ty: &str, populated: bool| {
+            let mut raw = json!({"type":ty});
+            if populated {
+                raw["ingredients"] = json!([{"item":"demo:ore"}]);
+                raw["result"] = json!({"id":"demo:dust"});
+            }
+            json!({"id":ty,"source":"recipe_manager","recipe_type":ty,"raw_json":raw,"slots":[],"outputs":[]})
+        };
+        let recipes = json!([
+            row("map_atlases:adding_atlas", false),
+            row("farmersdelight:dough", false),
+            row("demo:unmapped", true),
+            row("create:milling", true),
+            row("minecraft:crafting_shaped", true),
+        ]);
+        let categories = json!([
+            {"id":"create:milling","width":177,"height":53},
+            {"id":"minecraft:crafting","width":118,"height":54,"recipe_types":["minecraft:crafting_shaped"]},
+            {"id":"farmersdelight:dough","width":118,"height":54}
+        ]);
+        for status in ["partial", "error", "ok"] {
+            let data = crate::bridge_v1::Snapshot {
+                manifest: json!({"mods":[],"capabilities":{"categories":{"status":status}}}),
+                sections: [
+                    ("recipes", recipes.clone()),
+                    ("categories", categories.clone()),
+                ]
+                .into(),
+            }
+            .dump(std::path::Path::new("."))
+            .unwrap();
+            let mut b = Browser {
+                data: Some(Arc::new(data)),
+                ..Default::default()
+            };
+            b.filter(None);
+            if status == "ok" {
+                let ids: Vec<_> = b
+                    .pages
+                    .iter()
+                    .map(|(i, _)| b.data.as_ref().unwrap().categories[*i].id.as_str())
+                    .collect();
+                assert_eq!(ids, ["create:milling", "minecraft:crafting_shaped"]);
+            } else {
+                assert_eq!(b.pages.len(), 5);
+            }
+            b.show_readonly = true;
+            b.apply_status_filter(&[], None);
+            assert_eq!(b.pages.len(), 5);
+        }
+    }
+
+    #[test]
     fn assembly_weights_include_hidden_results() {
         use serde_json::json;
         let raw = json!({"type":"create:sequenced_assembly","results":[

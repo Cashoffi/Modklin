@@ -498,6 +498,7 @@ impl Snapshot {
                 layouts.entry(ty).or_insert((category, layout.clone()));
             }
         }
+        let complete_categories = self.manifest["capabilities"]["categories"]["status"] == "ok";
         for row in self.rows("recipes") {
             let Some(id) = row["id"].as_str() else {
                 notes.push(row.to_string());
@@ -683,7 +684,14 @@ impl Snapshot {
                     ir.recipe_type.as_str(),
                     "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
                 );
+            // An incomplete viewer snapshot cannot establish that a station is missing.
+            let view_only = complete_categories
+                && (layout.is_none()
+                    || !r.slots.iter().any(|slot| {
+                        matches!(slot.role.as_str(), "input" | "output") && !slot.entries.is_empty()
+                    }));
             r.source = if (forge_craft || row["source"] == "recipe_manager")
+                && !view_only
                 && ir.recipe_type != "minecraft:crafting_special"
                 && row["id_origin"] != "synthetic"
                 && r.raw_json_error.is_none()
