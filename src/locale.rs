@@ -23,6 +23,8 @@ pub struct ViewerText {
     pub warn: &'static str,
     pub index: &'static str,
     pub invalid: [&'static str; 3],
+    pub fluid_dump: &'static str,
+    pub no_lines: &'static str,
     pub legacy: &'static str,
     pub empty: &'static str,
     pub conflict: &'static str,
@@ -60,10 +62,12 @@ impl Text {
                 warn: "Индекс 0 — название предмета.",
                 index: "+ Индекс",
                 invalid: [
-                    "Проверьте режим и цель. Для фильтров жидкостей 1.20.1 нужен дамп.",
+                    "Проверьте режим и цель.",
                     "Проверьте цели и строки. В 1.20.1 нужен заголовок.",
                     "Нужны непустые цели и строки или действие удаления.",
                 ],
+                fluid_dump: "Для фильтров жидкостей 1.20.1 нужен дамп.",
+                no_lines: "Добавьте строку и введите текст для предпросмотра.",
                 legacy: "Для EMI 1.20.1 фильтры раскрываются по доступным данным реестра и дампа.",
                 empty: "Добавьте правило или выберите его слева.",
                 conflict: "Файл занят другим скриптом или ключ перевода уже существует.",
@@ -94,10 +98,12 @@ impl Text {
                 warn: "Index 0 is the item name.",
                 index: "+ Index",
                 invalid: [
-                    "Check mode and target. Fluid filters on 1.20.1 require a dump.",
+                    "Check mode and target.",
                     "Check targets and lines. 1.20.1 requires a title.",
                     "Provide valid targets and lines or a removal action.",
                 ],
+                fluid_dump: "Fluid filters on 1.20.1 require a dump.",
+                no_lines: "Add a line and enter text to preview it.",
                 legacy: "EMI 1.20.1 filters use the available registry and dump entries.",
                 empty: "Add a rule or select one on the left.",
                 conflict: "An existing script or translation key conflicts with this export.",
@@ -3975,6 +3981,16 @@ impl Text {
                 "Evidence is inconclusive.",
                 "Review the first error and the Caused by chain in the full log.",
             ),
+        }
+    }
+}
+
+impl Text {
+    pub fn pack_language(&self) -> [&'static str; 3] {
+        if self.russian {
+            ["Язык текстов:", "Без перевода:", "Добавить"]
+        } else {
+            ["Text language:", "Untranslated:", "Add"]
         }
     }
 }

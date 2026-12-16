@@ -357,6 +357,14 @@ impl StageView {
         }
         view.browser.poll(ui.ctx());
         let dump = view.browser.data.clone();
+        let Some(lang) = view.pack_language.show(ui, t, &self.root, |code| {
+            self.doc
+                .texts()
+                .filter(|(_, _, v)| !v.has_locale(code))
+                .count()
+        }) else {
+            return ui.button(t.recipe_tools).clicked();
+        };
         let js = generate_astages_script(&self.doc);
         let mut back = false;
         ui.horizontal_wrapped(|ui| {
@@ -369,7 +377,7 @@ impl StageView {
                 self.buttons[2] = Some(preview.rect);
             }
             let _ = preview;
-            if self.saved != self.doc {
+            if self.saved != self.doc || view.pack_language.dirty {
                 ui.colored_label(Color32::LIGHT_YELLOW, t.config_unsaved);
                 self.just_saved = false
             } else if self.just_saved {
@@ -379,9 +387,10 @@ impl StageView {
                 .add_enabled(writable && js.is_ok(), primary(l.save))
                 .clicked()
             {
-                match self.doc.save(&self.root) {
+                match self.doc.save_with(&self.root, &lang) {
                     Ok(()) => {
                         self.saved = self.doc.clone();
+                        view.pack_language.dirty = false;
                         self.just_saved = true;
                         self.error.clear()
                     }
@@ -520,7 +529,7 @@ impl StageView {
                             files,
                         )
                     }
-                    options(ui, l, r);
+                    options(ui, l, r, &lang);
                 });
                 if ui.button(l.remove).clicked() {
                     self.doc.stages[self.stage].restrictions.remove(self.rule);
@@ -749,7 +758,7 @@ fn catalog(
             }
         });
 }
-fn options(ui: &mut Ui, l: &L, r: &mut StageRestriction) {
+fn options(ui: &mut Ui, l: &L, r: &mut StageRestriction, lang: &crate::pack_lang::Settings) {
     let kind = r.kind;
     if matches!(kind, Tag | Mod | ModRecipe) {
         list(
@@ -773,7 +782,8 @@ fn options(ui: &mut Ui, l: &L, r: &mut StageRestriction) {
     let mut message = |ui: &mut Ui, i: usize| {
         let value = &mut *messages[i].1;
         let mut s = value.clone().unwrap_or_default();
-        field(ui, &mut s, l.msg[i]);
+        ui.label(l.msg[i]);
+        lang.edit(ui, &mut s, false);
         *value = (!s.is_empty()).then_some(s);
     };
     if kind.item_like() {
@@ -893,7 +903,7 @@ fn astages_editor_and_preview() {
             };
             let screen = Rect::from_min_size(Pos2::ZERO, size);
             let mut frame = |editor: &mut StageView, events| {
-                let _ = ctx.run(
+                let output = ctx.run(
                     RawInput {
                         screen_rect: Some(screen),
                         events,
@@ -921,6 +931,7 @@ fn astages_editor_and_preview() {
                         });
                     },
                 );
+                assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,Shape::Text(x) if x.galley.text()==lang.text().pack_language()[0])));
             };
             for i in 0..3 {
                 frame(&mut editor, vec![]);

@@ -55,6 +55,7 @@ pub struct Availability {
 
 pub struct RecipeView {
     browser: browser::Browser,
+    pack_language: crate::pack_lang::Panel,
     profile: VersionProfile,
     automatic: Backend,
     manual_backend: Option<Backend>,
@@ -90,6 +91,7 @@ impl Default for RecipeView {
     fn default() -> Self {
         Self {
             browser: Default::default(),
+            pack_language: Default::default(),
             profile: Default::default(),
             automatic: Default::default(),
             manual_backend: None,

@@ -18,6 +18,8 @@ pub struct ViewerView {
     loading: Option<Receiver<Loaded>>,
     failed: bool,
     error: String,
+    query: String,
+    tag_mode: bool,
     doc: Document,
     saved: Document,
     catalog: Catalog,
@@ -77,7 +79,7 @@ impl ViewerView {
         let l = t.viewer();
         let common = t.stages();
         let mut back = false;
-        let dirty = self.doc != self.saved;
+        let dirty = self.doc != self.saved || view.pack_language.dirty;
         if dirty {
             self.done = false
         }
@@ -111,6 +113,27 @@ impl ViewerView {
             self.indexed = true;
         }
         view.poll(ui.ctx());
+        let Some(lang) = view.pack_language.show(ui, t, &assets.game, |code| {
+            self.doc
+                .info
+                .iter()
+                .flat_map(|r| {
+                    r.lines
+                        .iter()
+                        .map(|l| &l.text)
+                        .chain((!r.title.is_empty()).then_some(&r.title))
+                })
+                .chain(
+                    self.doc
+                        .tooltips
+                        .iter()
+                        .flat_map(|r| r.lines.iter().map(|l| &l.text)),
+                )
+                .filter(|v| !v.has_locale(code))
+                .count()
+        }) else {
+            return back;
+        };
         let result = self.doc.generate(view.profile, &self.catalog);
         ui.horizontal_wrapped(|ui| {
             for (i, label) in l.tabs.iter().enumerate() {
@@ -123,9 +146,13 @@ impl ViewerView {
                 )
                 .clicked()
             {
-                match self.doc.save(&assets.game, view.profile, &self.catalog) {
+                match self
+                    .doc
+                    .save_with(&lang, &assets.game, view.profile, &self.catalog)
+                {
                     Ok(()) => {
                         self.saved = self.doc.clone();
+                        view.pack_language.dirty = false;
                         self.done = true;
                         self.error.clear()
                     }
@@ -148,7 +175,10 @@ impl ViewerView {
                 format!("{} · {} — {}", l.tabs[*section], i + 1, l.invalid[*section]),
             );
         }
-        if view.profile.kube == Some(6) {
+        if self.doc.needs_fluid_dump(view.profile, &self.catalog) {
+            ui.colored_label(Color32::GOLD, l.fluid_dump);
+        }
+        if view.profile.version == crate::mc_version_profile::McVersion(1, 20, 1) {
             ui.weak(l.legacy);
         }
         ui.separator();
@@ -178,10 +208,10 @@ impl ViewerView {
         let doc = &mut self.doc;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                vec2(255., ui.available_height()),
+                vec2(248., ui.available_height()),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ui.set_width(255.);
+                    ui.set_width(248.);
                     if ui.button(l.add).clicked() {
                         *selected = match tab {
                             0 => {
@@ -226,7 +256,7 @@ impl ViewerView {
                                     if r.title.is_empty() {
                                         r.targets.join(", ")
                                     } else {
-                                        r.title.clone()
+                                        lang.display(&r.title).to_owned()
                                     },
                                 )
                             }),
@@ -254,6 +284,8 @@ impl ViewerView {
                                     assets,
                                     registry,
                                     files,
+                                    query: &mut self.query,
+                                    tag_mode: &mut self.tag_mode,
                                     c: &self.catalog,
                                 };
                                 match tab {
@@ -302,8 +334,8 @@ impl ViewerView {
                                         choose(ui, &mut r.kind, &Kind::ALL[..2], &l.kinds);
                                         picker.targets(ui, &l, r.kind, &mut r.targets);
                                         ui.label(l.head);
-                                        ui.text_edit_singleline(&mut r.title);
-                                        lines(ui, &l, &mut r.lines);
+                                        lang.edit(ui, &mut r.title, false);
+                                        lines(ui, &lang, &l, &mut r.lines);
                                     }
                                     2 if *selected < doc.tooltips.len() => {
                                         let r = &mut doc.tooltips[*selected];
@@ -315,7 +347,7 @@ impl ViewerView {
                                                 l.invert[r.modifier as usize - 1],
                                             );
                                         }
-                                        lines(ui, &l, &mut r.lines);
+                                        lines(ui, &lang, &l, &mut r.lines);
                                         ui.collapsing(l.remove, |ui| {
                                             ui.colored_label(Color32::GOLD, l.warn);
                                             ui.checkbox(&mut r.clear_existing, l.clear);
@@ -366,7 +398,15 @@ fn list<T>(
         let (enabled, title) = row(r);
         ui.horizontal(|ui| {
             ui.checkbox(enabled, "");
-            if ui.small_button(l.del).clicked() {
+            let response = ui
+                .add_sized([22., 22.], Button::new(""))
+                .on_hover_text(l.del);
+            crate::design::paint_trash(
+                ui.painter(),
+                response.rect.shrink(3.),
+                ui.visuals().text_color(),
+            );
+            if response.clicked() {
                 del = Some(i)
             }
             if ui
@@ -391,6 +431,8 @@ struct Picker<'a> {
     assets: &'a Source,
     registry: Option<&'a Registry>,
     files: &'a [ProjectFile],
+    query: &'a mut String,
+    tag_mode: &'a mut bool,
     c: &'a Catalog,
 }
 impl Picker<'_> {
@@ -428,11 +470,16 @@ impl Picker<'_> {
                         .collect(),
                 );
             }
+            if !tags && kind == Kind::Item {
+                return;
+            }
+            ui.add(TextEdit::singleline(self.query).hint_text(self.t.stages().search));
             let mut choices: Vec<_> = match (kind, tags) {
                 (Kind::Fluid, true) => self.c.fluid_tags.keys().collect(),
                 (Kind::Fluid, false) => self.c.fluids.iter().collect(),
                 _ => self.c.tags.keys().collect(),
             };
+            choices.retain(|v| v.contains(self.query.as_str()));
             choices.sort();
             ScrollArea::vertical()
                 .max_height(145.)
@@ -468,7 +515,13 @@ impl Picker<'_> {
         if ui.small_button(l.more).clicked() {
             targets.push(String::new())
         }
-        if let Some(id) = self.show(ui, l, kind, false)
+        if kind == Kind::Item {
+            ui.horizontal(|ui| {
+                ui.selectable_value(self.tag_mode, false, l.kinds[0]);
+                ui.selectable_value(self.tag_mode, true, l.modes[1]);
+            });
+        }
+        if let Some(id) = self.show(ui, l, kind, kind == Kind::Item && *self.tag_mode)
             && !targets.contains(&id)
         {
             if let Some(empty) = targets.iter_mut().find(|x| x.is_empty()) {
@@ -486,15 +539,11 @@ fn color(c: McTextColor) -> Color32 {
     ][c as usize] as u32;
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
-fn lines(ui: &mut Ui, l: &L, rows: &mut Vec<TooltipLine>) {
+fn lines(ui: &mut Ui, lang: &crate::pack_lang::Settings, l: &L, rows: &mut Vec<TooltipLine>) {
     ui.separator();
     let mut del = None;
     for (i, line) in rows.iter_mut().enumerate() {
-        ui.add(
-            TextEdit::multiline(&mut line.text)
-                .desired_rows(1)
-                .desired_width(f32::INFINITY),
-        );
+        lang.edit(ui, &mut line.text, true);
         ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt(("color", i))
                 .selected_text(RichText::new(line.color.method()).color(color(line.color)))
@@ -527,8 +576,11 @@ fn lines(ui: &mut Ui, l: &L, rows: &mut Vec<TooltipLine>) {
         .inner_margin(10)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            for line in rows {
-                let mut s = RichText::new(&line.text).color(color(line.color));
+            if rows.iter().all(|l| l.text.is_empty()) {
+                ui.weak(l.no_lines);
+            }
+            for line in rows.iter().filter(|l| !l.text.is_empty()) {
+                let mut s = RichText::new(lang.display(&line.text)).color(color(line.color));
                 if line.bold {
                     s = s.strong()
                 }
@@ -623,13 +675,17 @@ fn viewer_tabs_and_creation() {
                 click(&mut editor, l.add);
                 match i {
                     0 => editor.doc.hide[0].target = "minecraft:dirt".into(),
-                    1 => editor.doc.info[0].targets[0] = "minecraft:dirt".into(),
+                    1 => {
+                        editor.doc.info[0].targets[0] = "minecraft:dirt".into();
+                        editor.doc.info[0].lines[0].text = "Info".into();
+                    }
                     _ => {
                         editor.doc.tooltips[0].targets[0] = "minecraft:dirt".into();
                         editor.doc.tooltips[0].lines[0].text = "Test".into();
                     }
                 }
             }
+            click(&mut editor, "en_us");
             click(&mut editor, l.tabs[3]);
             assert_eq!(editor.tab, 3);
             click(&mut editor, "modklin-tooltips.js");
@@ -638,6 +694,12 @@ fn viewer_tabs_and_creation() {
             assert!(!editor.tips);
             click(&mut editor, t.stages().save);
             assert_eq!(Document::load(tmp.path()).unwrap(), editor.doc);
+            assert_eq!(
+                crate::pack_lang::Settings::load(tmp.path())
+                    .unwrap()
+                    .active_locale,
+                "en_us"
+            );
         }
     }
 }

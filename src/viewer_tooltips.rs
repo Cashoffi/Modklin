@@ -1,6 +1,7 @@
+use crate::pack_lang::{self, Entries, LocalizedText, Settings};
 use crate::{
-    loot_rules::write_file,
     mc_version_profile::{ModLoader, VersionProfile},
+    pack_lang::{fingerprint, read},
     recipe_dump::{Tags, parse},
     recipes::valid_id,
 };
@@ -8,13 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    io,
     path::Path,
 };
 pub const CONFIG: &str = ".modklin/viewer_tooltips.json";
 const VIEWER: &str = "kubejs/client_scripts/modklin-viewer.js";
 pub const TIPS: &str = "kubejs/client_scripts/modklin-tooltips.js";
 const INDEX: &str = "kubejs/assets/emi/index/stacks/modklin_viewer.json";
+#[cfg(test)]
 const LANG: &str = "kubejs/assets/modklin/lang/en_us.json";
 const PREFIX: &str = "modklin.viewer.info.";
 fn page(i: usize) -> String {
@@ -86,7 +88,7 @@ impl McTextColor {
 }
 #[derive(Default, Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct TooltipLine {
-    pub text: String,
+    pub text: LocalizedText,
     pub color: McTextColor,
     pub bold: bool,
     pub italic: bool,
@@ -104,7 +106,7 @@ pub struct HideEntryRule {
 pub struct InfoPageRule {
     pub kind: Kind,
     pub targets: Vec<String>,
-    pub title: String,
+    pub title: LocalizedText,
     pub lines: Vec<TooltipLine>,
     pub enabled: bool,
 }
@@ -247,14 +249,28 @@ fn target(s: &str) -> String {
         quote(s)
     }
 }
-fn components(lines: &[TooltipLine]) -> Vec<String> {
+fn info_key(i: usize) -> String {
+    format!("{PREFIX}{}", i + 1)
+}
+fn tip_key(i: usize) -> String {
+    format!("modklin.tooltip.{}", i + 1)
+}
+fn keyed<'a>(
+    base: &'a str,
+    lines: &'a [TooltipLine],
+) -> impl Iterator<Item = (String, &'a TooltipLine)> {
     lines
         .iter()
-        .map(|l| {
+        .enumerate()
+        .filter(|(_, l)| !l.text.is_empty())
+        .map(move |(i, l)| (format!("{base}.line.{}", i + 1), l))
+}
+fn components(base: &str, lines: &[TooltipLine]) -> Vec<String> {
+    keyed(base, lines)
+        .map(|(key, l)| {
             format!(
-                "Text.{}(Text.literal({})){}{}",
+                "Text.translatable('{key}').{}(){}{}",
                 l.color.method(),
-                quote(&l.text),
                 if l.bold { ".bold()" } else { "" },
                 if l.italic { ".italic()" } else { "" }
             )
@@ -281,18 +297,38 @@ pub struct Scripts {
     pub tips: String,
     pub removed: BTreeSet<String>,
     pub pages: Vec<Value>,
-    pub lang: BTreeMap<String, String>,
 }
 #[derive(Debug, PartialEq)]
 pub struct Invalid(pub usize, pub usize);
 impl Document {
     pub fn load(game: &Path) -> Result<Self, String> {
-        let path = game.join(CONFIG);
-        if path.try_exists().map_err(|e| e.to_string())? {
-            parse(&path, &mut (16 * 1024 * 1024))
-        } else {
-            Ok(Self::default())
+        pack_lang::decode(game, CONFIG).map_err(|e| e.to_string())
+    }
+    pub fn entries(&self) -> Entries {
+        let mut out = Entries::new();
+        for (i, r) in self.info.iter().enumerate().filter(|(_, r)| r.enabled) {
+            let base = info_key(i);
+            if !r.title.is_empty() {
+                out.insert(format!("{base}.title"), r.title.clone());
+            }
+            out.extend(keyed(&base, &r.lines).map(|(k, l)| (k, l.text.clone())));
         }
+        for (i, r) in self.tooltips.iter().enumerate().filter(|(_, r)| r.enabled) {
+            out.extend(keyed(&tip_key(i), &r.lines).map(|(k, l)| (k, l.text.clone())));
+        }
+        out
+    }
+    pub fn needs_fluid_dump(&self, p: VersionProfile, c: &Catalog) -> bool {
+        p.version == crate::mc_version_profile::McVersion(1, 20, 1)
+            && self.hide.iter().any(|r| {
+                r.enabled
+                    && r.kind == Kind::Fluid
+                    && match r.target_mode {
+                        Mode::Id => false,
+                        Mode::Tag => c.fluid_tags.is_empty(),
+                        _ => c.fluids.is_empty(),
+                    }
+            })
     }
     pub fn generate(&self, p: VersionProfile, c: &Catalog) -> Result<Scripts, Invalid> {
         let legacy = p.kube == Some(6);
@@ -359,8 +395,8 @@ impl Document {
         for (i, r) in self.info.iter().enumerate().filter(|(_, r)| r.enabled) {
             if r.kind == Kind::Category
                 || r.targets.is_empty()
-                || r.lines.is_empty()
-                || legacy && r.title.trim().is_empty()
+                || r.lines.iter().all(|l| l.text.is_empty())
+                || legacy && r.title.is_empty()
                 || r.targets.iter().any(|s| {
                     !valid_id(s)
                         && !(r.kind == Kind::Item && s.strip_prefix('#').is_some_and(valid_id))
@@ -369,7 +405,13 @@ impl Document {
                 return Err(Invalid(1, i));
             }
             let k = r.kind.name();
-            let text = components(&r.lines).join(", ");
+            let base = info_key(i);
+            let title = format!("Text.translatable('{base}.title')");
+            let mut parts = components(&base, &r.lines);
+            if !legacy && !r.title.is_empty() {
+                parts.insert(0, title.clone())
+            }
+            let text = parts.join(", ");
             let mut stacks = BTreeSet::new();
             for s in &r.targets {
                 let arg = quote(s);
@@ -384,7 +426,7 @@ impl Document {
                     );
                     rei += &format!(
                         "REIEvents.information(event => {{ event.{method}({arg}, {}, [{text}]) }})\n",
-                        quote(&r.title)
+                        title
                     );
                     if s.starts_with('#') {
                         if let Some(ids) = c.tags.get(s) {
@@ -400,17 +442,11 @@ impl Document {
                 }
             }
             if !stacks.is_empty() {
-                let key = format!("{PREFIX}{}", out.pages.len());
+                let keys = std::iter::once(format!("{base}.title"))
+                    .chain(keyed(&base, &r.lines).map(|(k, _)| k))
+                    .collect::<Vec<_>>();
                 out.pages
-                    .push(json!({"type":"emi:info","stacks":stacks,"text":key}));
-                out.lang.insert(
-                    key,
-                    r.lines
-                        .iter()
-                        .map(|l| l.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
+                    .push(json!({"type":"emi:info","stacks":stacks,"text":keys}));
             }
         }
         out.viewer = wrap(if legacy {
@@ -426,12 +462,14 @@ impl Document {
         for (i, r) in self.tooltips.iter().enumerate().filter(|(_, r)| r.enabled) {
             if r.targets.is_empty()
                 || r.targets.iter().any(|id| mode(id).is_none())
-                || r.lines.is_empty() && !r.clear_existing && r.remove_lines.is_empty()
+                || r.lines.iter().all(|l| l.text.is_empty())
+                    && !r.clear_existing
+                    && r.remove_lines.is_empty()
                 || r.remove_lines.iter().any(|i| *i > i32::MAX as usize)
             {
                 return Err(Invalid(2, i));
             }
-            let lines = components(&r.lines);
+            let lines = components(&tip_key(i), &r.lines);
             let text = lines.join(", ");
             let key = ["", "shift", "alt", "ctrl"][r.modifier as usize];
             let req = if key.is_empty() {
@@ -496,28 +534,26 @@ impl Document {
     }
 }
 
-fn read(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    let Some(path) = crate::tooltips::existing_safe_path(root, name)? else {
-        return Ok(None);
-    };
-    if path.metadata()?.len() > 16 * 1024 * 1024 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    fs::read(path).map(Some)
-}
-// Stable FNV-1a checksums detect manual edits between exports.
-fn fingerprint(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    })
-}
 #[derive(Default, Deserialize, Serialize)]
 struct Generated {
     files: BTreeMap<String, u64>,
+    #[serde(default)]
     translations: BTreeMap<String, u64>,
+    #[serde(default)]
+    pages: usize,
 }
 impl Document {
+    #[cfg(test)]
     pub fn save(&self, game: &Path, p: VersionProfile, c: &Catalog) -> io::Result<()> {
+        self.save_with(&Settings::load(game)?, game, p, c)
+    }
+    pub fn save_with(
+        &self,
+        settings: &Settings,
+        game: &Path,
+        p: VersionProfile,
+        c: &Catalog,
+    ) -> io::Result<()> {
         let out = self
             .generate(p, c)
             .map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -559,7 +595,11 @@ impl Document {
                 },
             );
         }
-        for i in 0..previous.translations.len().max(out.pages.len()) {
+        for i in 0..previous
+            .pages
+            .max(previous.translations.len())
+            .max(out.pages.len())
+        {
             files.insert(
                 page(i),
                 out.pages
@@ -569,47 +609,11 @@ impl Document {
                     .unwrap_or_default(),
             );
         }
-        if !out.lang.is_empty() || !previous.translations.is_empty() {
-            let raw = read(game, LANG)?;
-            let mut lang: BTreeMap<String, Value> = raw
-                .as_deref()
-                .map(serde_json::from_slice)
-                .transpose()?
-                .unwrap_or_default();
-            let before = lang.clone();
-            for (key, hash) in previous.translations {
-                if key.starts_with(PREFIX)
-                    && lang
-                        .get(&key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| fingerprint(s.as_bytes()) == hash)
-                {
-                    lang.remove(&key);
-                }
-            }
-            for (key, v) in out.lang {
-                generated
-                    .translations
-                    .insert(key.clone(), fingerprint(v.as_bytes()));
-                if lang.insert(key, Value::String(v)).is_some() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-            }
-            if lang != before {
-                files.insert(
-                    LANG.into(),
-                    if lang.is_empty() {
-                        vec![]
-                    } else {
-                        serde_json::to_vec_pretty(&lang)?
-                    },
-                );
-            }
-        }
+        generated.pages = out.pages.len();
         let mut changes = vec![];
         for (name, bytes) in files {
             let prior = read(game, &name)?;
-            if name != LANG && name != crate::tooltips::SCRIPT_REL {
+            if name != crate::tooltips::SCRIPT_REL {
                 if let Some(raw) = &prior
                     && !(migrating && name == TIPS)
                     && previous.files.get(&name) != Some(&fingerprint(raw))
@@ -635,30 +639,31 @@ impl Document {
             return Err(io::ErrorKind::InvalidData.into());
         }
         changes.push((game.join(CONFIG), data, old));
-        for (i, (path, data, _)) in changes.iter().enumerate() {
-            let result = if data.is_empty() {
-                fs::remove_file(path)
-            } else {
-                write_file(path, data)
-            };
-            if let Err(e) = result {
-                for (path, _, prior) in changes[..i].iter().rev() {
-                    if let Some(bytes) = prior {
-                        write_file(path, bytes)?
-                    } else {
-                        fs::remove_file(path)?
-                    }
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
+        pack_lang::sync_modklin_lang_files(
+            game,
+            settings,
+            pack_lang::Export {
+                viewer: Some(self.entries()),
+                changes,
+                legacy_en: previous
+                    .translations
+                    .into_iter()
+                    .filter(|(k, _)| {
+                        k.strip_prefix(PREFIX)
+                            .is_some_and(|suffix| suffix.parse::<usize>().is_ok())
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loot_rules::write_file;
+    use std::fs;
     fn sample() -> Document {
         let line = TooltipLine {
             text: "It's \\ gold".into(),
@@ -720,10 +725,12 @@ mod tests {
                 assert!(s.viewer.contains(fragment), "{fragment}")
             }
             assert!(!s.viewer.contains("hideItems"));
+            assert!(s.viewer.contains("[Text.translatable('modklin.viewer.info.1.title'), Text.translatable('modklin.viewer.info.1.line.1').gold()]"));
             assert!(
                 s.tips.contains("ItemEvents.modifyTooltips")
-                    && s.tips
-                        .contains(r"{ shift: true }, [Text.gold(Text.literal('It\'s \\ gold'))]")
+                    && s.tips.contains(
+                        "{ shift: true }, [Text.translatable('modklin.tooltip.1.line.1').gold()]"
+                    )
             );
         }
         let t = &mut d.tooltips[0];
@@ -769,7 +776,7 @@ mod tests {
             "Fluid.of('minecraft:water')",
             "REIEvents.hide('minecraft:item'",
             "REIEvents.hide('minecraft:fluid'",
-            "event.addItem('minecraft:dirt', 'About',",
+            "event.addItem('minecraft:dirt', Text.translatable('modklin.viewer.info.1.title'),",
         ] {
             assert!(s.viewer.contains(f), "{f}")
         }
@@ -785,7 +792,13 @@ mod tests {
         d.save(root, p, &c)?;
         assert_eq!(Document::load(root).unwrap(), d);
         assert!(fs::read_to_string(root.join(INDEX))?.contains("fluid:minecraft:water"));
-        assert!(fs::read_to_string(root.join(page(0)))?.contains("emi:info"));
+        assert_eq!(
+            s.pages[0]["text"],
+            json!([
+                "modklin.viewer.info.1.title",
+                "modklin.viewer.info.1.line.1"
+            ])
+        );
         assert!(fs::read_to_string(root.join(LANG))?.contains(PREFIX));
         Document::default().save(root, p, &c)?;
         for name in [VIEWER, TIPS, INDEX, &page(0)] {
@@ -821,6 +834,13 @@ mod tests {
                 .contains("event.remove('/^demo:.*$/')")
         );
         let p = VersionProfile::detect(Some("1.20.1"), Some("Forge"));
+        assert!(d.needs_fluid_dump(p, &Catalog::default()));
+        assert!(!d.needs_fluid_dump(p, &catalog));
+        assert!(!d.needs_fluid_dump(
+            VersionProfile::detect(Some("1.21.1"), None),
+            &Catalog::default()
+        ));
+        assert!(!sample().needs_fluid_dump(p, &Catalog::default()));
         let js = d.generate(p, &catalog).unwrap();
         assert!(js.removed.contains("fluid:demo:water") && js.removed.contains("fluid:demo:oil"));
         d.save(game, p, &catalog)?;

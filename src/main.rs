@@ -40,6 +40,7 @@ mod mc_icon_cache;
 mod mc_model_renderer;
 mod mc_version_profile;
 mod neoforge;
+mod pack_lang;
 mod patchouli;
 mod patchouli_view;
 mod prism;
