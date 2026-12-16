@@ -56,6 +56,62 @@ pub struct Registries {
 }
 
 pub fn load(game: &Path) -> Result<Option<Registries>, String> {
+    let root = game.join(".modklin/dump");
+    if root.join("manifest.json").is_file() {
+        let s = crate::bridge_v1::load(&root)?;
+        let mut r = Registries {
+            source: if s.manifest["side"] == "client" {
+                RegistrySource::ClientOnly
+            } else {
+                RegistrySource::IntegratedServer
+            },
+            entities: vec![],
+            biomes: vec![],
+            dimensions: vec![],
+            structures: vec![],
+            placed_features: vec![],
+            loot_tables: vec![],
+            advancements: vec![],
+            mob_effects: vec![],
+            enchantments: vec![],
+            entity_tags: s.tags("entity_type").into_iter().collect(),
+            biome_tags: s.tags("biome").into_iter().collect(),
+        };
+        for entry in s.rows("registries") {
+            let Some(key) = entry["id"].as_str() else {
+                continue;
+            };
+            let id = key.to_owned();
+            let name = s
+                .sections
+                .get("names")
+                .and_then(|n| n[key].as_str())
+                .or_else(|| entry["name"].as_str())
+                .unwrap_or(key)
+                .to_owned();
+            match entry["kind"].as_str() {
+                Some("entity_type") => r.entities.push(Entity {
+                    id,
+                    name,
+                    category: entry["category"].as_str().unwrap_or_default().into(),
+                }),
+                Some("biome") => r.biomes.push(Named { id, name }),
+                Some("dimension") => r.dimensions.push(id),
+                Some("structure") => r.structures.push(id),
+                Some("placed_feature") => r.placed_features.push(id),
+                _ => {}
+            }
+        }
+        for t in s.rows("loot_tables") {
+            if let Some(id) = t["id"].as_str() {
+                r.loot_tables.push(Table {
+                    id: id.to_owned(),
+                    kind: serde_json::from_value(t["kind"].clone()).unwrap_or(LootKind::Other),
+                })
+            }
+        }
+        return Ok(Some(r));
+    }
     let path = game.join(".modklin/dump/registries.json");
     if !path
         .try_exists()

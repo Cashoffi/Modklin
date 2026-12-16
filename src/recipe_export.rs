@@ -115,32 +115,20 @@ pub enum RecipeExportBackend {
     KubeJsV6,
     KubeJsLegacy,
     CraftTweaker,
+    DatapackOnly,
 }
 use RecipeExportBackend::*;
 impl RecipeExportBackend {
-    pub fn detect_dump(
-        p: VersionProfile,
-        dump: Option<&crate::recipe_dump::Dump>,
-        fallback: Self,
-    ) -> Self {
-        let Some(d) = dump.filter(|d| d.schema_version == 2 && !d.mods.is_empty()) else {
-            return fallback;
-        };
-        Self::detect(
-            p,
-            d.mod_version("kubejs").is_some(),
-            d.mod_version("crafttweaker").is_some(),
-        )
-    }
     pub fn detect(p: VersionProfile, kube: bool, ct: bool) -> Self {
-        if !kube && ct {
+        if !kube && ct && p.capabilities.supports_crafttweaker {
             return CraftTweaker;
         }
         match p.kube {
             Some(7) => KubeJsV7,
             Some(6) => KubeJsV6,
             Some(5) => KubeJsLegacy,
-            _ => CraftTweaker,
+            _ if p.capabilities.supports_crafttweaker => CraftTweaker,
+            _ => DatapackOnly,
         }
     }
     pub fn name(self) -> &'static str {
@@ -149,6 +137,7 @@ impl RecipeExportBackend {
             KubeJsV6 => "KubeJS 1.19.2–1.20.4",
             KubeJsLegacy => "KubeJS 1.16.5–1.18.2",
             CraftTweaker => "CraftTweaker",
+            DatapackOnly => "DatapackOnly",
         }
     }
     fn wrap(self, body: String) -> String {
@@ -159,10 +148,13 @@ impl RecipeExportBackend {
         }
     }
     pub fn preview(self, d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
+        if self == DatapackOnly {
+            return Err(Error::Unsupported);
+        }
         if self == CraftTweaker {
             return zen(d, p, id);
         }
-        if !p.smithing_template && d.kind == Kind::Smithing {
+        if !p.smithing_has_template && d.kind == Kind::Smithing {
             return Err(Error::Unsupported);
         }
         let fragment = KubeJsCoreExporter(p).export(&vec![RecipePatch::from_draft(d)])?;
@@ -173,6 +165,9 @@ impl RecipeExportBackend {
     }
 
     fn render(self, entries: &[&CustomRecipeEntry], p: VersionProfile) -> Result<String, Error> {
+        if self == DatapackOnly {
+            return Err(Error::Unsupported);
+        }
         if self == CraftTweaker {
             return entries
                 .iter()
@@ -236,6 +231,9 @@ impl RecipeExportBackend {
         affected: &[String],
         p: VersionProfile,
     ) -> io::Result<Option<(String, config_files::Document)>> {
+        if self == DatapackOnly {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let mut files = BTreeMap::<String, Vec<&CustomRecipeEntry>>::new();
         let target = |name: &str| -> io::Result<String> {
             if self == CraftTweaker {
@@ -540,14 +538,26 @@ mod tests {
             ("1.16.5", KubeJsLegacy),
             ("1.18.2", KubeJsLegacy),
             ("1.19.2", KubeJsV6),
-            ("1.20.4", KubeJsV6),
-            ("1.21.1", KubeJsV7),
-            ("1.22", KubeJsV7),
+            ("1.20.1", KubeJsV6),
         ] {
             let p = VersionProfile::detect(Some(v), Some("Forge"));
             assert_eq!(RecipeExportBackend::detect(p, true, true), b);
             assert_eq!(RecipeExportBackend::detect(p, false, true), CraftTweaker);
         }
+        for v in ["1.20.4", "1.22", "26.4"] {
+            assert_eq!(
+                RecipeExportBackend::detect(
+                    VersionProfile::detect(Some(v), Some("Forge")),
+                    true,
+                    true
+                ),
+                DatapackOnly
+            )
+        }
+        assert_eq!(
+            RecipeExportBackend::detect(VersionProfile::default(), true, true),
+            KubeJsV7
+        );
         let p = VersionProfile::detect(Some("1.20.5"), Some("Fabric"));
         assert_eq!(p.paths()[0], ("data", "recipe"));
         assert_eq!(p.loader, crate::mc_version_profile::ModLoader::Fabric);

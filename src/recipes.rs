@@ -580,7 +580,7 @@ impl Draft {
         if profile.format == Format::Ore
             && (!matches!(self.kind, Kind::Shaped | Kind::Shapeless)
                 || self.inputs().iter().flatten().any(|id| id.starts_with('#')))
-            || self.kind == Kind::Smithing && !profile.smithing_template
+            || self.kind == Kind::Smithing && !profile.smithing_has_template
             || self.kind.cooking() && self.count != 1
         {
             return None;

@@ -237,6 +237,12 @@ pub enum DialogAction {
 
 #[derive(Default)]
 pub struct ConfigEditor {
+    profile_edit: Option<(
+        String,
+        crate::mc_version_profile::ModLoader,
+        crate::mc_version_profile::ScriptBackend,
+    )>,
+    profile_error: Option<String>,
     screen: Option<ToolScreen>,
     rules: crate::world_rules_view::WorldRulesView,
     starter_kit: crate::starter_kit_view::StarterKitView,
@@ -1004,6 +1010,150 @@ impl ConfigEditor {
         self.advancements.invalidate();
     }
 
+    fn catalog_open(&self) -> bool {
+        self.screen.is_none()
+            && !self.recipe_visible
+            && !self.tags.open
+            && !self.loot.open
+            && !self.worldgen.open
+            && !self.quests.open
+            && !self.stages.open
+            && !self.unifier.open
+            && !self.startup.open
+            && !self.viewer.open
+    }
+    pub fn profile_settings(&mut self, ui: &mut Ui, t: &Text, project: &mut Project) {
+        use crate::mc_version_profile::*;
+        if !self.catalog_open() || project.snapshot.is_none() {
+            return;
+        }
+        let labels = t.profile_labels();
+        let p = project.profile;
+        let game = project.prism_game.as_ref().unwrap_or(&project.source);
+        let mc = project.minecraft.clone().unwrap_or_default();
+        let heading = format!(
+            "{} · {} · {:?} · {:?}",
+            labels[0], mc, p.loader, p.script_backend
+        );
+        CollapsingHeader::new(heading)
+            .id_salt("project-profile")
+            .show(ui, |ui| {
+                let (v, l, b) = self
+                    .profile_edit
+                    .get_or_insert((mc, p.loader, p.script_backend));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(labels[1]);
+                    ui.add(TextEdit::singleline(v).desired_width(80.));
+                    ui.label(labels[2]);
+                    ComboBox::from_id_salt("loader")
+                        .selected_text(format!("{l:?}"))
+                        .show_ui(ui, |ui| {
+                            for x in [
+                                ModLoader::Forge,
+                                ModLoader::NeoForge,
+                                ModLoader::Fabric,
+                                ModLoader::Unknown,
+                            ] {
+                                ui.selectable_value(l, x, format!("{x:?}"));
+                            }
+                        });
+                    let version = parse_version(v);
+                    let candidate =
+                        VersionProfile::new(version.unwrap_or(McVersion(0, 0, 0)), *l, Some(*b));
+                    let c = candidate.capabilities;
+                    *b = candidate.script_backend;
+                    ui.label(labels[3]);
+                    for (x, enabled) in [
+                        (ScriptBackend::KubeJS, c.supports_kubejs),
+                        (ScriptBackend::CraftTweaker, c.supports_crafttweaker),
+                        (ScriptBackend::DatapackOnly, true),
+                    ] {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.selectable_value(b, x, format!("{x:?}"));
+                        });
+                    }
+                    let next = VersionProfile::new(candidate.version, *l, Some(*b));
+                    if ui
+                        .add_enabled(version.is_some(), Button::new(t.config_save))
+                        .clicked()
+                    {
+                        match crate::project_profile::save(game, v, next) {
+                            Ok(()) => {
+                                project.minecraft = Some(v.clone());
+                                project.loader = Some(format!("{l:?}"));
+                                project.profile = next;
+                                self.profile_error = None;
+                                self.recipe_view.reset_catalog();
+                            }
+                            Err(e) => self.profile_error = Some(e.to_string()),
+                        }
+                    }
+                });
+                let c = VersionProfile::new(
+                    parse_version(v).unwrap_or(McVersion(0, 0, 0)),
+                    *l,
+                    Some(*b),
+                )
+                .capabilities;
+                ui.horizontal_wrapped(|ui| {
+                    for (text, show) in [
+                        (labels[4], c.supports_datapacks),
+                        ("AStages", c.supports_astages),
+                        ("JEI", c.supports_jei),
+                        ("REI", c.supports_rei),
+                        ("JeiTweaker", c.requires_jeitweaker),
+                        ("LootTweaker", c.requires_loottweaker),
+                        (labels[10], c.requires_external_lang_pack),
+                        (t.scripts_disabled(c), *b == ScriptBackend::DatapackOnly),
+                    ] {
+                        if show {
+                            ui.weak(text);
+                        }
+                    }
+                    if let Some(reg) = c.biome_modifier_registry {
+                        ui.weak(reg);
+                    }
+                    if let Some(e) = &self.profile_error {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
+                });
+            });
+    }
+    fn limitation(
+        &self,
+        t: &Text,
+        p: crate::mc_version_profile::VersionProfile,
+    ) -> Option<&'static str> {
+        use crate::mc_version_profile::ScriptBackend::*;
+        let a = t.profile_labels();
+        let c = p.capabilities;
+        if self.stages.open && !c.supports_astages {
+            return Some(a[6]);
+        }
+        if self.worldgen.open {
+            return (!c.supports_biome_modifiers).then_some(a[8]);
+        }
+        if matches!(self.screen, Some(ToolScreen::Trades)) && p.script_backend != KubeJS {
+            return Some(a[7]);
+        }
+        if self.screen.is_some() {
+            return (!c.supports_datapacks && !matches!(self.screen, Some(ToolScreen::Patchouli)))
+                .then_some(t.profile_limit(false));
+        }
+        if self.quests.open || self.catalog_open() {
+            return None;
+        }
+        if p.script_backend == DatapackOnly {
+            return Some(t.scripts_disabled(c));
+        }
+        if !self.recipe_visible && p.script_backend != KubeJS {
+            return Some(a[7]);
+        }
+        if self.loot.open && !c.supports_loot_scripts {
+            return Some(t.profile_limit(true));
+        }
+        None
+    }
     pub fn show_tools(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
         let Some(root) = project
             .prism_game
@@ -1014,6 +1164,11 @@ impl ConfigEditor {
             return;
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
+        let limit = self.limitation(t, project.profile);
+        if let Some(reason) = limit {
+            ui.colored_label(ui.visuals().warn_fg_color, reason);
+        }
+        let writable = writable && limit.is_none();
         if let Some(screen) = self.screen {
             let index = self.registry.index.as_ref();
             let busy = self.busy();
@@ -1032,16 +1187,7 @@ impl ConfigEditor {
             }
             return;
         }
-        if !self.recipe_visible
-            && !self.tags.open
-            && !self.loot.open
-            && !self.worldgen.open
-            && !self.quests.open
-            && !self.stages.open
-            && !self.unifier.open
-            && !self.startup.open
-            && !self.viewer.open
-        {
+        if self.catalog_open() {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
             ScrollArea::vertical()
@@ -1169,14 +1315,8 @@ impl ConfigEditor {
             };
             let installed = |id: &str| crate::recipe_export::installed(&project.files, id);
             let kubejs = installed("kubejs");
-            self.recipe_view.configure(
-                crate::mc_version_profile::VersionProfile::detect(
-                    project.minecraft.as_deref(),
-                    project.loader.as_deref(),
-                ),
-                kubejs,
-                installed("crafttweaker"),
-            );
+            self.recipe_view
+                .configure(project.profile, kubejs, installed("crafttweaker"));
             let mode = recipe_view::Availability {
                 kubejs,
                 writable,
@@ -1300,7 +1440,12 @@ impl ConfigEditor {
                 }
                 return;
             }
-            if self.stages.gate_ui(ui, t, root, writable && !busy) {
+            if self.stages.gate_ui(
+                ui,
+                t,
+                root,
+                writable && !busy && project.profile.capabilities.supports_astages,
+            ) {
                 self.recipe_visible = false;
                 return;
             }
@@ -1402,6 +1547,78 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::{fs, time::Duration};
+    #[test]
+    fn profile_switch_and_banner() -> io::Result<()> {
+        for lang in [Language::Russian, Language::English] {
+            let t = lang.text();
+            for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
+                let tmp = tempfile::tempdir()?;
+                let root = tmp.path();
+                fs::create_dir_all(root.join("minecraft/kubejs"))?;
+                fs::write(root.join("mmc-pack.json"),br#"{"components":[{"uid":"net.minecraft","version":"1.20.1"},{"uid":"net.minecraftforge","version":"47"}]}"#)?;
+                let mut project = crate::project::open(root.into())?;
+                let ctx = Context::default();
+                ctx.style_mut(|s| s.animation_time = 0.);
+                let mut ed = ConfigEditor::default();
+                ed.registry.index = Some(Default::default());
+                let frame = |ed: &mut ConfigEditor, p: &mut Project, events| {
+                    ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().show(ctx, |ui| {
+                                ed.profile_settings(ui, t, p);
+                                if ed.stages.open {
+                                    ed.show_tools(ui, t, p);
+                                }
+                            });
+                        },
+                    )
+                };
+                let locate = |out: FullOutput, label: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(x) if x.galley.text().starts_with(label) => {
+                                Some(x.visual_bounding_rect().center())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{label}"))
+                };
+                frame(&mut ed, &mut project, vec![]);
+                for label in [t.profile_labels()[0], "CraftTweaker", t.config_save] {
+                    let pos = locate(frame(&mut ed, &mut project, vec![]), label);
+                    for pressed in [true, false] {
+                        frame(
+                            &mut ed,
+                            &mut project,
+                            vec![
+                                Event::PointerMoved(pos),
+                                Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                }
+                assert_eq!(
+                    project.profile.script_backend,
+                    crate::mc_version_profile::ScriptBackend::CraftTweaker
+                );
+                ed.stages.open = true;
+                let pos = locate(frame(&mut ed, &mut project, vec![]), t.profile_labels()[6]);
+                assert!(pos.y < 60.);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn tools_catalog_round_trip_with_legacy_scripts() -> io::Result<()> {
         fn find(shape: &Shape, label: &str) -> Option<Rect> {
@@ -1565,7 +1782,7 @@ mod tests {
                 fs::create_dir_all(game.join("mods"))?;
                 let dump = game.join(".modklin/dump");
                 fs::create_dir_all(&dump)?;
-                fs::write(tmp.path().join("mmc-pack.json"), br#"{"components":[]}"#)?;
+                fs::write(tmp.path().join("mmc-pack.json"),br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1"}]}"#)?;
                 fs::write(
                     dump.join("meta.json"),
                     r#"{"mods":[{"id":"industrialupgrade"}]}"#,
@@ -1752,7 +1969,9 @@ mod tests {
                     r#"{"source":"integrated_server","entities":[{"id":"demo:mob","name":"Зомби","category":"monster"}],"entity_tags":{},"biomes":[],"biome_tags":{},"dimensions":[],"structures":[],"placed_features":[],"loot_tables":[{"id":"demo:entities/mob","kind":"entity"}],"advancements":[],"mob_effects":[],"enchantments":[]}"#,
                 )?;
             }
-            fs::write(tmp.path().join("mmc-pack.json"), br#"{"components":[]}"#)?;
+
+            fs::create_dir_all(game.join("kubejs"))?;
+            fs::write(tmp.path().join("mmc-pack.json"),br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"},{"uid":"net.neoforged","version":"21.1"}]}"#)?;
             let project = crate::project::open(tmp.path().into())?;
             let ctx = Context::default();
             ctx.enable_accesskit();

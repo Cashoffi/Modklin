@@ -735,6 +735,7 @@ mod tests {
         Project {
             name: "Test".into(),
             source: Default::default(),
+            profile: Default::default(),
             minecraft: None,
             loader: None,
             files: (0..200)

@@ -3,6 +3,7 @@
 mod advancements;
 mod advancements_view;
 mod astages;
+mod bridge_v1;
 mod bulk;
 mod config_editor;
 mod config_files;
@@ -38,6 +39,7 @@ mod patchouli;
 mod patchouli_view;
 mod prism;
 mod project;
+mod project_profile;
 mod recipe_assets;
 mod recipe_dump;
 mod recipe_export;
@@ -850,7 +852,8 @@ impl eframe::App for Modklin {
                         }
                     }
                     Page::Tools => {
-                        if let Some(project) = &self.project {
+                        if let Some(project) = &mut self.project {
+                            self.configs.profile_settings(ui, text, project);
                             self.configs.show_tools(ui, text, project);
                         }
                     }

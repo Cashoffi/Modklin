@@ -679,7 +679,14 @@ mod tests {
         export(
             p,
             c,
-            VersionProfile::detect(Some(v), None),
+            VersionProfile::detect(
+                Some(v),
+                Some(if v.starts_with("1.21.") {
+                    "NeoForge"
+                } else {
+                    "Forge"
+                }),
+            ),
             WorldgenBackendKind::Auto,
         )
     }

@@ -60,7 +60,7 @@ pub struct RecipeView {
     pack_language: crate::pack_lang::Panel,
     profile: VersionProfile,
     automatic: Backend,
-    manual_backend: Option<Backend>,
+
     ct: bool,
 
     draft: Draft,
@@ -96,7 +96,7 @@ impl Default for RecipeView {
             pack_language: Default::default(),
             profile: Default::default(),
             automatic: Default::default(),
-            manual_backend: None,
+
             ct: false,
             draft: Draft::default(),
             held: None,
@@ -449,17 +449,23 @@ impl RecipeView {
         self.textures.clear();
         self.browser.start(game);
     }
-    pub fn configure(&mut self, profile: VersionProfile, kube: bool, ct: bool) {
+    pub fn configure(&mut self, profile: VersionProfile, _kube: bool, ct: bool) {
         self.profile = profile;
         self.ct = ct;
-        self.automatic = Backend::detect(profile, kube, ct)
+        use crate::mc_version_profile::ScriptBackend;
+        self.automatic = match profile.script_backend {
+            ScriptBackend::CraftTweaker => Backend::CraftTweaker,
+            ScriptBackend::KubeJS => Backend::detect(profile, true, false),
+            ScriptBackend::DatapackOnly => Backend::DatapackOnly,
+        };
     }
     pub fn export(&self) -> (Backend, VersionProfile) {
-        let auto = Backend::detect_dump(self.profile, self.browser.data.as_deref(), self.automatic);
-        (self.manual_backend.unwrap_or(auto), self.profile)
+        (self.automatic, self.profile)
     }
-
     fn installed_backend(&self, ct: bool, kube: bool) -> bool {
+        if self.automatic == Backend::DatapackOnly {
+            return false;
+        }
         if let Some(d) = self
             .browser
             .data
@@ -1786,9 +1792,7 @@ impl RecipeView {
         if self.loaded_game.as_deref() == Some(game) {
             return;
         }
-        if self.loaded_game.is_some() {
-            self.manual_backend = None;
-        }
+
         self.loaded_game = Some(game.to_path_buf());
         self.my_recipes = recipes::load_custom_recipes(game).unwrap_or_default();
         self.editing_entry_id = None;
@@ -1898,10 +1902,19 @@ impl RecipeView {
             if self.browser.pending.is_some() {
                 ui.spinner();
                 ui.weak(t.recipe_loading_dump);
+            } else if let Some(error) = self
+                .browser
+                .error
+                .as_ref()
+                .filter(|e| e.contains("bridge_schema_version"))
+            {
+                ui.colored_label(ui.visuals().warn_fg_color, t.profile_labels()[9])
+                    .on_hover_text(error);
             } else if self.browser.data.is_none() {
                 let response = ui.weak(t.recipe_static);
                 if let Some(error) = &self.browser.error {
-                    response.on_hover_text(format!("{}\n{error}", t.recipe_dump_error));
+                    let title = t.recipe_dump_error;
+                    response.on_hover_text(format!("{title}\n{error}"));
                 }
             }
             if !self.browser.active
@@ -2283,19 +2296,12 @@ impl RecipeView {
     fn backend_selector(&mut self, ui: &mut Ui, t: &Text) {
         let (backend, p) = self.export();
         let v = p.version;
-        ComboBox::from_id_salt("recipe_export_backend")
-            .selected_text(format!("{} · {}.{}.{}", backend.name(), v.0, v.1, v.2))
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.manual_backend, None, t.recipe_auto);
-                for b in [
-                    Backend::KubeJsV7,
-                    Backend::KubeJsV6,
-                    Backend::KubeJsLegacy,
-                    Backend::CraftTweaker,
-                ] {
-                    ui.selectable_value(&mut self.manual_backend, Some(b), b.name());
-                }
-            });
+        if p.script_backend == crate::mc_version_profile::ScriptBackend::DatapackOnly {
+            ui.weak(t.scripts_disabled(p.capabilities));
+            return;
+        }
+        ui.label(format!("{} · {}.{}.{}", backend.name(), v.0, v.1, v.2))
+            .on_hover_text(t.profile_labels()[0]);
     }
     fn script_panel(
         &mut self,
@@ -4668,7 +4674,11 @@ mod tests {
                 json!([record("demo:edit"), record("demo:gone")]).to_string(),
             )?;
             let mut writer = RecipeView::default();
-            writer.configure(VersionProfile::detect(Some("1.21.1"), None), true, false);
+            writer.configure(
+                VersionProfile::detect(Some("1.21.1"), Some("NeoForge")),
+                true,
+                false,
+            );
             writer.remove_game_recipe(t, "demo:gone".into());
             let kind = if mechanical {
                 station
@@ -4787,7 +4797,7 @@ mod tests {
         let t = Language::English.text();
         let dir = tempfile::tempdir()?;
         let game = dir.path();
-        let profile = VersionProfile::detect(Some("1.21.1"), None);
+        let profile = VersionProfile::detect(Some("1.21.1"), Some("NeoForge"));
         let sync = |action: Action| -> std::io::Result<String> {
             let Action::Sync(entries, files) = action else {
                 panic!()

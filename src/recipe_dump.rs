@@ -85,7 +85,7 @@ impl Dump {
             .map(|m| m.version.as_str())
     }
 }
-fn read(path: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read(path: &Path, budget: &mut u64) -> std::io::Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     if file.metadata()?.len() > *budget {
         return Err(std::io::ErrorKind::FileTooLarge.into());
@@ -119,6 +119,14 @@ pub fn load(source: &Path) -> Result<Dump, String> {
         candidates.push(legacy);
     }
     for game in candidates {
+        let root = game.join(".modklin/dump");
+        if root
+            .join("manifest.json")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return crate::bridge_v1::load(&root)?.dump(&game);
+        }
         match load_at(&game) {
             Ok(mut dump) => {
                 dump.notes.extend(

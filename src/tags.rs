@@ -260,12 +260,27 @@ pub fn load(root: &Path) -> io::Result<Data> {
     let dir = root.join(".modklin/dump");
     let mut catalogs = BTreeMap::new();
     let mut budget = 32 * 1024 * 1024;
+    let bridge = if dir.join("manifest.json").try_exists()? {
+        Some(crate::bridge_v1::load(&dir).map_err(io::Error::other)?)
+    } else {
+        None
+    };
     for (kind, name) in [("item", "tags.json"), ("fluid", "fluid_tags.json")] {
         let path = dir.join(name);
-        if !path.try_exists()? {
-            continue;
-        }
-        let raw: Tags = crate::recipe_dump::parse(&path, &mut budget).map_err(io::Error::other)?;
+        let raw: Tags = if let Some(s) = &bridge {
+            if s.manifest["tag_system"] == "ore_dictionary" {
+                continue;
+            }
+            s.tags(kind)
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect()
+        } else {
+            if !path.try_exists()? {
+                continue;
+            }
+            crate::recipe_dump::parse(&path, &mut budget).map_err(io::Error::other)?
+        };
         let mut tags = Tags::new();
         let mut ids = Members::new();
         for (tag, entries) in raw {

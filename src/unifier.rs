@@ -85,6 +85,7 @@ struct Recipe {
     recipe_type: Option<String>,
     raw_json: Option<Raw>,
     category_id: Option<String>,
+    #[serde(default)]
     slots: Vec<Slot>,
 }
 #[derive(Deserialize)]
@@ -112,8 +113,21 @@ impl Scan {
     pub fn load(game: &Path, profile: VersionProfile) -> Result<Self, String> {
         let dir = game.join(".modklin/dump");
         let mut budget = 128 * 1024 * 1024;
-        let tags: Tags = parse(&dir.join("tags.json"), &mut budget)?;
-        let recipes: Vec<Recipe> = parse(&dir.join("recipes.json"), &mut budget)?;
+        let (tags, recipes): (Tags, Vec<Recipe>) = if dir.join("manifest.json").is_file() {
+            let s = crate::bridge_v1::load(&dir)?;
+            (
+                s.tags("item").into_iter().collect(),
+                s.rows("recipes")
+                    .iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect(),
+            )
+        } else {
+            (
+                parse(&dir.join("tags.json"), &mut budget)?,
+                parse(&dir.join("recipes.json"), &mut budget)?,
+            )
+        };
         let path = game.join(CONFIG);
         let mut config: Config = if path.try_exists().map_err(|e| e.to_string())? {
             parse(&path, &mut budget)?

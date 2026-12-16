@@ -1802,7 +1802,6 @@ pub struct Text {
     pub recipe_empty: &'static str,
     pub recipe_save_where: &'static str,
     pub recipe_sync: &'static str,
-    pub recipe_auto: &'static str,
     pub recipe_id_optional: &'static str,
     pub recipe_pick_machine_or_existing: &'static str,
     pub russian: bool,
@@ -2313,7 +2312,6 @@ const ENGLISH: Text = Text {
     recipe_empty: "empty",
     recipe_save_where: "SCRIPT FILE",
     recipe_sync: "Rebuild script",
-    recipe_auto: "Automatic",
     recipe_id_optional: "Recipe ID, optional",
     recipe_pick_machine_or_existing: "Choose a machine or an existing recipe.",
     russian: false,
@@ -3021,7 +3019,6 @@ const RUSSIAN: Text = Text {
     recipe_empty: "пусто",
     recipe_save_where: "КУДА СОХРАНИТЬ РЕЦЕПТ",
     recipe_sync: "Пересобрать скрипт",
-    recipe_auto: "Авто",
     recipe_id_optional: "ID рецепта, необязательно",
     recipe_pick_machine_or_existing: "Выберите машину или готовый рецепт.",
     russian: true,
@@ -3736,6 +3733,65 @@ impl Text {
             ["Язык текстов:", "Без перевода:", "Добавить"]
         } else {
             ["Text language:", "Untranslated:", "Add"]
+        }
+    }
+}
+
+impl Text {
+    pub fn profile_labels(&self) -> [&'static str; 11] {
+        if self.russian {
+            [
+                "Профиль проекта",
+                "Версия Minecraft",
+                "Загрузчик",
+                "Движок",
+                "Датапаки",
+                "Скрипты отключены. Выберите совместимые версию, загрузчик и движок в профиле проекта.",
+                "AStages требует KubeJS и Forge или NeoForge на поддерживаемых версиях 1.18.2–1.21.1.",
+                "Этот редактор экспортирует только KubeJS.",
+                "Для этой версии и загрузчика нет реестра модификаторов биомов.",
+                "Версия схемы Bridge не поддерживается. Ожидается 1.",
+                "Для переводов CraftTweaker нужен внешний ресурспак.",
+            ]
+        } else {
+            [
+                "Project profile",
+                "Minecraft version",
+                "Loader",
+                "Script backend",
+                "Datapacks",
+                "Scripts disabled. Select a compatible version, loader and backend in the project profile.",
+                "AStages requires KubeJS and Forge or NeoForge on supported versions from 1.18.2 to 1.21.1.",
+                "This editor only exports KubeJS.",
+                "No biome modifier registry for this version and loader.",
+                "Unsupported Bridge schema version. Expected 1.",
+                "CraftTweaker translations require an external resource pack.",
+            ]
+        }
+    }
+    pub fn profile_limit(&self, loot: bool) -> &'static str {
+        match (self.russian, loot) {
+            (true, true) => "LootJS недоступен на Fabric 1.16.5.",
+            (false, true) => "LootJS is unavailable on Fabric 1.16.5.",
+            (true, false) => "Датапаки требуют Minecraft 1.13 или новее.",
+            (false, false) => "Datapacks require Minecraft 1.13 or later.",
+        }
+    }
+}
+
+impl Text {
+    pub fn scripts_disabled(
+        &self,
+        c: crate::mc_version_profile::ProfileCapabilities,
+    ) -> &'static str {
+        match (self.russian, c.supports_kubejs || c.supports_crafttweaker) {
+            (true, false) => {
+                "Для этой версии Minecraft и загрузчика нет поддерживаемых KubeJS и CraftTweaker."
+            }
+            (false, false) => {
+                "No supported KubeJS or CraftTweaker build for this Minecraft version and loader."
+            }
+            _ => self.profile_labels()[5],
         }
     }
 }

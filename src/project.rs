@@ -11,6 +11,7 @@ use crate::jar::{self, Metadata, Side};
 use crate::prism;
 
 pub struct Project {
+    pub profile: crate::mc_version_profile::VersionProfile,
     pub name: String,
     pub source: PathBuf,
     pub minecraft: Option<String>,
@@ -237,7 +238,15 @@ fn open_folder(source: PathBuf) -> io::Result<Project> {
         ),
         None => (folder_name(), None, None, None),
     };
+    let (minecraft, loader, profile) = crate::project_profile::detect(
+        &source,
+        prism_game.as_deref().unwrap_or(&source),
+        minecraft,
+        loader,
+        &files,
+    );
     Ok(Project {
+        profile,
         name,
         source,
         minecraft,
@@ -262,25 +271,59 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 fn open_archive(source: PathBuf) -> io::Result<Project> {
     const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
     let mut archive = zip::ZipArchive::new(File::open(&source)?)?;
-    let index = archive.by_name("modrinth.index.json")?;
+    if archive.len() > 100_000 {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let mr = archive
+        .file_names()
+        .any(|name| name == "modrinth.index.json");
     let mut content = Vec::new();
-    index.take(MAX_INDEX_BYTES + 1).read_to_end(&mut content)?;
+    archive
+        .by_name(if mr {
+            "modrinth.index.json"
+        } else {
+            "manifest.json"
+        })?
+        .take(MAX_INDEX_BYTES + 1)
+        .read_to_end(&mut content)?;
     if content.len() as u64 > MAX_INDEX_BYTES {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
+        return Err(io::ErrorKind::FileTooLarge.into());
     }
-
-    let index: PackIndex = serde_json::from_slice(&content)?;
-    if index.format_version != 1 || index.game != "minecraft" {
-        return Err(io::Error::from(io::ErrorKind::Unsupported));
-    }
-
-    let loader = index
-        .dependencies
-        .iter()
-        .find(|(name, _)| name.as_str() != "minecraft")
-        .map(|(name, version)| format!("{name} {version}"));
-    let mut files: Vec<_> = index
-        .files
+    let (name, minecraft, loader, index_files) = if mr {
+        let index: PackIndex = serde_json::from_slice(&content)?;
+        if index.format_version != 1 || index.game != "minecraft" {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let loader = index
+            .dependencies
+            .iter()
+            .find(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "forge" | "neoforge" | "fabric-loader" | "quilt-loader"
+                )
+            })
+            .map(|(k, v)| format!("{k} {v}"));
+        (
+            index.name,
+            index.dependencies.get("minecraft").cloned(),
+            loader,
+            index.files,
+        )
+    } else {
+        let cf: serde_json::Value = serde_json::from_slice(&content)?;
+        if cf["manifestType"] != "minecraftModpack" {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let (mc, l) = crate::project_profile::curse(&cf);
+        (
+            cf["name"].as_str().unwrap_or_default().to_owned(),
+            mc,
+            l,
+            vec![],
+        )
+    };
+    let mut files: Vec<_> = index_files
         .into_iter()
         .map(|file| ProjectFile {
             path: file.path,
@@ -300,10 +343,19 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
         .collect();
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
 
+    let profile = crate::project_profile::archive(
+        minecraft.as_deref(),
+        loader.as_deref(),
+        files
+            .iter()
+            .map(|f| f.path.as_str())
+            .chain(archive.file_names()),
+    );
     Ok(Project {
-        name: index.name,
+        profile,
+        name,
         source,
-        minecraft: index.dependencies.get("minecraft").cloned(),
+        minecraft,
         loader,
         files,
         diagnostics: None,
