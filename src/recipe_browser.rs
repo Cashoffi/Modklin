@@ -1821,6 +1821,33 @@ mod tests {
     }
 
     #[test]
+    fn bridge_exact_create_station_wins_over_alias() {
+        use serde_json::json;
+        let mut stations = json!([
+            {"id":"create:crushing","recipe_types":["create:crushing","create:milling"],"title":"Crushing","icon_item":"create:crushing_wheel","width":177,"height":100,"background_png":"crush.png"},
+            {"id":"create:milling","recipe_types":["create:milling"],"title":"Milling","icon_item":"create:millstone","width":177,"height":53,"background_png":"mill.png"}
+        ]);
+        let rows = json!([{"id":"create:crushing/raw_tin","recipe_type":"create:crushing"},{"id":"create:milling/grass","recipe_type":"create:milling"}]);
+        for _ in 0..2 {
+            let d = bridge_catalog(rows.clone(), stations.clone());
+            let [crusher, mill] = d.categories.as_slice() else {
+                panic!()
+            };
+            assert_eq!(category_icon_id(crusher), "create:crushing_wheel");
+            assert_eq!(category_icon_id(mill), "create:millstone");
+            assert_eq!(mill.height, 53);
+            for lang in [Language::Russian, Language::English] {
+                assert_eq!(category_title(crusher, lang.text()), "Crushing");
+                assert_eq!(category_title(mill, lang.text()), "Milling");
+            }
+            stations.as_array_mut().unwrap().reverse();
+        }
+        stations[1]["title"] = json!("Crushing");
+        let d = bridge_catalog(rows, stations);
+        assert_eq!(d.categories[1].title, "Crushing (create:milling)");
+    }
+
+    #[test]
     fn bridge_special_and_jei_visibility() {
         use serde_json::json;
         let mut rows = vec![];
@@ -1835,14 +1862,35 @@ mod tests {
         for ty in ["minecraft:anvil", "minecraft:brewing", "jei:crafting"] {
             rows.push(json!({"id":ty,"source":"jei","recipe_type":ty}));
         }
-        let data = Arc::new(bridge_catalog(json!(rows), json!([])));
+        let potion = json!({"type":"cofh_core:crafting_shaped_potion","pattern":["ADA","BEB","CCC"],"result":{"item":"thermal:potion_cake"}});
+        rows.push(json!({"id":"thermal:potion_cake","source":"recipe_manager","recipe_type":potion["type"],"raw_json":potion}));
+        for ty in [
+            "cofh_core:crafting_securable",
+            "create:toolbox_dyeing",
+            "demo:custom_grid",
+        ] {
+            rows.push(
+                json!({"id":ty,"source":"recipe_manager","recipe_type":ty,"raw_json":{"type":ty}}),
+            );
+        }
+        let data = Arc::new(bridge_catalog(
+            json!(rows),
+            json!([{"id":"minecraft:crafting","title":"Crafting","recipe_types":["minecraft:crafting_shaped","cofh_core:crafting_shaped_potion","demo:custom_grid"]}]),
+        ));
         assert_eq!(data.categories.len(), 5);
         let special = data
             .categories
             .iter()
             .find(|c| c.id == "minecraft:crafting_special")
             .unwrap();
-        assert_eq!(special.recipes.len(), 3);
+        assert_eq!(special.recipes.len(), 7);
+        assert!(
+            special
+                .recipes
+                .iter()
+                .any(|r| r.raw_json.as_ref() == Some(&potion))
+        );
+        assert_eq!(category_icon_id(special), "minecraft:crafting_table");
         assert!(readonly(special));
         assert!(
             special
@@ -1868,7 +1916,7 @@ mod tests {
         b.show_readonly = true;
         b.apply_status_filter(&[], None);
         assert_eq!(b.pages.len(), 5);
-        b.category = b.pages.iter().position(|(_, p)| p.len() == 3).unwrap();
+        b.category = b.pages.iter().position(|(_, p)| p.len() == 7).unwrap();
         assert!(b.target(None).is_none());
         b.show_readonly = false;
         b.apply_status_filter(&[], None);

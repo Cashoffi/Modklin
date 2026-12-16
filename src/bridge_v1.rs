@@ -387,7 +387,6 @@ impl Snapshot {
         }
         let mut layouts = BTreeMap::new();
         let mut titles = BTreeMap::new();
-        let mut fallback_titles = BTreeMap::new();
         let key = |id: &str| {
             if id.contains(':') {
                 id.to_owned()
@@ -395,23 +394,35 @@ impl Snapshot {
                 id.replacen('.', ":", 1)
             }
         };
+        // A station's own ID takes precedence over other stations' recipe_types.
+        let exact: std::collections::BTreeSet<_> = self
+            .rows("categories")
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .map(key)
+            .collect();
+        let mut crafting = std::collections::BTreeSet::new();
         for category in self.rows("categories") {
+            let id = category["id"].as_str().map(key);
             let types = category["recipe_types"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(Value::as_str);
+                .filter_map(Value::as_str)
+                .map(key)
+                .filter(|ty| !exact.contains(ty))
+                .chain(id.clone());
+            if id.as_deref() == Some("minecraft:crafting") {
+                crafting.extend(types.clone());
+            }
             // JEI titles remain useful even without valid slot geometry.
             if let Some(title) = category["title"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Some(id) = category["id"].as_str() {
-                    fallback_titles.entry(key(id)).or_insert(title);
-                }
                 for ty in types.clone() {
-                    titles.entry(key(ty)).or_insert(title);
+                    titles.entry(ty).or_insert(title);
                 }
             }
             let Ok(layout) = serde_json::from_value::<Layout>(category.clone()) else {
@@ -422,7 +433,7 @@ impl Snapshot {
             }
             let layout = std::rc::Rc::new(layout);
             for ty in types {
-                layouts.entry(key(ty)).or_insert((category, layout.clone()));
+                layouts.entry(ty).or_insert((category, layout.clone()));
             }
         }
         for row in self.rows("recipes") {
@@ -446,7 +457,11 @@ impl Snapshot {
             }
             let mut ir = crate::recipe_ir::UniversalRecipe::parse(id.to_owned(), raw);
             let special = |ty: &str| {
-                ty == "minecraft:crafting_special" || ty.starts_with("minecraft:crafting_special_")
+                ty == "minecraft:crafting_special"
+                    || ty.starts_with("minecraft:crafting_special_")
+                    || ty.starts_with("cofh_core:crafting_")
+                    || ty == "create:toolbox_dyeing"
+                    || (!ty.starts_with("minecraft:") && crafting.contains(ty))
             };
             if special(&ir.recipe_type) || row["recipe_type"].as_str().is_some_and(special) {
                 ir.recipe_type = "minecraft:crafting_special".into();
@@ -463,16 +478,16 @@ impl Snapshot {
             let category = categories.get_mut(&ir.recipe_type).unwrap();
             category.icon_item = match ir.recipe_type.as_str() {
                 "minecraft:smelting" => Some("minecraft:furnace".into()),
-                ty if recipe_dump::is_crafting_category(ty) => {
+                ty if recipe_dump::is_crafting_category(ty)
+                    || ty == "minecraft:crafting_special" =>
+                {
                     Some("minecraft:crafting_table".into())
                 }
                 _ => None,
             };
             if category.recipes.len() == 1
                 && !ir.recipe_type.starts_with("minecraft:")
-                && let Some(&title) = titles
-                    .get(&ir.recipe_type)
-                    .or_else(|| fallback_titles.get(&ir.recipe_type))
+                && let Some(&title) = titles.get(&ir.recipe_type)
             {
                 category.title = title.into();
             }
@@ -600,6 +615,15 @@ impl Snapshot {
             } else {
                 Source::Unknown
             };
+        }
+        let mut counts = BTreeMap::new();
+        for c in categories.values() {
+            *counts.entry(c.title.clone()).or_insert(0) += 1;
+        }
+        for c in categories.values_mut() {
+            if c.title != c.id && counts[&c.title] > 1 {
+                c.title = format!("{} ({})", c.title, c.id);
+            }
         }
         let mods =
             serde_json::from_value(self.manifest["mods"].clone()).map_err(|e| e.to_string())?;
