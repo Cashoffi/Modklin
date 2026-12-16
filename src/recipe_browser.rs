@@ -87,10 +87,11 @@ fn managed(r: &recipe_dump::Recipe) -> bool {
         recipe_dump::Source::RecipeManager | recipe_dump::Source::Legacy
     )
 }
+fn actionable(r: &recipe_dump::Recipe) -> bool {
+    managed(r) || crate::bridge_v1::furnace_filter(r).is_some()
+}
 pub(super) fn readonly(c: &recipe_dump::Category) -> bool {
-    !c.recipes
-        .iter()
-        .any(|r| managed(r) || crate::bridge_v1::furnace_filter(r).is_some())
+    !c.recipes.iter().any(actionable)
 }
 fn excluded(c: &recipe_dump::Category) -> bool {
     let (ns, path) = c.id.split_once(':').unwrap_or(("", &c.id));
@@ -358,7 +359,7 @@ impl Browser {
                 .recipes
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| d.bridge_v1() || self.show_readonly || managed(r))
+                .filter(|(_, r)| self.show_readonly || actionable(r))
                 .filter(|(_, r)| {
                     let (resolved, st) = display_status(r, registry, my_recipes);
                     if st != RecipeStatus::Normal {
@@ -485,7 +486,7 @@ impl Browser {
                 .recipes
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| d.bridge_v1() || self.show_readonly || managed(r))
+                .filter(|(_, r)| self.show_readonly || actionable(r))
                 .filter(|(_, r)| {
                     if let Some(id) = item {
                         r.slots.iter().any(|s| {
@@ -670,6 +671,11 @@ pub(super) fn category_title<'a>(c: &'a recipe_dump::Category, t: &Text) -> &'a 
         "minecraft:crafting_shaped" => t.bridge_categories[0],
         "minecraft:crafting_shapeless" => t.bridge_categories[1],
         "minecraft:crafting_special" => t.bridge_categories[2],
+        "minecraft:blasting" => t.bridge_categories[3],
+        "minecraft:smoking" => t.bridge_categories[4],
+        "minecraft:campfire_cooking" => t.bridge_categories[5],
+        "minecraft:stonecutting" => t.bridge_categories[6],
+        "minecraft:smithing" => t.bridge_categories[7],
         "minecraft:smelting" => t.recipe_smelting,
         _ => &c.title,
     }
@@ -1333,7 +1339,9 @@ impl RecipeView {
                                         false,
                                     )
                                 }
-                                if s.count > 1 {
+                                let display =
+                                    crate::recipe_ir::OutputDisplay::new(s.count, s.chance);
+                                if display.count > 1 || s.chance > 1. {
                                     let slot_side = rect.width().min(rect.height());
                                     let count_size = (slot_side * 0.33).clamp(14., 18.5);
                                     let inset = if s.width > 20 || s.height > 20 {
@@ -1345,26 +1353,21 @@ impl RecipeView {
                                         rect.right_bottom() - vec2(inset, inset),
                                         Align2::RIGHT_BOTTOM,
                                         FontId::proportional(count_size),
-                                        &s.count.to_string(),
+                                        &display.count.to_string(),
                                         true,
                                     )
                                 }
-                                if s.chance < 1. {
+                                if let Some(percent) = &display.badge {
                                     badge(
                                         rect.right_top() + vec2(-4., 3.),
                                         Align2::RIGHT_TOP,
                                         FontId::monospace(12.),
-                                        &format!("{:.0}%", 100. * s.chance),
+                                        percent,
                                         false,
                                     )
                                 }
                                 resp.on_hover_ui(|ui| {
-                                    ui.strong(format!(
-                                        "{} × {} · {:.1}%",
-                                        id,
-                                        s.count,
-                                        s.chance * 100.
-                                    ));
+                                    ui.strong(format!("{} {}", id, display.summary));
                                     if let Some(e) = registry.and_then(|reg| resource(reg, icon))
                                         && let Some(name) = e.names.display(t.russian)
                                     {
@@ -1612,6 +1615,119 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::fs;
+
+    fn bridge_catalog(recipes: serde_json::Value, categories: serde_json::Value) -> Dump {
+        crate::bridge_v1::Snapshot {
+            manifest: serde_json::json!({"mods":[]}),
+            sections: [("recipes", recipes), ("categories", categories)].into(),
+        }
+        .dump(std::path::Path::new("."))
+        .unwrap()
+    }
+
+    #[test]
+    fn bridge_special_and_jei_visibility() {
+        use serde_json::json;
+        let mut rows = vec![];
+        for ty in [
+            "crafting_special",
+            "crafting_special_mapcloning",
+            "crafting_special_firework_star",
+            "crafting_shaped",
+        ] {
+            rows.push(json!({"id":format!("demo:{ty}"),"source":"recipe_manager","recipe_type":format!("minecraft:{ty}"),"raw_json":{}}));
+        }
+        for ty in ["minecraft:anvil", "minecraft:brewing", "jei:crafting"] {
+            rows.push(json!({"id":ty,"source":"jei","recipe_type":ty}));
+        }
+        let data = Arc::new(bridge_catalog(json!(rows), json!([])));
+        assert_eq!(data.categories.len(), 5);
+        let special = data
+            .categories
+            .iter()
+            .find(|c| c.id == "minecraft:crafting_special")
+            .unwrap();
+        assert_eq!(special.recipes.len(), 3);
+        assert!(readonly(special));
+        assert!(
+            special
+                .recipes
+                .iter()
+                .all(|r| r.source == recipe_dump::Source::Unknown && r.category_id == special.id)
+        );
+        assert_eq!(
+            category_title(special, Language::Russian.text()),
+            "Верстак (особые)"
+        );
+        assert_eq!(
+            category_title(special, Language::English.text()),
+            "Crafting (Special)"
+        );
+        let mut b = Browser {
+            data: Some(data),
+            ..Default::default()
+        };
+        b.filter(None);
+        assert_eq!(b.pages.len(), 1);
+        assert_eq!(b.category_id(), Some("minecraft:crafting_shaped"));
+        b.show_readonly = true;
+        b.apply_status_filter(&[], None);
+        assert_eq!(b.pages.len(), 5);
+        b.category = b.pages.iter().position(|(_, p)| p.len() == 3).unwrap();
+        assert!(b.target(None).is_none());
+        b.show_readonly = false;
+        b.apply_status_filter(&[], None);
+        assert_eq!(b.pages.len(), 1);
+        assert_eq!(b.category_id(), Some("minecraft:crafting_shaped"));
+    }
+
+    #[test]
+    fn bridge_station_titles_and_thermal_outputs() {
+        use crate::recipe_ir::OutputDisplay;
+        use serde_json::json;
+        let mut rows = vec![
+            json!({"id":"demo:x","recipe_type":"thermal:centrifuge","raw_json":{"result":[{"item":"demo:x","chance":2.5}]},"slots":[{"role":"output","kind":"item","entries":["demo:x"],"chance":1,"x":1,"y":1,"width":18,"height":18}]}),
+            json!({"id":"demo:y","recipe_type":"thermal:compression_fuel","outputs":[{"id":"demo:y","additional_chance":0.1}]}),
+            json!({"id":"demo:z","recipe_type":"thermal:gourmand_fuel","raw_json":{"result":{"item":"demo:z","extra_chance":0.25}}}),
+        ];
+        let names = [
+            ("blasting", "Плавильня", "Blast Furnace"),
+            ("smoking", "Коптильня", "Smoker"),
+            ("campfire_cooking", "Костёр", "Campfire"),
+            ("stonecutting", "Камнерез", "Stonecutter"),
+            ("smithing", "Кузнечный стол", "Smithing Table"),
+        ];
+        for (ty, _, _) in names {
+            rows.push(json!({"id":format!("demo:{ty}"),"recipe_type":format!("minecraft:{ty}")}));
+        }
+        let d = bridge_catalog(
+            json!(rows),
+            json!([
+                {"id":"thermal.centrifuge","title":"Centrifuge"},
+                {"id":"thermal.other","recipe_types":["thermal.compression_fuel"],"title":"Compression"},
+                {"id":"thermal:gourmand_fuel","recipe_types":[],"title":"Gourmand"}
+            ]),
+        );
+        let category = |id: &str| d.categories.iter().find(|c| c.id == id).unwrap();
+        for (ty, ru, en) in names {
+            let c = category(&format!("minecraft:{ty}"));
+            assert_eq!(category_title(c, Language::Russian.text()), ru);
+            assert_eq!(category_title(c, Language::English.text()), en);
+        }
+        for (ty, title, summary) in [
+            ("centrifuge", "Centrifuge", "× 2 (+50%)"),
+            ("compression_fuel", "Compression", "× 1 (+10%)"),
+            ("gourmand_fuel", "Gourmand", "× 1 (+25%)"),
+        ] {
+            let c = category(&format!("thermal:{ty}"));
+            assert_eq!(c.title, title);
+            let s = &c.recipes[0].slots[0];
+            assert_eq!(OutputDisplay::new(s.count, s.chance).summary, summary);
+        }
+        assert_eq!(OutputDisplay::new(1, 1.1).badge.as_deref(), Some("+10%"));
+        assert_eq!(OutputDisplay::new(2, 2.).summary, "× 4");
+        assert_eq!(OutputDisplay::new(1, 0.5).summary, "× 1 · 50.0%");
+    }
 
     #[test]
     fn mechanical_card_in_both_languages() {

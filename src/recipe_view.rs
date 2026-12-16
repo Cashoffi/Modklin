@@ -1331,7 +1331,15 @@ impl RecipeView {
                                 changed |= recipes::set_machine_slot_count(recipe, slot, count);
                             }
                         }
-                        if slot.supports_chance {
+                        if slot.chance.is_some_and(|v| v > 1.) {
+                            ui.label(
+                                crate::recipe_ir::OutputDisplay::new(
+                                    slot.count.unwrap_or(1),
+                                    slot.chance.unwrap(),
+                                )
+                                .summary,
+                            );
+                        } else if slot.supports_chance {
                             let mut chance = slot.chance.unwrap_or(1.0).clamp(0.0, 1.0);
                             ui.label(
                                 RichText::new(t.recipe_chance)
@@ -1427,7 +1435,7 @@ impl RecipeView {
                 );
             }
             if let Some((value, count, chance)) = stack {
-                let chance = chance.clamp(0., 1.);
+                let display = crate::recipe_ir::OutputDisplay::new(count, chance);
                 let label = value.label();
                 let fluid_key;
                 let id = match value {
@@ -1469,20 +1477,20 @@ impl RecipeView {
                         Color32::WHITE,
                     );
                 }
-                if count != 1 {
+                if display.count != 1 || chance > 1. {
                     painter.text(
                         slot.right_bottom() - vec2(3., 2.),
                         Align2::RIGHT_BOTTOM,
-                        count,
+                        display.count,
                         FontId::monospace(13.),
                         Color32::WHITE,
                     );
                 }
-                if chance != 1. {
+                if let Some(percent) = &display.badge {
                     painter.text(
                         slot.left_top() + vec2(2., 2.),
                         Align2::LEFT_TOP,
-                        format!("{}%", chance * 100.),
+                        percent,
                         FontId::monospace(11.),
                         Color32::GOLD,
                     );
@@ -1497,7 +1505,7 @@ impl RecipeView {
                     );
                 }
                 response.on_hover_ui(|ui| {
-                    ui.label(format!("{label} × {count} · {:.1}%", chance * 100.));
+                    ui.label(format!("{label} {}", display.summary));
                     if let Some(items) = tags.and_then(|m| m.get(&label)) {
                         ui.label(items.join(", "));
                     }
@@ -3470,7 +3478,11 @@ impl RecipeView {
                         changed |= ui
                             .add(DragValue::new(&mut s.count).range(1..=1_000_000))
                             .changed();
-                        if s.output() {
+                        if s.output() && s.chance > 1. {
+                            ui.label(
+                                crate::recipe_ir::OutputDisplay::new(s.count, s.chance).summary,
+                            );
+                        } else if s.output() {
                             ui.label(RichText::new(t.recipe_chance).size(12.).weak());
                             let mut percent = s.chance * 100.;
                             if ui

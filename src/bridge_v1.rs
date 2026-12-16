@@ -393,7 +393,34 @@ impl Snapshot {
             }
         }
         let mut layouts = BTreeMap::new();
+        let mut titles = BTreeMap::new();
+        let mut fallback_titles = BTreeMap::new();
+        let key = |id: &str| {
+            if id.contains(':') {
+                id.to_owned()
+            } else {
+                id.replacen('.', ":", 1)
+            }
+        };
         for category in self.rows("categories") {
+            let types = category["recipe_types"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            // JEI titles remain useful even without valid slot geometry.
+            if let Some(title) = category["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(id) = category["id"].as_str() {
+                    fallback_titles.entry(key(id)).or_insert(title);
+                }
+                for ty in types.clone() {
+                    titles.entry(key(ty)).or_insert(title);
+                }
+            }
             let Ok(layout) = serde_json::from_value::<Layout>(category.clone()) else {
                 continue;
             };
@@ -401,13 +428,8 @@ impl Snapshot {
                 continue;
             }
             let layout = std::rc::Rc::new(layout);
-            for ty in category["recipe_types"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                layouts.entry(ty).or_insert((category, layout.clone()));
+            for ty in types {
+                layouts.entry(key(ty)).or_insert((category, layout.clone()));
             }
         }
         for row in self.rows("recipes") {
@@ -422,7 +444,21 @@ impl Snapshot {
             if !raw.is_object() {
                 raw = json!({"type":row["recipe_type"].as_str().or(row["type"].as_str()).unwrap_or("unknown")})
             }
-            let ir = crate::recipe_ir::UniversalRecipe::parse(id.to_owned(), raw);
+            let mut ir = crate::recipe_ir::UniversalRecipe::parse(id.to_owned(), raw);
+            let special = |ty: &str| {
+                ty == "minecraft:crafting_special" || ty.starts_with("minecraft:crafting_special_")
+            };
+            if special(&ir.recipe_type) || row["recipe_type"].as_str().is_some_and(special) {
+                ir.recipe_type = "minecraft:crafting_special".into();
+            }
+            let outputs = row["outputs"].as_array();
+            if ir.outputs.is_empty() && outputs.is_some() {
+                ir.outputs = crate::recipe_ir::UniversalRecipe::parse(
+                    String::new(),
+                    json!({"outputs":row["outputs"]}),
+                )
+                .outputs;
+            }
             recipe_dump::static_recipe(&mut categories, &ir);
             let category = categories.get_mut(&ir.recipe_type).unwrap();
             category.icon_item = match ir.recipe_type.as_str() {
@@ -432,6 +468,14 @@ impl Snapshot {
                 }
                 _ => None,
             };
+            if category.recipes.len() == 1
+                && !ir.recipe_type.starts_with("minecraft:")
+                && let Some(&title) = titles
+                    .get(&ir.recipe_type)
+                    .or_else(|| fallback_titles.get(&ir.recipe_type))
+            {
+                category.title = title.into();
+            }
             let layout = layouts.get(ir.recipe_type.as_str());
             if let Some((jei, layout)) = layout {
                 category.icon_item = stack(&jei["icon_item"]).or(category.icon_item.take());
@@ -442,11 +486,6 @@ impl Snapshot {
                         .flatten()
                         .filter_map(stack)
                         .collect();
-                    if !ir.recipe_type.starts_with("minecraft:")
-                        && let Some(title) = jei["title"].as_str()
-                    {
-                        category.title = title.into();
-                    }
                     category.background_png = layout.background_png.clone();
                     if category.background_png.is_some() {
                         category.width = layout.width;
@@ -464,6 +503,32 @@ impl Snapshot {
                     r.slots = slots
                 } else {
                     notes.push(format!("{id}: slots"));
+                }
+            }
+            // Positioned JEI slots may report 100% even for a fractional extra roll.
+            for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
+                let matches = |id: &str| slot.entries.iter().any(|e| e == id);
+                let raw_chance = ir
+                    .outputs
+                    .get(i)
+                    .filter(|out| matches(&out.value.label()))
+                    .map(|out| out.chance);
+                let reported = outputs
+                    .and_then(|a| a.get(i))
+                    .filter(|out| {
+                        stack(out)
+                            .or_else(|| stack(&out["item"]))
+                            .is_none_or(|id| matches(&id))
+                    })
+                    .and_then(crate::recipe_ir::output_chance);
+                if let Some(chance) = [raw_chance, reported]
+                    .into_iter()
+                    .flatten()
+                    .find(|&v| v > 1.)
+                {
+                    slot.chance = chance;
+                } else if slot.chance == 1. {
+                    slot.chance = reported.or(raw_chance).unwrap_or(1.);
                 }
             }
             r.height = r

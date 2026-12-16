@@ -57,6 +57,54 @@ pub struct UniversalRecipe {
     pub params: Vec<RecipeParam>,
     pub raw_json: Value,
 }
+pub fn output_chance(value: &Value) -> Option<f64> {
+    let chance = value["chance"].as_f64();
+    let extra = [
+        "extra_chance",
+        "additional_chance",
+        "extraChance",
+        "additionalChance",
+    ]
+    .iter()
+    .find_map(|k| value[k].as_f64())
+    .filter(|v| (0.0..=1.0).contains(v));
+    match (chance, extra) {
+        (None | Some(1.0), Some(extra)) => Some(1. + extra),
+        _ => chance,
+    }
+}
+
+pub struct OutputDisplay {
+    pub count: u64,
+    pub badge: Option<String>,
+    pub summary: String,
+}
+impl OutputDisplay {
+    pub fn new(count: u64, chance: f64) -> Self {
+        let chance = chance.max(0.);
+        if chance > 1. {
+            let count = count.saturating_mul(chance.floor() as u64);
+            let percent = (chance.fract() * 10000.).round() / 100.;
+            let badge = (percent > 0.).then(|| format!("+{percent}%"));
+            let summary = match &badge {
+                Some(extra) => format!("× {count} ({extra})"),
+                None => format!("× {count}"),
+            };
+            Self {
+                count,
+                badge,
+                summary,
+            }
+        } else {
+            Self {
+                count,
+                badge: (chance < 1.).then(|| format!("{:.0}%", chance * 100.)),
+                summary: format!("× {count} · {:.1}%", chance * 100.),
+            }
+        }
+    }
+}
+
 pub fn normalize(s: &str) -> String {
     match s {
         "forge:ore_shaped" => "minecraft:crafting_shaped".into(),
@@ -254,9 +302,8 @@ impl UniversalRecipe {
                     outputs.push(RecipeOutput {
                         value,
                         count: amount(part).or_else(|| v["count"].as_u64()).unwrap_or(1),
-                        chance: part["chance"]
-                            .as_f64()
-                            .or_else(|| v["chance"].as_f64())
+                        chance: output_chance(part)
+                            .or_else(|| output_chance(v))
                             .unwrap_or(1.),
                     });
                     continue;
