@@ -47,6 +47,8 @@ pub struct Recipe {
     #[serde(default)]
     pub height: i32,
     pub slots: Vec<Slot>,
+    #[serde(skip)]
+    pub grid_fallback: bool,
 }
 #[derive(Deserialize, serde::Serialize, Clone)]
 pub struct Slot {
@@ -289,24 +291,55 @@ pub fn source_id(id: &str) -> Option<String> {
 pub fn exact_id(id: &str) -> bool {
     crate::recipes::valid_id(id) && !id.starts_with("emi:")
 }
-pub fn icon(game: &Path, id: &str, fluid: bool) -> Option<crate::recipe_assets::Icon> {
-    let id = if fluid {
+pub fn icon(
+    game: &Path,
+    id: &str,
+    fluid: bool,
+    patterns: &serde_json::Value,
+) -> Option<crate::recipe_assets::Icon> {
+    let base = if fluid {
         id
     } else {
         crate::bridge_v1::base_item(id)
     };
-    if !crate::recipes::valid_id(id) {
+    let qualified;
+    let resource = if fluid && !patterns.is_null() && !base.contains(':') {
+        qualified = format!("minecraft:{base}");
+        &qualified
+    } else {
+        base
+    };
+    if !crate::recipes::valid_id(resource) {
         return None;
     }
-    let (ns, path) = id.split_once(':')?;
-    png(
-        &game
-            .join(".modklin/dump/icons")
-            .join(if fluid { "fluids" } else { "items" })
-            .join(ns)
-            .join(format!("{path}.png")),
-        256,
-    )
+    let (ns, path) = resource.split_once(':')?;
+    let load = |key: &str, default: &str, meta: &str| {
+        let pattern = patterns[key].as_str().unwrap_or(default);
+        if pattern.len() > 1024 || !pattern.starts_with("icons/") || !pattern.ends_with(".png") {
+            return None;
+        }
+        let name = pattern
+            .replace("<namespace>", ns)
+            .replace("<path>", path)
+            .replace("<meta>", meta);
+        let file = crate::worldgen_rules::checked(game, &format!(".modklin/dump/{name}")).ok()?;
+        png(&file, 256)
+    };
+    if fluid {
+        return load("fluid_pattern", "icons/fluids/<namespace>/<path>.png", "");
+    }
+    if !patterns.is_null()
+        && let Some(meta) = id[base.len()..].strip_prefix(':')
+        && matches!(meta.parse::<u16>(), Ok(1..=32766))
+        && let Some(icon) = load(
+            "item_meta_pattern",
+            "icons/items/<namespace>/<path>__meta_<meta>.png",
+            meta,
+        )
+    {
+        return Some(icon);
+    }
+    load("item_pattern", "icons/items/<namespace>/<path>.png", "")
 }
 pub fn background(game: &Path, name: &str) -> Option<crate::recipe_assets::Icon> {
     let file = name.strip_prefix("backgrounds/").unwrap_or(name);
@@ -600,6 +633,7 @@ pub fn static_recipe(
         raw_json_error: None,
         id: ir.id.clone(),
         category_id: category.id.clone(),
+        grid_fallback: false,
         width: 126,
         height,
         slots,
@@ -612,6 +646,41 @@ mod tests {
         crate::recipe_patch::patch_original(raw, a, b, mode, &Tags::new())
     }
     use serde_json::Value;
+    #[test]
+    fn bridge_icon_patterns_and_fallback() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let root = game.join(".modklin/dump");
+        let patterns = json!({"status":"complete","size":64,
+            "item_pattern":"icons/items/<namespace>/<path>.png",
+            "item_meta_pattern":"icons/items/<namespace>/<path>__meta_<meta>.png",
+            "fluid_pattern":"icons/other/<namespace>/<path>.png"});
+        for (file, value) in [
+            ("items/demo/tree/leaves", 1),
+            ("items/demo/tree/leaves__meta_2", 2),
+            ("items/demo/tree/leaves__meta_32767", 3),
+            ("other/minecraft/water", 4),
+        ] {
+            let path = root.join(format!("icons/{file}.png"));
+            fs::create_dir_all(path.parent().unwrap())?;
+            image::RgbaImage::from_pixel(64, 64, image::Rgba([value, 0, 0, 255]))
+                .save(path)
+                .unwrap();
+        }
+        fs::write(
+            root.join("manifest.json"),
+            json!({"bridge_schema_version":1,"capabilities":{"icons":patterns}}).to_string(),
+        )?;
+        let mut patterns = crate::bridge_v1::icon_patterns(game).unwrap();
+        for (meta, value) in [("2", 2), ("3", 1), ("0", 1), ("*", 1), ("32767", 1)] {
+            let img = icon(game, &format!("demo:tree/leaves:{meta}"), false, &patterns).unwrap();
+            assert_eq!((img.width, img.height, img.rgba[0]), (64, 64, value));
+        }
+        assert_eq!(icon(game, "water", true, &patterns).unwrap().rgba[0], 4);
+        patterns["item_pattern"] = json!("icons/../icons/items/<namespace>/<path>.png");
+        assert!(icon(game, "demo:tree/leaves", false, &patterns).is_none());
+        Ok(())
+    }
     #[test]
     fn separate_item_and_fluid_icons() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -626,14 +695,19 @@ mod tests {
                 .save(path.join("test.png"))
                 .unwrap();
             assert_eq!(
-                icon(game, "demo:nested/test", name == "fluids")
-                    .unwrap()
-                    .rgba[0],
+                icon(
+                    game,
+                    "demo:nested/test",
+                    name == "fluids",
+                    &serde_json::Value::Null
+                )
+                .unwrap()
+                .rgba[0],
                 value
             );
         }
-        assert!(icon(game, "demo:../test", false).is_none());
-        assert!(icon(game, "demo:absent", false).is_none());
+        assert!(icon(game, "demo:../test", false, &serde_json::Value::Null).is_none());
+        assert!(icon(game, "demo:absent", false, &serde_json::Value::Null).is_none());
         assert!(!exact_id("emi:grouped"));
         assert!(!exact_id("demo:/grouped"));
         Ok(())

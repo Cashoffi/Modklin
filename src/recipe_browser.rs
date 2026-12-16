@@ -1071,7 +1071,7 @@ impl RecipeView {
                         let bg = c
                             .background_png
                             .as_deref()
-                            .filter(|_| b.grid.is_none())
+                            .filter(|_| b.grid.is_none() && !r.grid_fallback)
                             .and_then(|name| b.background(ui.ctx(), &d.game, name));
                         let (area, _) = ui.allocate_exact_size(
                             vec2(ui.available_width(), size.y * scale),

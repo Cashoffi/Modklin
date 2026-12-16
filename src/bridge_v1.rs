@@ -4,7 +4,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "registries",
     "tags",
     "recipes",
@@ -12,6 +12,7 @@ const SECTIONS: [&str; 7] = [
     "creative_tabs",
     "names",
     "icons",
+    "categories",
 ];
 pub struct Snapshot {
     pub manifest: Value,
@@ -126,6 +127,9 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
     let mut left = 3_000_000;
     for key in SECTIONS {
         let c = &m["capabilities"][key];
+        if key == "categories" && c.is_null() {
+            continue;
+        }
         match required(c, "status")? {
             "complete" | "partial" => {}
             "not_requested" | "unavailable" | "error" => continue,
@@ -246,14 +250,66 @@ fn icons_available(m: &Value) -> bool {
         Some("complete" | "partial")
     )
 }
-pub fn use_dump_icons(game: &Path) -> bool {
+pub fn icon_patterns(game: &Path) -> Option<Value> {
     let root = game.join(".modklin/dump");
     if !root.join("manifest.json").is_file() {
-        return true;
+        return Some(Value::Null);
     }
-    bytes(&root, "manifest.json", &mut 4194304)
-        .and_then(|b| parse(&b))
-        .is_ok_and(|m| m["bridge_schema_version"] == 1 && icons_available(&m))
+    let mut m = parse(&bytes(&root, "manifest.json", &mut 4194304).ok()?).ok()?;
+    (m["bridge_schema_version"] == 1 && icons_available(&m))
+        .then(|| m["capabilities"]["icons"].take())
+}
+#[derive(serde::Deserialize)]
+struct Layout {
+    width: u32,
+    height: u32,
+    background_png: Option<String>,
+    #[serde(default)]
+    slots: Vec<recipe_dump::Slot>,
+}
+impl Layout {
+    fn apply(&self, r: &mut recipe_dump::Recipe, positioned: bool) {
+        let mut positions = Vec::new();
+        let mut next = BTreeMap::new();
+        for s in &r.slots {
+            // Crafting omits empty cells. Keep the index within the full JEI grid.
+            let n = next.entry((&s.kind, &s.role)).or_insert(0usize);
+            let index = if positioned
+                && recipe_dump::is_crafting_category(&r.category_id)
+                && s.role == "input"
+                && (0..=36).contains(&s.x)
+                && (0..=36).contains(&s.y)
+            {
+                (s.y / 18 * 3 + s.x / 18) as usize
+            } else {
+                *n
+            };
+            *n += 1;
+            let target = self
+                .slots
+                .iter()
+                .filter(|t| t.role == s.role && t.kind == s.kind)
+                .nth(index)
+                .or_else(|| positioned.then_some(s));
+            let Some(t) = target else { return };
+            if t.x < 0
+                || t.y < 0
+                || t.width == 0
+                || t.height == 0
+                || (t.x as u32).saturating_add(t.width) > self.width
+                || (t.y as u32).saturating_add(t.height) > self.height
+            {
+                return;
+            }
+            positions.push((t.x, t.y, t.width, t.height));
+        }
+        for (s, pos) in r.slots.iter_mut().zip(positions) {
+            (s.x, s.y, s.width, s.height) = pos;
+        }
+        r.width = self.width;
+        r.height = self.height as i32;
+        r.grid_fallback = false;
+    }
 }
 impl Snapshot {
     pub fn icons_available(&self) -> bool {
@@ -336,6 +392,24 @@ impl Snapshot {
                 ))
             }
         }
+        let mut layouts = BTreeMap::new();
+        for category in self.rows("categories") {
+            let Ok(layout) = serde_json::from_value::<Layout>(category.clone()) else {
+                continue;
+            };
+            if !(1..=4096).contains(&layout.width) || !(1..=4096).contains(&layout.height) {
+                continue;
+            }
+            let layout = std::rc::Rc::new(layout);
+            for ty in category["recipe_types"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                layouts.entry(ty).or_insert((category, layout.clone()));
+            }
+        }
         for row in self.rows("recipes") {
             let Some(id) = row["id"].as_str() else {
                 notes.push(row.to_string());
@@ -358,11 +432,35 @@ impl Snapshot {
                 }
                 _ => None,
             };
+            let layout = layouts.get(ir.recipe_type.as_str());
+            if let Some((jei, layout)) = layout {
+                category.icon_item = stack(&jei["icon_item"]).or(category.icon_item.take());
+                if category.recipes.len() == 1 {
+                    category.workstations = jei["workstations"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(stack)
+                        .collect();
+                    if !ir.recipe_type.starts_with("minecraft:")
+                        && let Some(title) = jei["title"].as_str()
+                    {
+                        category.title = title.into();
+                    }
+                    category.background_png = layout.background_png.clone();
+                    if category.background_png.is_some() {
+                        category.width = layout.width;
+                        category.height = layout.height;
+                    }
+                }
+            }
             let r = category.recipes.last_mut().unwrap();
+            let mut positioned = false;
             if row["slots"].is_array() && row["slots"].as_array().is_some_and(|a| !a.is_empty()) {
                 if let Ok(slots) =
                     serde_json::from_value::<Vec<recipe_dump::Slot>>(row["slots"].clone())
                 {
+                    positioned = true;
                     r.slots = slots
                 } else {
                     notes.push(format!("{id}: slots"));
@@ -397,6 +495,12 @@ impl Snapshot {
                         slot.entries = vec![format!("#{ore}")];
                     }
                 }
+            }
+            if let Some((_, layout)) = layout
+                && layout.background_png.is_some()
+            {
+                r.grid_fallback = true;
+                layout.apply(r, positioned);
             }
             r.raw_json = row["raw_json"].as_object().cloned().map(Value::Object);
             r.raw_json_error = ["raw_json_error", "encoding_error", "error"]

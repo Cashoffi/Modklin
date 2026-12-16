@@ -632,12 +632,13 @@ impl RecipeView {
             .unwrap_or_else(|| assets.game.clone());
         std::thread::spawn(move || {
             let mut fallback = vec![];
-            let dump_icons = crate::bridge_v1::use_dump_icons(&game);
+            let dump_icons = crate::bridge_v1::icon_patterns(&game);
             for (key, source) in requests {
                 let fluid = key.strip_prefix("fluid/");
                 let id = fluid.unwrap_or(&key);
-                if dump_icons
-                    && let Some(icon) = crate::recipe_dump::icon(&game, id, fluid.is_some())
+                if let Some(patterns) = &dump_icons
+                    && let Some(icon) =
+                        crate::recipe_dump::icon(&game, id, fluid.is_some(), patterns)
                 {
                     if sender.send((key, Some(icon))).is_err() {
                         return;
@@ -4639,7 +4640,29 @@ mod tests {
         }
         let tags = crate::tags::load_for(game, profile)?;
         assert!(tags.catalogs["item"].tags["logWood"].contains("minecraft:log:*"));
-        assert!(!crate::bridge_v1::use_dump_icons(game));
+        assert!(crate::bridge_v1::icon_patterns(game).is_none());
+        fixture["manifest"]["capabilities"]["categories"] =
+            serde_json::json!({"status":"complete","file":"categories.json"});
+        std::fs::write(root.join("manifest.json"), fixture["manifest"].to_string())?;
+        let categories = serde_json::json!([
+            {"id":"minecraft.crafting","title":"Crafting","width":116,"height":54,
+             "recipe_types":["minecraft:crafting_shaped","minecraft:crafting_shapeless"],
+             "icon_item":{"id":"minecraft:crafting_table","legacy_meta":0},
+             "slots":[{"kind":"item","role":"output","x":94,"y":18,"width":18,"height":18}],
+             "background_png":"backgrounds/crafting.png"},
+            {"id":"minecraft.smelting","width":116,"height":54,"recipe_types":["minecraft:smelting"],
+             "slots":[{"kind":"item","role":"input","x":0,"y":0,"width":18,"height":18},
+                      {"kind":"item","role":"input","x":0,"y":36,"width":18,"height":18},
+                      {"kind":"item","role":"output","x":90,"y":14,"width":26,"height":26}],
+             "background_png":"backgrounds/smelting.png"}
+        ]);
+        std::fs::write(root.join("categories.json"), categories.to_string())?;
+        std::fs::create_dir_all(root.join("backgrounds"))?;
+        for name in ["crafting", "smelting"] {
+            image::RgbaImage::new(232, 108)
+                .save(root.join(format!("backgrounds/{name}.png")))
+                .unwrap();
+        }
         assert!(reg.entries.iter().any(|e| e.id == "#plankWood"));
         assert!(
             crate::tags::TagPatchset::default()
@@ -4654,6 +4677,25 @@ mod tests {
             client: None,
             asset_sources: Default::default(),
         };
+        for c in &data.categories[..2] {
+            assert_eq!(
+                c.background_png.as_deref(),
+                Some("backgrounds/crafting.png")
+            );
+            assert_eq!(c.icon_item.as_deref(), Some("minecraft:crafting_table:0"));
+            assert_eq!((c.width, c.height), (116, 54));
+            let r = &c.recipes[0];
+            assert!(!r.grid_fallback);
+            assert_eq!(r.slots.iter().find(|s| s.output()).unwrap().x, 94);
+        }
+        let furnace = &data.categories[2];
+        assert_eq!(
+            furnace.background_png.as_deref(),
+            Some("backgrounds/smelting.png")
+        );
+        let slots = &furnace.recipes[0].slots;
+        assert_eq!(slots.len(), 2);
+        assert_eq!((slots[0].y, slots[1].y, slots[1].width), (0, 14, 26));
         let piston = &data.categories[0].recipes[0];
         let planks = &data.tags["plankWood"][0];
         assert_eq!(planks, "minecraft:planks:*");
@@ -4667,7 +4709,7 @@ mod tests {
             "minecraft:planks:32767",
             "minecraft:planks:3",
         ] {
-            assert!(crate::recipe_dump::icon(game, id, false).is_some());
+            assert!(crate::recipe_dump::icon(game, id, false, &serde_json::Value::Null).is_some());
         }
         assert!(piston.slots[0].matches("minecraft:planks:3", &data.tags));
         for lang in [Language::English, Language::Russian] {
