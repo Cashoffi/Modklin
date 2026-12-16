@@ -462,11 +462,23 @@ fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
             return Err(Error::Cooking);
         }
         if old {
-            if d.replaces {
-                return Err(Error::Unsupported);
-            }
+            let prefix = if d.replaces {
+                let filter = d
+                    .original_furnace
+                    .as_ref()
+                    .filter(|f| {
+                        f.furnace
+                            && f.input.is_some()
+                            && f.output.is_some()
+                            && f.recipe_id.is_none()
+                    })
+                    .ok_or(Error::Unsupported)?;
+                remove(filter, p).ok_or(Error::Ingredient)? + "\n"
+            } else {
+                String::new()
+            };
             return Ok(format!(
-                "furnace.addRecipe({out}, {args}, {:?});",
+                "{prefix}furnace.addRecipe({out}, {args}, {:?});",
                 d.experience
             ));
         }

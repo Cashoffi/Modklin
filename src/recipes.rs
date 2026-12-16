@@ -68,6 +68,7 @@ pub struct Draft {
     pub ticks: u32,
     pub id: String,
     pub replaces: bool,
+    pub original_furnace: Option<RemoveFilter>,
     pub custom: String,
 }
 
@@ -82,6 +83,7 @@ impl Default for Draft {
             ticks: 200,
             id: String::new(),
             replaces: false,
+            original_furnace: None,
             custom: String::new(),
         }
     }
@@ -725,6 +727,8 @@ pub struct RecipePayload {
     pub ticks: u32,
     pub id: String,
     pub replaces: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_furnace: Option<RemoveFilter>,
     pub custom: String,
     #[serde(default)]
     pub template_origin: Option<String>,
@@ -741,6 +745,7 @@ impl RecipePayload {
             ticks: draft.ticks,
             id: draft.id.clone(),
             replaces: draft.replaces,
+            original_furnace: draft.original_furnace.clone(),
             custom: draft.custom.clone(),
             template_origin,
         }
@@ -756,6 +761,7 @@ impl RecipePayload {
             ticks: self.ticks,
             id: self.id.clone(),
             replaces: self.replaces,
+            original_furnace: self.original_furnace.clone(),
             custom: self.custom.clone(),
         }
     }

@@ -88,7 +88,9 @@ fn managed(r: &recipe_dump::Recipe) -> bool {
     )
 }
 pub(super) fn readonly(c: &recipe_dump::Category) -> bool {
-    !c.recipes.iter().any(managed)
+    !c.recipes
+        .iter()
+        .any(|r| managed(r) || crate::bridge_v1::furnace_filter(r).is_some())
 }
 fn excluded(c: &recipe_dump::Category) -> bool {
     let (ns, path) = c.id.split_once(':').unwrap_or(("", &c.id));
@@ -621,7 +623,13 @@ pub(super) fn matches_added_recipe(entry: &CustomRecipeEntry, recipe_id: &str) -
     if norm.is_empty() {
         return false;
     }
-    entry.id.trim() == norm || entry.payload.as_ref().is_some_and(|p| p.id.trim() == norm)
+    entry.id.trim() == norm
+        || entry.payload.as_ref().is_some_and(|p| {
+            p.id.trim() == norm
+                || p.original_furnace
+                    .as_ref()
+                    .is_some_and(|f| f.summary() == norm)
+        })
 }
 pub(super) fn matches_recipe_entry(entry: &CustomRecipeEntry, recipe_id: &str) -> bool {
     matches_removed_recipe(entry, recipe_id) || matches_added_recipe(entry, recipe_id)
@@ -654,6 +662,18 @@ pub(super) fn entry_status(id: &str, my_recipes: &[CustomRecipeEntry]) -> Recipe
     RecipeStatus::Normal
 }
 
+pub(super) fn category_title<'a>(c: &'a recipe_dump::Category, t: &Text) -> &'a str {
+    if c.title != c.id {
+        return &c.title;
+    }
+    match c.id.as_str() {
+        "minecraft:crafting_shaped" => t.bridge_categories[0],
+        "minecraft:crafting_shapeless" => t.bridge_categories[1],
+        "minecraft:crafting_special" => t.bridge_categories[2],
+        "minecraft:smelting" => t.recipe_smelting,
+        _ => &c.title,
+    }
+}
 pub(super) fn category_icon_id(c: &recipe_dump::Category) -> &str {
     c.icon_item
         .as_ref()
@@ -768,7 +788,7 @@ impl RecipeView {
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
                     paint(ui, icon_rect, icon_id, &self.textures, visible);
                     ui.label(
-                        RichText::new(&c.title)
+                        RichText::new(category_title(c, t))
                             .size(14.5)
                             .strong()
                             .color(ui.visuals().strong_text_color()),
@@ -1451,7 +1471,7 @@ impl RecipeView {
                         ui.weak(t.recipe_nested_json);
                     }
                 }
-                if !b.creating() && b.target(registry).is_none() {
+                if !b.creating() && b.target(registry).is_none() && !d.bridge_v1() {
                     ui.add_space(4.);
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
@@ -1574,6 +1594,7 @@ impl RecipeView {
             let mut draft = build(effective_cat, &b.slots, modern);
             draft.id = self.draft.id.clone();
             draft.replaces = self.draft.replaces;
+            draft.original_furnace = self.draft.original_furnace.clone();
             if (matches!(self.draft.kind, Kind::Shaped | Kind::Shapeless)
                 && matches!(draft.kind, Kind::Shaped | Kind::Shapeless))
                 || (draft.replaces && self.draft.kind != Kind::Custom)

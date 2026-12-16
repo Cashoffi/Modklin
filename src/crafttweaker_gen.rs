@@ -25,7 +25,11 @@ pub fn stack(id: &str, old: bool) -> Option<String> {
         && valid_id(base)
         && (m == "*" || m.parse::<u16>().is_ok())
     {
-        return Some(format!("<{id}>"));
+        return Some(match m {
+            "0" => format!("<{base}>"),
+            "32767" => format!("<{base}:*>"),
+            _ => format!("<{id}>"),
+        });
     }
     None
 }

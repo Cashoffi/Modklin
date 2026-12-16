@@ -564,6 +564,7 @@ impl RecipeView {
                 ticks: parsed.ticks,
                 id: if replace { id } else { String::new() },
                 replaces: replace,
+                original_furnace: None,
                 custom: String::new(),
             };
             self.template_origin = None;
@@ -2124,11 +2125,14 @@ impl RecipeView {
                 }
                 if this.browser.active && !this.browser.editing {
                     let target = this.browser.target(registry);
+                    let edit_key = target
+                        .clone()
+                        .or_else(|| this.removal_filter(None).map(|f| f.summary()));
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(target.is_some(), Button::new(t.recipe_edit_exact))
+                            .add_enabled(edit_key.is_some(), Button::new(t.recipe_edit_exact))
                             .clicked()
-                            && let Some(id) = target.clone()
+                            && let Some(id) = edit_key
                         {
                             this.edit_target(ui.ctx(), assets, registry, id);
                         }
@@ -2577,7 +2581,13 @@ impl RecipeView {
         };
 
         let mut affected = vec![target_file];
-        let exact_id = self.draft.replaces.then(|| self.draft.id.clone());
+        let exact_id = self.draft.replaces.then(|| {
+            self.draft
+                .original_furnace
+                .as_ref()
+                .map(RemoveFilter::summary)
+                .unwrap_or_else(|| self.draft.id.clone())
+        });
         let pos = self.my_recipes.iter().position(|e| {
             e.id == entry_id
                 || exact_id
@@ -2633,6 +2643,14 @@ impl RecipeView {
                 self.browser.edit_base = Some(slots.clone());
                 self.browser.slots = slots;
             }
+        } else if self.profile.format == crate::mc_version_profile::Format::Ore
+            && self.browser.data.as_ref().is_some_and(|d| d.bridge_v1())
+            && let Some(r) = self.browser.current_recipe()
+        {
+            self.draft.original_furnace = crate::bridge_v1::furnace_filter(r);
+            self.draft.id = r.id.clone();
+            self.draft.replaces = true;
+            self.browser.bind_original(&self.draft);
         } else if let Some(raw) = self
             .browser
             .current_recipe()
@@ -2710,7 +2728,14 @@ impl RecipeView {
             .remove_filter
             .as_ref()
             .and_then(|f| f.exact_id())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or_else(|| {
+                entry
+                    .remove_filter
+                    .as_ref()
+                    .filter(|f| f.furnace)
+                    .map(RemoveFilter::summary)
+            });
         self.my_recipes.retain(|e| {
             let replace = e.id == entry_id
                 || exact_id.as_deref().is_some_and(|id| {
@@ -3118,7 +3143,7 @@ impl RecipeView {
                             };
                             let c = &d.categories[*ci];
                             if !sq.is_empty()
-                                && !c.title.to_lowercase().contains(&sq)
+                                && !browser::category_title(c, t).to_lowercase().contains(&sq)
                                 && !c.id.to_lowercase().contains(&sq)
                             {
                                 continue;
@@ -3174,7 +3199,7 @@ impl RecipeView {
                                             };
                                             ui.add(
                                                 Label::new(
-                                                    RichText::new(&c.title)
+                                                    RichText::new(browser::category_title(c, t))
                                                         .size(12.5)
                                                         .color(text_color),
                                                 )
@@ -3231,7 +3256,11 @@ impl RecipeView {
                                 WidgetInfo::labeled(WidgetType::Button, !locked, &c.id)
                             });
                             if resp
-                                .on_hover_text(format!("{}\n{}", c.title, c.id))
+                                .on_hover_text(format!(
+                                    "{}\n{}",
+                                    browser::category_title(c, t),
+                                    c.id
+                                ))
                                 .clicked()
                                 && !locked
                             {
@@ -4012,10 +4041,10 @@ impl RecipeView {
                 }
                 // Contextual action bar
                 let target = this.browser.target(registry);
-                let cur_id = target
+                let edit_key = target
                     .clone()
-                    .or_else(|| this.removal_filter(None).map(|f| f.summary()))
-                    .unwrap_or_default();
+                    .or_else(|| this.removal_filter(None).map(|f| f.summary()));
+                let cur_id = edit_key.clone().unwrap_or_default();
                 let cur_status = if cur_id.is_empty() {
                     browser::RecipeStatus::Normal
                 } else {
@@ -4040,11 +4069,11 @@ impl RecipeView {
                     }
                     if ui
                         .add_enabled(
-                            target.is_some(),
+                            edit_key.is_some(),
                             Button::new(t.recipe_edit_exact).min_size(vec2(0., 32.)),
                         )
                         .clicked()
-                        && let Some(id) = target.clone()
+                        && let Some(id) = edit_key
                     {
                         this.edit_target(ui.ctx(), assets, registry, id);
                     }
@@ -4584,6 +4613,12 @@ mod tests {
         for key in ["manifest", "registries", "names", "tags"] {
             std::fs::write(root.join(format!("{key}.json")), fixture[key].to_string())?;
         }
+        let mut fixture = fixture;
+        let mut shapeless = fixture["recipes"][1].clone();
+        shapeless["recipe_type"] = serde_json::json!("minecraft:crafting_shapeless");
+        shapeless["raw_json"]["type"] = shapeless["recipe_type"].clone();
+        shapeless["id"] = serde_json::json!("demo:shapeless");
+        fixture["recipes"].as_array_mut().unwrap().push(shapeless);
         let lines = fixture["recipes"]
             .as_array()
             .unwrap()
@@ -4612,8 +4647,28 @@ mod tests {
                 .contains("logWood")
         );
         let data = std::sync::Arc::new(crate::recipe_dump::load(game).unwrap());
-        assert_eq!(data.categories.len(), 2);
+        assert_eq!(data.categories.len(), 3);
+        assert!(data.categories.iter().all(|c| !browser::readonly(c)));
+        let assets = Source {
+            game: game.into(),
+            client: None,
+            asset_sources: Default::default(),
+        };
         let piston = &data.categories[0].recipes[0];
+        let planks = &data.tags["plankWood"][0];
+        assert_eq!(planks, "minecraft:planks:*");
+        let icons = root.join("icons/items/minecraft");
+        std::fs::create_dir_all(&icons)?;
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+            .save(icons.join("planks.png"))
+            .unwrap();
+        for id in [
+            planks.as_str(),
+            "minecraft:planks:32767",
+            "minecraft:planks:3",
+        ] {
+            assert!(crate::recipe_dump::icon(game, id, false).is_some());
+        }
         assert!(piston.slots[0].matches("minecraft:planks:3", &data.tags));
         for lang in [Language::English, Language::Russian] {
             let mut view = RecipeView::default();
@@ -4621,15 +4676,32 @@ mod tests {
             view.browser.data = Some(data.clone());
             view.browser.filter(None);
             view.browser.apply_status_filter(&[], Some(&reg));
-            assert_eq!(view.browser.pages, vec![(0, vec![0, 1]), (1, vec![0])]);
+            assert_eq!(
+                view.browser.pages,
+                vec![(0, vec![0, 1]), (1, vec![0]), (2, vec![0])]
+            );
             let ctx = Context::default();
+            let labels = data
+                .categories
+                .iter()
+                .map(|c| browser::category_title(c, lang.text()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                labels,
+                if lang.text().russian {
+                    ["Верстак (фигурные)", "Верстак (бесформенные)", "Печь"]
+                } else {
+                    ["Crafting (shaped)", "Crafting (shapeless)", "Furnace"]
+                }
+            );
             for (category, page, expected) in [
                 (0, 0, "<ore:plankWood>"),
                 (0, 1, "<minecraft:sandstone:2> * 4"),
+                (1, 0, "addShapeless"),
                 (
-                    1,
+                    2,
                     0,
-                    "furnace.addRecipe(<minecraft:iron_nugget:0>, <minecraft:iron_sword:*>, 0.1);",
+                    "furnace.addRecipe(<minecraft:iron_nugget>, <minecraft:iron_sword:*>, 0.1);",
                 ),
             ] {
                 view.browser.category = category;
@@ -4645,11 +4717,36 @@ mod tests {
                         });
                     },
                 );
-                assert!(view.browser.target(None).is_none());
+                let target = view.browser.target(None);
+                assert_eq!(target.is_some(), category != 2);
+                let key = target
+                    .clone()
+                    .unwrap_or_else(|| view.removal_filter(None).unwrap().summary());
+                view.edit_target(&ctx, &assets, Some(&reg), key.clone());
+                assert!(view.draft.replaces);
                 let zs = Backend::CraftTweaker
                     .preview(&view.draft, profile, "demo:test")
                     .unwrap();
                 assert!(zs.contains(expected), "{zs}");
+                assert!(!zs.contains(":0>"));
+                if let Some(id) = target {
+                    assert!(zs.contains(&format!("recipes.removeByRecipeName(\"{id}\")")));
+                } else {
+                    view.draft.output = Some("minecraft:gold_ingot:0".into());
+                    view.save_current_recipe(lang.text(), Some(&reg));
+                    let saved = Backend::CraftTweaker
+                        .entry_fragment(&view.my_recipes[0], profile)
+                        .unwrap();
+                    assert!(saved.contains(
+                        "furnace.remove(<minecraft:iron_nugget>, <minecraft:iron_sword:*>);"
+                    ));
+                    assert!(saved.contains("furnace.addRecipe(<minecraft:gold_ingot>"));
+                    assert_eq!(
+                        browser::entry_status(&key, &view.my_recipes),
+                        browser::RecipeStatus::Modified
+                    );
+                }
+                view.browser.editing = false;
             }
             let filter = view.removal_filter(None).unwrap();
             assert!(filter.recipe_id.is_none());
@@ -4660,7 +4757,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 zs,
-                "furnace.remove(<minecraft:iron_nugget:0>, <minecraft:iron_sword:*>);"
+                "furnace.remove(<minecraft:iron_nugget>, <minecraft:iron_sword:*>);"
             );
             assert_eq!(
                 browser::entry_status(&summary, &view.my_recipes),
@@ -4683,7 +4780,7 @@ mod tests {
             assert_eq!(
                 script.trim_end(),
                 format!(
-                    "// Generated by Modklin\n{zs}\nfurnace.addRecipe(<minecraft:iron_nugget:0>, <minecraft:iron_sword:*>, 0.1);"
+                    "// Generated by Modklin\n{zs}\nfurnace.addRecipe(<minecraft:iron_nugget>, <minecraft:iron_sword:*>, 0.1);"
                 )
             );
         }

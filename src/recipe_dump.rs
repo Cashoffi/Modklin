@@ -290,6 +290,11 @@ pub fn exact_id(id: &str) -> bool {
     crate::recipes::valid_id(id) && !id.starts_with("emi:")
 }
 pub fn icon(game: &Path, id: &str, fluid: bool) -> Option<crate::recipe_assets::Icon> {
+    let id = if fluid {
+        id
+    } else {
+        crate::bridge_v1::base_item(id)
+    };
     if !crate::recipes::valid_id(id) {
         return None;
     }

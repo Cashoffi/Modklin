@@ -285,7 +285,13 @@ impl Source {
                         assets.bytes(preferred, namespace, path, limit)
                     })
                     .or_else(|| {
-                        let fallback = icon(&mut assets, preferred, base)?;
+                        let fallback = icon(&mut assets, preferred, base).or_else(|| {
+                            let plain = crate::bridge_v1::base_item(&id);
+                            if plain == base {
+                                return None;
+                            }
+                            icon(&mut assets, preferred, plain)
+                        })?;
                         let image = image::RgbaImage::from_raw(
                             fallback.width as u32,
                             fallback.height as u32,
@@ -612,6 +618,9 @@ fn texture_paths(
     paths.push((namespace.into(), format!("block/{name}")));
     paths.push((namespace.into(), format!("items/{name}")));
     paths.push((namespace.into(), format!("blocks/{name}")));
+    if namespace == "minecraft" && name == "planks" {
+        paths.push((namespace.into(), "blocks/planks_oak".into()));
+    }
     paths
 }
 
@@ -888,6 +897,8 @@ mod tests {
             .write_image(&[3, 7, 229, 255], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
         zip.write_all(&bytes)?;
+        zip.start_file("assets/minecraft/textures/blocks/planks_oak.png", options)?;
+        zip.write_all(&bytes)?;
         zip.finish()?;
         let index = crate::registry::build(
             root,
@@ -905,9 +916,12 @@ mod tests {
             ("demo:missing".into(), "mods/example.jar".into()),
             ("demo:anvil".into(), "mods/example.jar".into()),
             ("demo:hammer:3".into(), "mods/example.jar".into()),
+            ("minecraft:planks:*".into(), "mods/palette.jar".into()),
+            ("minecraft:planks:32767".into(), "mods/palette.jar".into()),
         ]);
         assert_eq!(&icons[0].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
         assert!(icons[1].1.is_none());
+        assert!(icons[4..].iter().all(|(_, icon)| icon.is_some()));
         assert_eq!(&icons[3].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
         assert_eq!(&icons[2].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
         assert_eq!(

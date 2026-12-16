@@ -402,7 +402,14 @@ impl Snapshot {
             r.raw_json_error = ["raw_json_error", "encoding_error", "error"]
                 .iter()
                 .find_map(|k| row.get(k).filter(|v| !v.is_null()).map(Value::to_string));
-            r.source = if row["source"] == "recipe_manager"
+            let forge_craft = row["source"] == "forge_registry"
+                && row["id_origin"] == "registry"
+                && matches!(
+                    ir.recipe_type.as_str(),
+                    "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
+                );
+            r.source = if (forge_craft || row["source"] == "recipe_manager")
+                && ir.recipe_type != "minecraft:crafting_special"
                 && row["id_origin"] != "synthetic"
                 && r.raw_json_error.is_none()
                 && r.raw_json.is_some()
@@ -415,7 +422,7 @@ impl Snapshot {
                 && ir.recipe_type == "minecraft:smelting"
                 && self.manifest["tag_system"] == "ore_dictionary"
                 && r.raw_json_error.is_none()
-                && row["status"] != "partial"
+                && !matches!(row["status"].as_str(), Some("partial" | "error"))
             {
                 Source::BridgeFurnace
             } else {
