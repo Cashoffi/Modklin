@@ -16,11 +16,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 type Icons = Vec<(String, Option<Icon>)>;
 
-pub enum Action {
-    Close,
-    EnsureRegistry,
-    Saved,
-}
+pub use crate::config_editor::DialogAction as Action;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PickerTarget {
@@ -358,7 +354,7 @@ impl AdvancementsView {
                             }
                         }
                     }
-                    if ui.button(t.config_close).clicked() {
+                    if ui.button(t.recipe_tools).clicked() {
                         action = Some(Action::Close);
                     }
                 });

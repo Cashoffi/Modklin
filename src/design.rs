@@ -620,26 +620,6 @@ pub fn paint_pencil(p: &Painter, rect: Rect, color: Color32) {
     ));
 }
 
-pub fn paint_eraser(p: &Painter, rect: Rect, color: Color32) {
-    let (o, s) = square_in(rect);
-    let u = s / 16.;
-    let stroke = Stroke::new(1.3_f32, color);
-    p.add(Shape::closed_line(
-        vec![
-            o + vec2(2.5 * u, 10.5 * u),
-            o + vec2(8.5 * u, 4. * u),
-            o + vec2(13.5 * u, 8.5 * u),
-            o + vec2(9. * u, 13. * u),
-            o + vec2(4.5 * u, 13. * u),
-        ],
-        stroke,
-    ));
-    p.line_segment(
-        [o + vec2(5.5 * u, 7.5 * u), o + vec2(10.5 * u, 11.5 * u)],
-        stroke,
-    );
-}
-
 pub fn paint_bucket(p: &Painter, rect: Rect, color: Color32) {
     let (o, s) = square_in(rect);
     let u = s / 16.;
@@ -654,21 +634,6 @@ pub fn paint_bucket(p: &Painter, rect: Rect, color: Color32) {
         stroke,
     ));
     p.circle_filled(o + vec2(12.5 * u, 12. * u), 1.4 * u, color);
-}
-
-pub fn paint_pipette(p: &Painter, rect: Rect, color: Color32) {
-    let (o, s) = square_in(rect);
-    let u = s / 16.;
-    let stroke = Stroke::new(1.3_f32, color);
-    p.line_segment(
-        [o + vec2(3. * u, 13. * u), o + vec2(10. * u, 6. * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(8.5 * u, 4.5 * u), o + vec2(11.5 * u, 7.5 * u)],
-        stroke,
-    );
-    p.circle_stroke(o + vec2(12. * u, 4. * u), 1.8 * u, stroke);
 }
 
 pub fn paint_book(p: &Painter, rect: Rect, color: Color32) {

@@ -10,64 +10,15 @@ const MAX_DEPTH: usize = 10;
 const MAX_JSON: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub enum Section {
-    ItemsAndLoot,
-    CustomContent,
-    World,
-    OnboardingAndProgress,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Feature {
     LootTables,
-    Tooltips,
-    VillagerTrades,
-    CustomContent,
-    ItemProperties,
     OreGeneration,
     MobSpawns,
     WorldRules,
-    StarterKit,
-    PatchouliBooks,
-    Advancements,
 }
-
-impl Section {
-    pub const ALL: [Self; 4] = [
-        Self::ItemsAndLoot,
-        Self::CustomContent,
-        Self::World,
-        Self::OnboardingAndProgress,
-    ];
-
-    pub fn features(self) -> &'static [Feature] {
-        match self {
-            Self::ItemsAndLoot => &[
-                Feature::LootTables,
-                Feature::Tooltips,
-                Feature::VillagerTrades,
-            ],
-            Self::CustomContent => &[Feature::CustomContent, Feature::ItemProperties],
-            Self::World => &[
-                Feature::OreGeneration,
-                Feature::MobSpawns,
-                Feature::WorldRules,
-            ],
-            Self::OnboardingAndProgress => &[
-                Feature::StarterKit,
-                Feature::PatchouliBooks,
-                Feature::Advancements,
-            ],
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Requirement {
-    KubeJs,
     KubeJsOrPaxi,
-    KubeJsAndMoreJs,
-    Patchouli,
     NeoForgeBiomeModifiers,
 }
 
@@ -80,32 +31,20 @@ pub struct FeatureStatus {
 impl Feature {
     pub fn requirement(self) -> Requirement {
         match self {
-            Self::LootTables | Self::WorldRules | Self::StarterKit | Self::Advancements => {
-                Requirement::KubeJsOrPaxi
-            }
-            Self::Tooltips | Self::CustomContent | Self::ItemProperties => Requirement::KubeJs,
-            Self::VillagerTrades => Requirement::KubeJsAndMoreJs,
+            Self::LootTables | Self::WorldRules => Requirement::KubeJsOrPaxi,
             Self::OreGeneration | Self::MobSpawns => Requirement::NeoForgeBiomeModifiers,
-            Self::PatchouliBooks => Requirement::Patchouli,
         }
     }
 
     pub fn status(self, project: &Project) -> FeatureStatus {
         let has_kubejs = has_mod(project, "kubejs");
         let has_paxi = has_mod(project, "paxi");
-        let has_morejs = has_mod(project, "morejs");
-        let has_patchouli = has_mod(project, "patchouli");
         let is_neoforge = project
             .loader
             .as_deref()
             .is_some_and(|loader| loader.to_ascii_lowercase().contains("neoforge"));
         let requirement = self.requirement();
         match requirement {
-            Requirement::KubeJs => FeatureStatus {
-                requirement,
-                met: has_kubejs,
-                provider: has_kubejs.then_some("KubeJS"),
-            },
             Requirement::KubeJsOrPaxi => {
                 let provider = if has_kubejs && has_paxi {
                     Some("KubeJS · Paxi")
@@ -122,19 +61,6 @@ impl Feature {
                     provider,
                 }
             }
-            Requirement::KubeJsAndMoreJs => {
-                let met = has_kubejs && has_morejs;
-                FeatureStatus {
-                    requirement,
-                    met,
-                    provider: met.then_some("KubeJS · MoreJS"),
-                }
-            }
-            Requirement::Patchouli => FeatureStatus {
-                requirement,
-                met: has_patchouli,
-                provider: has_patchouli.then_some("Patchouli"),
-            },
             Requirement::NeoForgeBiomeModifiers => FeatureStatus {
                 requirement,
                 met: is_neoforge,
@@ -177,12 +103,9 @@ impl ScanResult {
 
 const SCAN_ROOTS: &[&str] = &[
     "kubejs/server_scripts",
-    "kubejs/startup_scripts",
-    "kubejs/client_scripts",
     "kubejs/data",
     "config/paxi/datapacks",
     "datapacks",
-    "patchouli_books",
 ];
 
 pub fn scan(root: &Path) -> io::Result<ScanResult> {
@@ -271,56 +194,17 @@ fn classify(full_path: &Path, rel: &str) -> Option<Feature> {
     {
         return Some(Feature::LootTables);
     }
-    if (lower.ends_with(".mcfunction") || lower.ends_with(".json")) && lower.contains("starter_kit")
-    {
-        return Some(Feature::StarterKit);
-    }
-    if (lower.contains("/advancement/") || lower.contains("/advancements/"))
-        && lower.ends_with(".json")
-    {
-        return Some(Feature::Advancements);
-    }
     if (lower.ends_with(".mcfunction") || lower.ends_with(".json"))
         && (lower.contains("world_rules") || lower.contains("gamerule"))
     {
         return Some(Feature::WorldRules);
     }
-    if lower.starts_with("patchouli_books/") || lower.contains("/patchouli_books/") {
-        return Some(Feature::PatchouliBooks);
-    }
-    if lower.starts_with("kubejs/client_scripts/")
-        && (lower.contains("tooltip")
-            || lower.contains("jei")
-            || lower.contains("emi")
-            || lower.contains("rei"))
-    {
-        return Some(Feature::Tooltips);
-    }
-    if lower.starts_with("kubejs/startup_scripts/") {
-        if lower.contains("prop")
-            || lower.contains("stack")
-            || lower.contains("food")
-            || lower.contains("fuel")
-        {
-            return Some(Feature::ItemProperties);
-        }
-        return Some(Feature::CustomContent);
-    }
     if lower.starts_with("kubejs/server_scripts/") {
         if lower.contains("loot") {
             return Some(Feature::LootTables);
         }
-        if lower.contains("trade") || lower.contains("villager") {
-            return Some(Feature::VillagerTrades);
-        }
-        if lower.contains("starter") || lower.contains("kit") {
-            return Some(Feature::StarterKit);
-        }
         if lower.contains("gamerule") || lower.contains("world_rule") {
             return Some(Feature::WorldRules);
-        }
-        if lower.contains("advancement") {
-            return Some(Feature::Advancements);
         }
     }
     None
@@ -365,7 +249,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn scans_biome_modifiers_loot_and_patchouli() -> io::Result<()> {
+    fn scans_biome_modifiers_loot() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::create_dir_all(root.join("kubejs/data/pack/neoforge/biome_modifier"))?;
@@ -386,17 +270,10 @@ mod tests {
             root.join("config/paxi/datapacks/custom/data/pack/loot_table/chest.json"),
             b"{}",
         )?;
-        fs::create_dir_all(root.join("patchouli_books/guide/en_us/entries"))?;
-        fs::write(
-            root.join("patchouli_books/guide/en_us/entries/intro.json"),
-            b"{}",
-        )?;
-
         let result = scan(root)?;
         assert_eq!(result.count(Feature::OreGeneration), 1);
         assert_eq!(result.count(Feature::MobSpawns), 1);
         assert_eq!(result.count(Feature::LootTables), 1);
-        assert_eq!(result.count(Feature::PatchouliBooks), 1);
         assert!(can_open_in_configs(
             "kubejs/data/pack/neoforge/biome_modifier/ores_valid.json"
         ));
@@ -427,10 +304,7 @@ mod tests {
         zip.finish()?;
 
         let project = crate::project::open(root.into())?;
-        assert!(Feature::CustomContent.status(&project).met);
         assert!(Feature::LootTables.status(&project).met);
-        assert!(!Feature::VillagerTrades.status(&project).met);
-        assert!(!Feature::PatchouliBooks.status(&project).met);
         assert!(Feature::OreGeneration.status(&project).met);
         Ok(())
     }

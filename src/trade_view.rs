@@ -18,11 +18,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 type Icons = Vec<(String, Option<Icon>)>;
 
-pub enum Action {
-    Close,
-    EnsureRegistry,
-    Saved,
-}
+pub use crate::config_editor::DialogAction as Action;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotKind {
@@ -251,7 +247,7 @@ impl TradeView {
                         ui.spinner();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(t.config_close).clicked() {
+                        if ui.button(t.recipe_tools).clicked() {
                             action = Some(Action::Close);
                         }
                     });
@@ -391,7 +387,7 @@ impl TradeView {
                             ctx.request_repaint();
                         });
                     }
-                    if ui.button(t.config_close).clicked() {
+                    if ui.button(t.recipe_tools).clicked() {
                         action = Some(Action::Close);
                     }
                 });

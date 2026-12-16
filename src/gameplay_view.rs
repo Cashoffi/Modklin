@@ -1,17 +1,10 @@
 use crate::{
-    advancements_view::{self, AdvancementsView},
-    custom_content_view::{self, CustomContentView},
     design,
-    gameplay::{self, Feature, Requirement, ScanResult, Section},
-    item_properties_view::{self, ItemPropertiesView},
+    gameplay::{self, Feature, Requirement, ScanResult},
     locale::Text,
     loot_table_view::{self, LootTableView},
-    patchouli_view::{self, PatchouliView},
     project::Project,
     registry::Registry,
-    starter_kit_view::{self, StarterKitView},
-    tooltip_view::{self, TooltipView},
-    trade_view::{self, TradeView},
     world_rules_view::{self, WorldRulesView},
     worldgen_view::{self, Tab as WorldgenTab, WorldgenView},
 };
@@ -34,24 +27,10 @@ pub struct GameplayView {
     selected: Option<Feature>,
     loot_open: bool,
     loot_tables: LootTableView,
-    tooltips_open: bool,
-    tooltips: TooltipView,
-    trades_open: bool,
-    trades: TradeView,
-    custom_open: bool,
-    custom: CustomContentView,
-    props_open: bool,
-    props: ItemPropertiesView,
     worldgen_open: bool,
     worldgen: WorldgenView,
     rules_open: bool,
     rules: WorldRulesView,
-    starter_kit_open: bool,
-    starter_kit: StarterKitView,
-    patchouli_open: bool,
-    patchouli: PatchouliView,
-    advancements_open: bool,
-    advancements: AdvancementsView,
 }
 
 impl GameplayView {
@@ -61,15 +40,8 @@ impl GameplayView {
         self.scan = None;
         self.scan_error = None;
         self.loot_tables.invalidate();
-        self.tooltips.invalidate();
-        self.trades.invalidate();
-        self.custom.invalidate();
-        self.props.invalidate();
         self.worldgen.invalidate();
         self.rules.invalidate();
-        self.starter_kit.invalidate();
-        self.patchouli.invalidate();
-        self.advancements.invalidate();
     }
 
     fn poll(&mut self) {
@@ -153,25 +125,24 @@ impl GameplayView {
             .show(ui, |ui| {
                 let content_width = ui.available_width().min(1020.);
                 ui.set_width(content_width);
-                let cols = if content_width >= 820. {
-                    3
-                } else if content_width >= 520. {
-                    2
-                } else {
-                    1
-                };
+                let cols = if content_width >= 520. { 2 } else { 1 };
                 let gap = 12.;
                 let card_width =
                     ((content_width - gap * (cols as f32 - 1.)) / cols as f32).max(160.);
-                for section in Section::ALL {
+                {
                     ui.add_space(10.);
                     ui.label(
-                        RichText::new(section_title(t, section))
+                        RichText::new(t.gameplay_section_world)
                             .size(13.)
                             .color(ui.visuals().text_color()),
                     );
                     ui.add_space(6.);
-                    let features = section.features();
+                    let features = [
+                        Feature::LootTables,
+                        Feature::OreGeneration,
+                        Feature::MobSpawns,
+                        Feature::WorldRules,
+                    ];
                     for chunk in features.chunks(cols) {
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -209,52 +180,6 @@ impl GameplayView {
                 None => {}
             }
         }
-        if self.tooltips_open {
-            match self
-                .tooltips
-                .show(ui.ctx(), t, project, registry, busy_registry)
-            {
-                Some(tooltip_view::Action::Close) => self.tooltips_open = false,
-                Some(tooltip_view::Action::EnsureRegistry) => {
-                    action = action.or(Some(Action::EnsureRegistry));
-                }
-                Some(tooltip_view::Action::Saved) => self.invalidate(),
-                None => {}
-            }
-        }
-        if self.trades_open {
-            match self
-                .trades
-                .show(ui.ctx(), t, project, registry, busy_registry)
-            {
-                Some(trade_view::Action::Close) => self.trades_open = false,
-                Some(trade_view::Action::EnsureRegistry) => {
-                    action = action.or(Some(Action::EnsureRegistry));
-                }
-                Some(trade_view::Action::Saved) => self.invalidate(),
-                None => {}
-            }
-        }
-        if self.custom_open {
-            match self.custom.show(ui.ctx(), t, project) {
-                Some(custom_content_view::Action::Close) => self.custom_open = false,
-                Some(custom_content_view::Action::Saved) => self.invalidate(),
-                None => {}
-            }
-        }
-        if self.props_open {
-            match self
-                .props
-                .show(ui.ctx(), t, project, registry, busy_registry)
-            {
-                Some(item_properties_view::Action::Close) => self.props_open = false,
-                Some(item_properties_view::Action::EnsureRegistry) => {
-                    action = action.or(Some(Action::EnsureRegistry));
-                }
-                Some(item_properties_view::Action::Saved) => self.invalidate(),
-                None => {}
-            }
-        }
         if self.worldgen_open {
             match self
                 .worldgen
@@ -272,45 +197,6 @@ impl GameplayView {
             match self.rules.show(ui.ctx(), t, project) {
                 Some(world_rules_view::Action::Close) => self.rules_open = false,
                 Some(world_rules_view::Action::Saved) => self.invalidate(),
-                None => {}
-            }
-        }
-        if self.starter_kit_open {
-            match self
-                .starter_kit
-                .show(ui.ctx(), t, project, registry, busy_registry)
-            {
-                Some(starter_kit_view::Action::Close) => self.starter_kit_open = false,
-                Some(starter_kit_view::Action::EnsureRegistry) => {
-                    action = action.or(Some(Action::EnsureRegistry));
-                }
-                Some(starter_kit_view::Action::Saved) => self.invalidate(),
-                None => {}
-            }
-        }
-        if self.patchouli_open {
-            match self
-                .patchouli
-                .show(ui.ctx(), t, project, registry, busy_registry)
-            {
-                Some(patchouli_view::Action::Close) => self.patchouli_open = false,
-                Some(patchouli_view::Action::EnsureRegistry) => {
-                    action = action.or(Some(Action::EnsureRegistry));
-                }
-                Some(patchouli_view::Action::Saved) => self.invalidate(),
-                None => {}
-            }
-        }
-        if self.advancements_open {
-            match self
-                .advancements
-                .show(ui.ctx(), t, project, registry, busy_registry)
-            {
-                Some(advancements_view::Action::Close) => self.advancements_open = false,
-                Some(advancements_view::Action::EnsureRegistry) => {
-                    action = action.or(Some(Action::EnsureRegistry));
-                }
-                Some(advancements_view::Action::Saved) => self.invalidate(),
                 None => {}
             }
         }
@@ -342,7 +228,7 @@ impl GameplayView {
             Color32::from_black_alpha(20)
         };
         let (title, description) = feature_copy(t, feature);
-        let inner_width = (card_width - 28.).max(120.);
+        let inner_width = (card_width - 30.).max(120.);
         let frame = Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0_f32, border))
@@ -434,44 +320,22 @@ impl GameplayView {
                 StrokeKind::Inside,
             );
         }
-        if click.clicked() {
-            if feature == Feature::LootTables {
-                self.loot_open = true;
-                self.selected = None;
-            } else if feature == Feature::Tooltips {
-                self.tooltips_open = true;
-                self.selected = None;
-            } else if feature == Feature::VillagerTrades {
-                self.trades_open = true;
-                self.selected = None;
-            } else if feature == Feature::CustomContent {
-                self.custom_open = true;
-                self.selected = None;
-            } else if feature == Feature::ItemProperties {
-                self.props_open = true;
-                self.selected = None;
-            } else if feature == Feature::OreGeneration {
-                self.worldgen.open_tab(WorldgenTab::Ores);
-                self.worldgen_open = true;
-                self.selected = None;
-            } else if feature == Feature::MobSpawns {
-                self.worldgen.open_tab(WorldgenTab::Mobs);
-                self.worldgen_open = true;
-                self.selected = None;
-            } else if feature == Feature::WorldRules {
-                self.rules_open = true;
-                self.selected = None;
-            } else if feature == Feature::StarterKit {
-                self.starter_kit_open = true;
-                self.selected = None;
-            } else if feature == Feature::PatchouliBooks {
-                self.patchouli_open = true;
-                self.selected = None;
-            } else if feature == Feature::Advancements {
-                self.advancements_open = true;
-                self.selected = None;
-            } else {
-                self.selected = if selected { None } else { Some(feature) };
+        if click.secondary_clicked() {
+            self.selected = if selected { None } else { Some(feature) };
+        } else if click.clicked() {
+            self.selected = None;
+            match feature {
+                Feature::LootTables => self.loot_open = true,
+                Feature::WorldRules => self.rules_open = true,
+                Feature::OreGeneration | Feature::MobSpawns => {
+                    self.worldgen
+                        .open_tab(if feature == Feature::OreGeneration {
+                            WorldgenTab::Ores
+                        } else {
+                            WorldgenTab::Mobs
+                        });
+                    self.worldgen_open = true;
+                }
             }
         }
     }
@@ -511,7 +375,7 @@ impl GameplayView {
                     });
                 });
                 ui.add_space(4.);
-                ui.weak(t.gp_editor_soon);
+
                 if !status.met {
                     ui.add_space(2.);
                     ui.weak(t.gp_add_in_prism);
@@ -548,28 +412,12 @@ impl GameplayView {
     }
 }
 
-fn section_title(t: &Text, section: Section) -> &'static str {
-    match section {
-        Section::ItemsAndLoot => t.gameplay_section_items,
-        Section::CustomContent => t.gameplay_section_content,
-        Section::World => t.gameplay_section_world,
-        Section::OnboardingAndProgress => t.gameplay_section_progress,
-    }
-}
-
 fn feature_copy(t: &Text, feature: Feature) -> (&'static str, &'static str) {
     match feature {
         Feature::LootTables => (t.gp_loot_tables, t.gp_loot_tables_desc),
-        Feature::Tooltips => (t.gp_tooltips, t.gp_tooltips_desc),
-        Feature::VillagerTrades => (t.gp_villagers, t.gp_villagers_desc),
-        Feature::CustomContent => (t.gp_custom_items, t.gp_custom_items_desc),
-        Feature::ItemProperties => (t.gp_item_props, t.gp_item_props_desc),
         Feature::OreGeneration => (t.gp_ore_gen, t.gp_ore_gen_desc),
         Feature::MobSpawns => (t.gp_mob_spawns, t.gp_mob_spawns_desc),
         Feature::WorldRules => (t.gp_world_rules, t.gp_world_rules_desc),
-        Feature::StarterKit => (t.gp_starter_kit, t.gp_starter_kit_desc),
-        Feature::PatchouliBooks => (t.gp_patchouli, t.gp_patchouli_desc),
-        Feature::Advancements => (t.gp_advancements, t.gp_advancements_desc),
     }
 }
 
@@ -623,10 +471,7 @@ fn requirement_badge(ui: &mut Ui, t: &Text, status: &gameplay::FeatureStatus) {
         return;
     }
     let text = match status.requirement {
-        Requirement::KubeJs => t.gp_need_kubejs,
         Requirement::KubeJsOrPaxi => t.gp_need_kubejs_paxi,
-        Requirement::KubeJsAndMoreJs => t.gp_need_kubejs_morejs,
-        Requirement::Patchouli => t.gp_need_patchouli,
         Requirement::NeoForgeBiomeModifiers => t.gp_need_neoforge,
     };
     let amber = if ui.visuals().dark_mode {
@@ -666,7 +511,7 @@ fn feature_icon(p: &Painter, feature: Feature, origin: Pos2, s: Stroke) {
         p.line_segment([a, b], s);
     };
     match feature {
-        Feature::LootTables | Feature::StarterKit => {
+        Feature::LootTables => {
             p.rect_stroke(
                 Rect::from_min_max(pt(2., 3.), pt(14., 13.)),
                 2,
@@ -675,36 +520,6 @@ fn feature_icon(p: &Painter, feature: Feature, origin: Pos2, s: Stroke) {
             );
             line(pt(2., 7.), pt(14., 7.));
             line(pt(7., 7.), pt(9., 7.));
-        }
-        Feature::Tooltips => {
-            p.circle_stroke(pt(8., 8.), 6., s);
-            line(pt(8., 7.), pt(8., 11.5));
-            p.circle_filled(pt(8., 4.8), 0.9, s.color);
-        }
-        Feature::VillagerTrades => {
-            line(pt(3., 5.5), pt(13., 5.5));
-            line(pt(10., 3.), pt(13., 5.5));
-            line(pt(3., 10.5), pt(13., 10.5));
-            line(pt(3., 10.5), pt(6., 13.));
-        }
-        Feature::CustomContent => {
-            for x in [2., 9.] {
-                for y in [2., 9.] {
-                    p.rect_stroke(
-                        Rect::from_min_size(pt(x, y), Vec2::splat(5.)),
-                        1,
-                        s,
-                        StrokeKind::Inside,
-                    );
-                }
-            }
-        }
-        Feature::ItemProperties => {
-            for (x, y) in [(5., 5.), (11., 11.)] {
-                line(pt(2., y), pt(x - 2., y));
-                line(pt(x + 2., y), pt(14., y));
-                p.circle_stroke(pt(x, y), 1.8, s);
-            }
         }
         Feature::OreGeneration => {
             p.add(Shape::closed_line(
@@ -726,7 +541,7 @@ fn feature_icon(p: &Painter, feature: Feature, origin: Pos2, s: Stroke) {
             line(pt(3., 12.), pt(5., 11.));
             line(pt(13., 12.), pt(11., 11.));
         }
-        Feature::WorldRules | Feature::PatchouliBooks => {
+        Feature::WorldRules => {
             p.rect_stroke(
                 Rect::from_min_max(pt(3., 2.), pt(13., 14.)),
                 1,
@@ -735,13 +550,6 @@ fn feature_icon(p: &Painter, feature: Feature, origin: Pos2, s: Stroke) {
             );
             line(pt(6., 5.5), pt(10., 5.5));
             line(pt(6., 8.5), pt(10., 8.5));
-        }
-        Feature::Advancements => {
-            p.circle_stroke(pt(8., 4.), 2., s);
-            p.circle_stroke(pt(4., 12.), 2., s);
-            p.circle_stroke(pt(12., 12.), 2., s);
-            line(pt(8., 6.), pt(8., 9.));
-            line(pt(4., 10.), pt(12., 10.));
         }
     }
 }
@@ -754,7 +562,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn renders_all_cards_and_opens_found_file_in_both_languages() -> io::Result<()> {
+    fn renders_world_cards_and_opens_loot_in_both_languages() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::write(
@@ -775,20 +583,8 @@ mod tests {
 
         for language in [Language::Russian, Language::English] {
             let text = language.text();
-            for (size, light, target_feature, target_label) in [
-                (
-                    vec2(760., 460.),
-                    false,
-                    Feature::LootTables,
-                    text.gp_loot_tables,
-                ),
-                (
-                    vec2(2200., 900.),
-                    true,
-                    Feature::StarterKit,
-                    text.gp_starter_kit,
-                ),
-            ] {
+            for (size, light) in [(vec2(1200., 740.), false), (vec2(1920., 1080.), true)] {
+                let target_label = text.gp_loot_tables;
                 let context = Context::default();
                 design::apply_theme(&context, light);
                 let mut view = GameplayView::default();
@@ -851,23 +647,23 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(15));
                 }
                 let target_pos = target_pos.expect("feature card and count badge should appear");
-                let third_col = position(&frame(&mut view, vec![]), text.gp_villagers);
-                assert!(
-                    third_col.is_some_and(|pos| pos.x < 1040.),
-                    "third column should stay bounded on wide screens: {third_col:?}"
-                );
+                let output = frame(&mut view, vec![]);
+                for label in [
+                    text.gameplay_section_world,
+                    text.gp_loot_tables,
+                    text.gp_ore_gen,
+                    text.gp_mob_spawns,
+                    text.gp_world_rules,
+                ] {
+                    assert!(
+                        position(&output, label).is_some_and(|pos| pos.x < 1040. && pos.y < size.y)
+                    );
+                }
+                assert!(position(&output, text.gp_villagers).is_none());
                 click(&mut view, target_pos);
                 let output = frame(&mut view, vec![]);
-                if target_feature == Feature::LootTables {
-                    assert!(view.loot_open);
-                    assert!(position(&output, text.lt_mobs).is_some());
-                } else if target_feature == Feature::StarterKit {
-                    assert!(view.starter_kit_open);
-                    assert!(position(&output, text.sk_title).is_some());
-                } else {
-                    assert_eq!(view.selected, Some(target_feature));
-                    assert!(position(&output, text.gp_open_in_configs).is_some());
-                }
+                assert!(view.loot_open);
+                assert!(position(&output, text.lt_mobs).is_some());
             }
         }
         Ok(())

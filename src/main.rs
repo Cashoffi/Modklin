@@ -9,8 +9,6 @@ mod config_files;
 mod config_text;
 mod crash_analyzer;
 mod crash_view;
-mod custom_content;
-mod custom_content_view;
 mod design;
 mod diagnostics;
 #[allow(dead_code)]
@@ -24,8 +22,6 @@ mod gameplay_view;
 mod home;
 mod item_names;
 mod item_picker;
-mod item_properties;
-mod item_properties_view;
 mod item_sort;
 mod jar;
 mod launch_tuner;
@@ -62,7 +58,6 @@ mod starter_kit_view;
 mod startup_content;
 mod station_layouts;
 mod tags;
-mod tooltip_view;
 mod tooltips;
 mod trade_view;
 mod trades;
@@ -312,6 +307,7 @@ impl Modklin {
                 } else {
                     self.workspace.refresh(&project, !watch);
                     self.gameplay.invalidate();
+                    self.configs.invalidate_dialogs();
                 }
                 if changed_project || !watch {
                     self.configs.load_dump(project.source.clone());

@@ -184,8 +184,41 @@ fn entry_button(
     .inner
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolDialog {
+    StarterKit,
+    Trades,
+    Patchouli,
+    Advancements,
+}
+
+#[derive(Clone, Copy)]
+enum Tool {
+    Recipes,
+    Unifier,
+    Startup,
+    Viewer,
+    Tags,
+    Worldgen,
+    Quests,
+    Stages,
+    Loot,
+    Dialog(ToolDialog),
+}
+
+pub enum DialogAction {
+    Close,
+    EnsureRegistry,
+    Saved,
+}
+
 #[derive(Default)]
 pub struct ConfigEditor {
+    dialog: Option<ToolDialog>,
+    starter_kit: crate::starter_kit_view::StarterKitView,
+    trades: crate::trade_view::TradeView,
+    patchouli: crate::patchouli_view::PatchouliView,
+    advancements: crate::advancements_view::AdvancementsView,
     tree: Option<files::Listing>,
     pending: Option<Receiver<io::Result<Update>>>,
     error: Option<io::Error>,
@@ -939,6 +972,13 @@ impl ConfigEditor {
         }
     }
 
+    pub fn invalidate_dialogs(&mut self) {
+        self.starter_kit.invalidate();
+        self.trades.invalidate();
+        self.patchouli.invalidate();
+        self.advancements.invalidate();
+    }
+
     pub fn show_tools(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
         let Some(root) = project
             .prism_game
@@ -961,60 +1001,107 @@ impl ConfigEditor {
         {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
             ui.weak(&project.name);
-            ui.add_space(12.);
-            if ui
-                .add(Button::new(t.recipe_builder).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.recipe_visible = true;
-            }
-            if ui
-                .add(Button::new(t.tag_editor).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.tags.open = true;
-            }
-            if ui
-                .add(Button::new(t.loot.title).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.loot.open = true;
-            }
-            if ui
-                .add(Button::new(t.wg.title).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.worldgen.open = true;
-            }
-            if ui
-                .add(Button::new(t.quests().title).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.quests.open = true;
-            }
-            if ui
-                .add(Button::new(t.stages().title).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.stages.open = true;
-            }
-            if ui
-                .add(Button::new(t.unifier().title).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.unifier.open = true;
-            }
-            if ui
-                .add(Button::new(t.startup().title).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.startup.open = true;
-            }
-            if ui
-                .add(Button::new(t.viewer().title).min_size(vec2(180., 38.)))
-                .clicked()
-            {
-                self.viewer.open = true;
+            ScrollArea::vertical()
+                .id_salt("tools_catalog")
+                .show(ui, |ui| {
+                    let width = ui.available_width().min(1020.);
+                    let cols = if width >= 810. {
+                        3
+                    } else if width >= 540. {
+                        2
+                    } else {
+                        1
+                    };
+                    let gap = 12.;
+                    let card_width = (width - gap * (cols - 1) as f32) / cols as f32;
+                    let mut group = |heading: &str, labels: &[(&str, Tool)]| {
+                        ui.add_space(10.);
+                        ui.label(
+                            RichText::new(heading)
+                                .size(13.)
+                                .color(ui.visuals().text_color()),
+                        );
+                        ui.add_space(6.);
+                        let mut clicked = None;
+                        for row in labels.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for &(label, tool) in row {
+                                    if ui
+                                        .add_sized([card_width, 44.], Button::new(label).wrap())
+                                        .clicked()
+                                    {
+                                        clicked = Some(tool);
+                                    }
+                                }
+                            });
+                            ui.add_space(6.);
+                        }
+                        clicked
+                    };
+                    let content = group(
+                        t.tools_content,
+                        &[
+                            (t.recipe_builder, Tool::Recipes),
+                            (t.unifier().title, Tool::Unifier),
+                            (t.startup().title, Tool::Startup),
+                            (t.viewer().title, Tool::Viewer),
+                            (t.tag_editor, Tool::Tags),
+                            (t.wg.title, Tool::Worldgen),
+                        ],
+                    );
+                    let progress = group(
+                        t.tools_progress,
+                        &[
+                            (t.quests().title, Tool::Quests),
+                            (t.stages().title, Tool::Stages),
+                            (t.gp_patchouli, Tool::Dialog(ToolDialog::Patchouli)),
+                            (t.gp_advancements, Tool::Dialog(ToolDialog::Advancements)),
+                        ],
+                    );
+                    let economy = group(
+                        t.tools_economy,
+                        &[
+                            (t.gp_starter_kit, Tool::Dialog(ToolDialog::StarterKit)),
+                            (t.gp_villagers, Tool::Dialog(ToolDialog::Trades)),
+                            (t.loot.title, Tool::Loot),
+                        ],
+                    );
+                    if let Some(tool) = content.or(progress).or(economy) {
+                        match tool {
+                            Tool::Recipes => self.recipe_visible = true,
+                            Tool::Unifier => self.unifier.open = true,
+                            Tool::Startup => self.startup.open = true,
+                            Tool::Viewer => self.viewer.open = true,
+                            Tool::Tags => self.tags.open = true,
+                            Tool::Worldgen => self.worldgen.open = true,
+                            Tool::Quests => self.quests.open = true,
+                            Tool::Stages => self.stages.open = true,
+                            Tool::Loot => self.loot.open = true,
+                            Tool::Dialog(dialog) => self.dialog = Some(dialog),
+                        }
+                    }
+                });
+            if let Some(dialog) = self.dialog {
+                let index = self.registry.index.as_ref();
+                let busy = self.busy();
+                let action = match dialog {
+                    ToolDialog::StarterKit => {
+                        self.starter_kit.show(ui.ctx(), t, project, index, busy)
+                    }
+                    ToolDialog::Trades => self.trades.show(ui.ctx(), t, project, index, busy),
+                    ToolDialog::Patchouli => self.patchouli.show(ui.ctx(), t, project, index, busy),
+                    ToolDialog::Advancements => {
+                        self.advancements.show(ui.ctx(), t, project, index, busy)
+                    }
+                };
+                match action {
+                    Some(DialogAction::Close) => self.dialog = None,
+                    Some(DialogAction::EnsureRegistry) => self.ensure_registry(ui.ctx(), project),
+                    Some(DialogAction::Saved) => self.invalidate_dialogs(),
+                    None => {}
+                }
+                return;
             }
         }
 
@@ -1310,6 +1397,128 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::{fs, time::Duration};
+    #[test]
+    fn tools_catalog_round_trip_with_legacy_scripts() -> io::Result<()> {
+        fn find(shape: &Shape, label: &str) -> Option<Rect> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::write(
+            root.join("mmc-pack.json"),
+            br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#,
+        )?;
+        let legacy = [
+            "startup_scripts/modklin-custom.js",
+            "startup_scripts/modklin-item-properties.js",
+            "client_scripts/modklin-tooltips.js",
+        ]
+        .map(|name| root.join("minecraft/kubejs").join(name));
+        let raw = "// Generated by Modklin\nvar MODKLIN_NOTES = [];";
+        for path in &legacy {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, raw)?;
+        }
+        let project = crate::project::open(root.into())?;
+        for language in [Language::Russian, Language::English] {
+            let t = language.text();
+            for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
+                let ctx = Context::default();
+                crate::design::apply_theme(&ctx, size.x > 1500.);
+                let mut editor = ConfigEditor::default();
+                editor.registry.index = Some(Default::default());
+                let frame = |editor: &mut ConfigEditor, events| {
+                    ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            SidePanel::left("sidebar")
+                                .exact_width(220.)
+                                .show(ctx, |_| {});
+                            CentralPanel::default()
+                                .show(ctx, |ui| editor.show_tools(ui, t, &project));
+                        },
+                    )
+                };
+                let pos = |out: &FullOutput, label: &str| {
+                    out.shapes
+                        .iter()
+                        .rev()
+                        .find_map(|c| {
+                            find(&c.shape, label)
+                                .filter(|r| c.clip_rect.expand(1.).contains_rect(*r))
+                        })
+                        .unwrap_or_else(|| panic!("missing or clipped {label} at {size:?}"))
+                        .center()
+                };
+                let click = |editor: &mut ConfigEditor, pos| {
+                    for pressed in [true, false] {
+                        frame(
+                            editor,
+                            vec![
+                                Event::PointerMoved(pos),
+                                Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                };
+                frame(&mut editor, vec![]);
+                let catalog = frame(&mut editor, vec![]);
+                for label in [
+                    t.tools_content,
+                    t.tools_progress,
+                    t.tools_economy,
+                    t.recipe_builder,
+                    t.unifier().title,
+                    t.startup().title,
+                    t.viewer().title,
+                    t.tag_editor,
+                    t.wg.title,
+                    t.quests().title,
+                    t.stages().title,
+                    t.loot.title,
+                ] {
+                    pos(&catalog, label);
+                }
+                for (label, dialog) in [
+                    (t.gp_starter_kit, ToolDialog::StarterKit),
+                    (t.gp_villagers, ToolDialog::Trades),
+                    (t.gp_patchouli, ToolDialog::Patchouli),
+                    (t.gp_advancements, ToolDialog::Advancements),
+                ] {
+                    let out = frame(&mut editor, vec![]);
+                    click(&mut editor, pos(&out, label));
+                    assert_eq!(editor.dialog, Some(dialog));
+                    frame(&mut editor, vec![]);
+                    let out = frame(&mut editor, vec![]);
+                    let back = pos(&out, t.recipe_tools);
+                    assert!(back.y > 100.);
+                    click(&mut editor, back);
+                    assert_eq!(editor.dialog, None, "{label}");
+                    pos(&frame(&mut editor, vec![]), t.tools_content);
+                }
+            }
+        }
+        for path in legacy {
+            assert_eq!(std::fs::read_to_string(path)?, raw);
+        }
+        Ok(())
+    }
+
     #[test]
     fn worldgen_tools_layout_and_save() -> io::Result<()> {
         use crate::worldgen_rules::*;
