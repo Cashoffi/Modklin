@@ -1793,20 +1793,28 @@ mod tests {
     }
 
     #[test]
-    fn bridge_station_visibility_requires_complete_categories() {
+    fn bridge_station_visibility_with_partial_or_complete_categories() {
         use serde_json::json;
         let row = |ty: &str, populated: bool| {
-            let mut raw = json!({"type":ty});
-            if populated {
-                raw["ingredients"] = json!([{"item":"demo:ore"}]);
-                raw["result"] = json!({"id":"demo:dust"});
-            }
-            json!({"id":ty,"source":"recipe_manager","recipe_type":ty,"raw_json":raw,"slots":[],"outputs":[]})
+            let slots = if populated {
+                json!([
+                    {"kind":"item","role":"input","x":0,"y":0,"width":18,"height":18,"entries":["demo:ore"]},
+                    {"kind":"item","role":"output","x":90,"y":18,"width":18,"height":18,"entries":["demo:dust"]}
+                ])
+            } else {
+                json!([])
+            };
+            json!({"id":ty,"source":"recipe_manager","recipe_type":ty,"raw_json":{"type":ty},"slots":slots})
         };
         let recipes = json!([
             row("map_atlases:adding_atlas", false),
+            {"id":"demo:lore","source":"recipe_manager","recipe_type":"supplementaries:item_lore",
+             "raw_json":{"type":"supplementaries:item_lore","ingredient":{"item":"demo:book"}},"slots":[]},
             row("farmersdelight:dough", false),
-            row("demo:unmapped", true),
+            row("sliceanddice:cutting", true),
+            {"id":"demo:output_only","source":"recipe_manager","recipe_type":"demo:output_only",
+             "raw_json":{"type":"demo:output_only"},
+             "slots":[{"kind":"item","role":"output","x":90,"y":18,"width":18,"height":18,"entries":["demo:dust"]}]},
             row("create:milling", true),
             row("minecraft:crafting_shaped", true),
         ]);
@@ -1831,19 +1839,28 @@ mod tests {
                 ..Default::default()
             };
             b.filter(None);
-            if status == "ok" {
+            if matches!(status, "partial" | "ok") {
                 let ids: Vec<_> = b
                     .pages
                     .iter()
                     .map(|(i, _)| b.data.as_ref().unwrap().categories[*i].id.as_str())
                     .collect();
-                assert_eq!(ids, ["create:milling", "minecraft:crafting_shaped"]);
+                assert_eq!(
+                    ids,
+                    [
+                        "create:milling",
+                        "farmersdelight:dough",
+                        "minecraft:crafting_shaped",
+                        "sliceanddice:cutting"
+                    ],
+                    "{status}"
+                );
             } else {
-                assert_eq!(b.pages.len(), 5);
+                assert_eq!(b.pages.len(), 7);
             }
             b.show_readonly = true;
             b.apply_status_filter(&[], None);
-            assert_eq!(b.pages.len(), 5);
+            assert_eq!(b.pages.len(), 7);
         }
     }
 
