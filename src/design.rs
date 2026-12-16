@@ -560,40 +560,6 @@ pub fn paint_star(p: &Painter, rect: Rect, filled: bool, color: Color32) {
     }
 }
 
-pub fn paint_undo(p: &Painter, rect: Rect, color: Color32) {
-    let (o, s) = square_in(rect);
-    let u = s / 16.;
-    let stroke = Stroke::new(1.4_f32, color);
-    p.line_segment(
-        [o + vec2(3.5 * u, 6. * u), o + vec2(6.5 * u, 3. * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(3.5 * u, 6. * u), o + vec2(6.5 * u, 9. * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(3.5 * u, 6. * u), o + vec2(10.5 * u, 6. * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(10.5 * u, 6. * u), o + vec2(12.5 * u, 8. * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(12.5 * u, 8. * u), o + vec2(12.5 * u, 11. * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(12.5 * u, 11. * u), o + vec2(10.5 * u, 13. * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(10.5 * u, 13. * u), o + vec2(6. * u, 13. * u)],
-        stroke,
-    );
-}
-
 pub fn paint_pencil(p: &Painter, rect: Rect, color: Color32) {
     let (o, s) = square_in(rect);
     let u = s / 16.;

@@ -4,10 +4,10 @@ use crate::{
     recipe_assets,
     recipes::valid_id,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_JSON: u64 = 512 * 1024;
@@ -21,17 +21,6 @@ pub enum Category {
     Blocks,
     Chests,
     Other,
-    Edited,
-}
-
-impl Category {
-    pub const ALL: [Self; 5] = [
-        Self::Mobs,
-        Self::Blocks,
-        Self::Chests,
-        Self::Other,
-        Self::Edited,
-    ];
 }
 
 pub fn classify(id: &str) -> Category {
@@ -45,10 +34,6 @@ pub fn classify(id: &str) -> Category {
     } else {
         Category::Other
     }
-}
-
-pub fn display_id(id: &str) -> &str {
-    id.strip_prefix("minecraft:").unwrap_or(id)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,20 +72,6 @@ pub fn loot_folder(minecraft: Option<&str>) -> &'static str {
     } else {
         "loot_tables"
     }
-}
-
-pub fn save_relative_path(mode: SaveMode, minecraft: Option<&str>, id: &str) -> io::Result<String> {
-    if !valid_id(id) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let (namespace, path) = id.split_once(':').unwrap();
-    let folder = loot_folder(minecraft);
-    let prefix = match mode {
-        SaveMode::KubeJs => "kubejs/data",
-        SaveMode::Paxi => "config/paxi/datapacks/modklin/data",
-        SaveMode::Datapack => "datapacks/modklin/data",
-    };
-    Ok(format!("{prefix}/{namespace}/{folder}/{path}.json"))
 }
 
 pub fn local_overrides(root: &Path) -> BTreeMap<String, String> {
@@ -289,135 +260,6 @@ pub fn load_table(
     Err(io::ErrorKind::NotFound.into())
 }
 
-pub fn save_table(
-    root: &Path,
-    mode: SaveMode,
-    minecraft: Option<&str>,
-    id: &str,
-    raw_json: &str,
-) -> io::Result<String> {
-    if raw_json.len() as u64 > MAX_JSON {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let value: Value = serde_json::from_str(raw_json)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if !value.is_object() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Loot table must be a JSON object",
-        ));
-    }
-    let formatted = serde_json::to_string_pretty(&value).map_err(io::Error::other)?;
-    let relative = save_relative_path(mode, minecraft, id)?;
-    let target = prepare_safe_path(root, &relative)?;
-    if matches!(mode, SaveMode::Paxi | SaveMode::Datapack) {
-        let pack_rel = match mode {
-            SaveMode::Paxi => "config/paxi/datapacks/modklin/pack.mcmeta",
-            SaveMode::Datapack => "datapacks/modklin/pack.mcmeta",
-            SaveMode::KubeJs => unreachable!(),
-        };
-        let pack_path = prepare_safe_path(root, pack_rel)?;
-        if !pack_path.exists() {
-            let pack_format = if loot_folder(minecraft) == "loot_table" {
-                48
-            } else {
-                15
-            };
-            let mcmeta = serde_json::to_string_pretty(&json!({
-                "pack": {
-                    "pack_format": pack_format,
-                    "description": "Modklin loot tables"
-                }
-            }))
-            .map_err(io::Error::other)?;
-            let mut file = File::create(pack_path)?;
-            file.write_all(mcmeta.as_bytes())?;
-            file.write_all(b"\n")?;
-        }
-    }
-    let mut file = File::create(target)?;
-    file.write_all(formatted.as_bytes())?;
-    file.write_all(b"\n")?;
-    Ok(relative)
-}
-
-pub fn remove_override(root: &Path, relative: &str) -> io::Result<()> {
-    let base_parts = if relative.starts_with("kubejs/data/") {
-        2usize
-    } else if relative.starts_with("config/paxi/datapacks/") {
-        3
-    } else if relative.starts_with("datapacks/") {
-        1
-    } else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    if !relative.ends_with(".json") {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut current = root.to_path_buf();
-    let mut parts = Vec::new();
-    for part in relative.split('/') {
-        if part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', ':']) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        current.push(part);
-        let meta = current.symlink_metadata()?;
-        if !regular(&meta) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        parts.push((current.clone(), meta));
-    }
-    let Some((file_path, file_meta)) = parts.pop() else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    if !file_meta.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    fs::remove_file(&file_path)?;
-    // Prune empty subdirectories inside the override root without touching root folders.
-    for (dir_path, dir_meta) in parts.into_iter().skip(base_parts).rev() {
-        if dir_meta.is_dir() && fs::remove_dir(dir_path).is_err() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn prepare_safe_path(root: &Path, relative: &str) -> io::Result<PathBuf> {
-    let mut current = root.to_path_buf();
-    let parts: Vec<_> = relative.split('/').collect();
-    let Some((file_name, dirs)) = parts.split_last() else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    for dir in dirs {
-        if dir.is_empty() || matches!(*dir, "." | "..") || dir.contains(['\\', ':']) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        current.push(dir);
-        match current.symlink_metadata() {
-            Ok(meta) => {
-                if !regular(&meta) || !meta.is_dir() {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&current)?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    if file_name.is_empty() || matches!(*file_name, "." | "..") || file_name.contains(['\\', ':']) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    current.push(file_name);
-    if let Ok(meta) = current.symlink_metadata()
-        && (!regular(&meta) || meta.is_dir())
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(current)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     Item(String),
@@ -468,20 +310,6 @@ fn read_number_range(value: Option<&Value>, default: i64) -> (i64, i64) {
             (min.min(max), min.max(max))
         }
         _ => (default, default),
-    }
-}
-
-fn range_value(min: i64, max: i64) -> Value {
-    let lo = min.min(max);
-    let hi = min.max(max);
-    if lo == hi {
-        json!(lo)
-    } else {
-        json!({
-            "type": "minecraft:uniform",
-            "min": lo,
-            "max": hi,
-        })
     }
 }
 
@@ -587,250 +415,16 @@ pub fn parse_table(value: &Value) -> Option<ParsedTable> {
     Some(ParsedTable { pools })
 }
 
-pub fn new_table(category: Category) -> Value {
-    let table_type = match category {
-        Category::Mobs => "minecraft:entity",
-        Category::Blocks => "minecraft:block",
-        Category::Chests => "minecraft:chest",
-        Category::Other | Category::Edited => "minecraft:generic",
-    };
-    json!({
-        "type": table_type,
-        "pools": [
-            {
-                "rolls": 1,
-                "entries": []
-            }
-        ]
-    })
-}
-
-pub fn add_pool(table: &mut Value) -> usize {
-    let Some(root) = table.as_object_mut() else {
-        return 0;
-    };
-    let pools = root
-        .entry("pools")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(list) = pools.as_array_mut() else {
-        return 0;
-    };
-    list.push(json!({
-        "rolls": 1,
-        "entries": []
-    }));
-    list.len().saturating_sub(1)
-}
-
-pub fn remove_pool(table: &mut Value, pool_idx: usize) -> bool {
-    let Some(list) = table.get_mut("pools").and_then(Value::as_array_mut) else {
-        return false;
-    };
-    if pool_idx >= list.len() {
-        return false;
-    }
-    list.remove(pool_idx);
-    true
-}
-
-pub fn set_pool_rolls(table: &mut Value, pool_idx: usize, min: i64, max: i64) -> bool {
-    let Some(pool) = table
-        .get_mut("pools")
-        .and_then(Value::as_array_mut)
-        .and_then(|list| list.get_mut(pool_idx))
-        .and_then(Value::as_object_mut)
-    else {
-        return false;
-    };
-    pool.insert("rolls".into(), range_value(min.max(0), max.max(0)));
-    true
-}
-
-pub fn set_pool_chance(table: &mut Value, pool_idx: usize, chance_pct: f64) -> bool {
-    let Some(pool) = table
-        .get_mut("pools")
-        .and_then(Value::as_array_mut)
-        .and_then(|list| list.get_mut(pool_idx))
-        .and_then(Value::as_object_mut)
-    else {
-        return false;
-    };
-    let pct = chance_pct.clamp(0.0, 100.0);
-    if pct >= 99.995 {
-        if let Some(Value::Array(conds)) = pool.get_mut("conditions") {
-            conds.retain(|c| !same_mc_id(c.get("condition"), "random_chance"));
-            if conds.is_empty() {
-                pool.remove("conditions");
-            }
-        }
-        return true;
-    }
-    let fraction = ((pct / 100.0) * 10000.0).round() / 10000.0;
-    let conds = pool
-        .entry("conditions")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(list) = conds.as_array_mut() else {
-        return false;
-    };
-    if let Some(existing) = list
-        .iter_mut()
-        .find(|c| same_mc_id(c.get("condition"), "random_chance"))
-        && let Some(obj) = existing.as_object_mut()
-    {
-        obj.insert("chance".into(), json!(fraction));
-    } else {
-        list.push(json!({
-            "condition": "minecraft:random_chance",
-            "chance": fraction
-        }));
-    }
-    true
-}
-
-pub fn add_item_entry(table: &mut Value, pool_idx: usize, id: &str) -> bool {
-    let trimmed = id.trim();
-    let bare = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if !valid_id(bare) {
-        return false;
-    }
-    let entry = if trimmed.starts_with('#') {
-        json!({
-            "type": "minecraft:tag",
-            "name": bare,
-            "expand": true,
-            "weight": 1
-        })
-    } else {
-        json!({
-            "type": "minecraft:item",
-            "name": bare,
-            "weight": 1
-        })
-    };
-    push_entry(table, pool_idx, entry)
-}
-
-pub fn add_empty_entry(table: &mut Value, pool_idx: usize) -> bool {
-    push_entry(
-        table,
-        pool_idx,
-        json!({
-            "type": "minecraft:empty",
-            "weight": 1
-        }),
-    )
-}
-
-fn push_entry(table: &mut Value, pool_idx: usize, entry: Value) -> bool {
-    let Some(pool) = table
-        .get_mut("pools")
-        .and_then(Value::as_array_mut)
-        .and_then(|list| list.get_mut(pool_idx))
-        .and_then(Value::as_object_mut)
-    else {
-        return false;
-    };
-    let entries = pool
-        .entry("entries")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(list) = entries.as_array_mut() else {
-        return false;
-    };
-    list.push(entry);
-    true
-}
-
-pub fn remove_entry(table: &mut Value, pool_idx: usize, entry_idx: usize) -> bool {
-    let Some(entries) = table
-        .get_mut("pools")
-        .and_then(Value::as_array_mut)
-        .and_then(|list| list.get_mut(pool_idx))
-        .and_then(|pool| pool.get_mut("entries"))
-        .and_then(Value::as_array_mut)
-    else {
-        return false;
-    };
-    if entry_idx >= entries.len() {
-        return false;
-    }
-    entries.remove(entry_idx);
-    true
-}
-
-pub fn set_entry_weight(table: &mut Value, pool_idx: usize, entry_idx: usize, weight: i64) -> bool {
-    let Some(entry) = entry_mut(table, pool_idx, entry_idx) else {
-        return false;
-    };
-    entry.insert("weight".into(), json!(weight.max(1)));
-    true
-}
-
-pub fn set_entry_count(
-    table: &mut Value,
-    pool_idx: usize,
-    entry_idx: usize,
-    min: i64,
-    max: i64,
-) -> bool {
-    let Some(entry) = entry_mut(table, pool_idx, entry_idx) else {
-        return false;
-    };
-    let lo = min.max(0);
-    let hi = max.max(0);
-    if lo == 1 && hi == 1 {
-        if let Some(Value::Array(funcs)) = entry.get_mut("functions") {
-            funcs.retain(|f| !same_mc_id(f.get("function"), "set_count"));
-            if funcs.is_empty() {
-                entry.remove("functions");
-            }
-        }
-        return true;
-    }
-    let funcs = entry
-        .entry("functions")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Some(list) = funcs.as_array_mut() else {
-        return false;
-    };
-    let count = range_value(lo, hi);
-    if let Some(existing) = list
-        .iter_mut()
-        .find(|f| same_mc_id(f.get("function"), "set_count"))
-        && let Some(obj) = existing.as_object_mut()
-    {
-        obj.insert("count".into(), count);
-    } else {
-        list.push(json!({
-            "function": "minecraft:set_count",
-            "count": count
-        }));
-    }
-    true
-}
-
-fn entry_mut(
-    table: &mut Value,
-    pool_idx: usize,
-    entry_idx: usize,
-) -> Option<&mut serde_json::Map<String, Value>> {
-    table
-        .get_mut("pools")?
-        .as_array_mut()?
-        .get_mut(pool_idx)?
-        .get_mut("entries")?
-        .as_array_mut()?
-        .get_mut(entry_idx)?
-        .as_object_mut()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::io::Write;
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn parses_and_mutates_pools_preserving_extra_conditions_and_functions() {
-        let mut table = json!({
+    fn parses_pools_with_extra_conditions_and_functions() {
+        let table = json!({
             "type": "minecraft:entity",
             "random_sequence": "ecologics:entities/coconut_crab",
             "pools": [
@@ -858,76 +452,20 @@ mod tests {
             parsed.pools[0].entries[0].kind,
             EntryKind::Item("ecologics:crab_claw".into())
         );
-
-        assert!(set_pool_rolls(&mut table, 0, 1, 2));
-        assert!(set_pool_chance(&mut table, 0, 50.0));
-        assert!(set_entry_count(&mut table, 0, 0, 0, 2));
-        assert!(set_entry_weight(&mut table, 0, 0, 4));
-        assert!(add_item_entry(&mut table, 0, "#c:gems"));
-        assert!(add_empty_entry(&mut table, 0));
-
-        let updated = parse_table(&table).unwrap();
-        assert_eq!(updated.pools[0].rolls_min, 1);
-        assert_eq!(updated.pools[0].rolls_max, 2);
-        assert_eq!(updated.pools[0].chance_pct, 50.0);
-        assert_eq!(updated.pools[0].entries.len(), 3);
-        assert_eq!(updated.pools[0].entries[0].count_min, 0);
-        assert_eq!(updated.pools[0].entries[0].count_max, 2);
-        assert_eq!(updated.pools[0].entries[0].weight, 4);
-        assert_eq!(
-            updated.pools[0].entries[1].kind,
-            EntryKind::Tag("c:gems".into())
-        );
-        assert_eq!(updated.pools[0].entries[2].kind, EntryKind::Empty);
-
-        // Unknown fields, conditions and functions remain intact.
-        assert_eq!(
-            table["random_sequence"],
-            json!("ecologics:entities/coconut_crab")
-        );
-        assert_eq!(
-            table["pools"][0]["conditions"][0]["condition"],
-            json!("minecraft:killed_by_player")
-        );
-        assert_eq!(
-            table["pools"][0]["entries"][0]["functions"][0]["function"],
-            json!("minecraft:enchanted_count_increase")
-        );
     }
 
     #[test]
-    fn saves_and_discovers_local_overrides_across_modes_and_jars() -> io::Result<()> {
+    fn discovers_local_overrides_and_reads_jar_tables() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-
-        let saved_kube = save_table(
-            root,
-            SaveMode::KubeJs,
-            Some("1.21.1"),
-            "ecologics:entities/coconut_crab",
-            r#"{"type":"minecraft:entity","pools":[]}"#,
-        )?;
-        assert_eq!(
-            saved_kube,
-            "kubejs/data/ecologics/loot_table/entities/coconut_crab.json"
-        );
-
-        let saved_paxi = save_table(
-            root,
-            SaveMode::Paxi,
-            Some("1.20.1"),
-            "minecraft:chests/simple_dungeon",
-            r#"{"type":"minecraft:chest","pools":[]}"#,
-        )?;
-        assert_eq!(
-            saved_paxi,
-            "config/paxi/datapacks/modklin/data/minecraft/loot_tables/chests/simple_dungeon.json"
-        );
-        assert!(
-            root.join("config/paxi/datapacks/modklin/pack.mcmeta")
-                .exists()
-        );
-
+        for rel in [
+            "kubejs/data/ecologics/loot_table/entities/coconut_crab.json",
+            "config/paxi/datapacks/modklin/data/minecraft/loot_tables/chests/simple_dungeon.json",
+        ] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, br#"{"pools":[]}"#)?;
+        }
         let overrides = local_overrides(root);
         assert_eq!(
             overrides
@@ -969,12 +507,10 @@ mod tests {
         )?;
         assert!(loaded.contains("minecraft:block"));
 
-        remove_override(root, &saved_kube)?;
-        assert!(!root.join(&saved_kube).exists());
-        assert!(root.join("kubejs/data").is_dir());
-        assert!(!root.join("kubejs/data/ecologics").exists());
-        assert!(remove_override(root, "../escape.json").is_err());
-        assert!(remove_override(root, "mods/example.jar").is_err());
+        for (id, rel) in overrides {
+            let local = load_table(Some(root), &assets, &id, Some(&rel), None)?;
+            assert!(parse_table(&serde_json::from_str(&local)?).is_some());
+        }
         Ok(())
     }
 }

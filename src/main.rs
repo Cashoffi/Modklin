@@ -27,8 +27,6 @@ mod launch_view;
 mod locale;
 mod loot_export;
 mod loot_rules;
-#[cfg(test)]
-mod loot_table_view;
 mod loot_tables;
 mod maven;
 mod mc_icon_cache;
@@ -66,12 +64,8 @@ mod viewer_tooltips;
 mod workspace;
 mod world_rules;
 mod world_rules_view;
-#[cfg(test)]
-mod worldgen;
 mod worldgen_export;
 mod worldgen_rules;
-#[cfg(test)]
-mod worldgen_view;
 
 use std::io;
 use std::path::PathBuf;
