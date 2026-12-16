@@ -298,6 +298,38 @@ struct Layout {
     slots: Vec<recipe_dump::Slot>,
 }
 impl Layout {
+    // Older JEI dumps kept Crushing positions or RecipeManager's generic
+    // output when a compat tag was empty. Only repair those known layouts.
+    fn repair_milling(&self, slots: &mut [recipe_dump::Slot]) {
+        if (self.width, self.height) != (177, 53) {
+            return;
+        }
+        let outputs = slots.iter().filter(|s| s.output()).count();
+        let crushing = slots.iter().any(|s| s.output() && s.y == 77);
+        let generic = !slots.iter().any(|s| !s.output() && !s.entries.is_empty())
+            && slots.iter().any(|s| s.output() && (s.x, s.y) == (90, 18));
+        if !(crushing || generic) || !(1..=4).contains(&outputs) {
+            return;
+        }
+        let mut i = 0;
+        for slot in slots {
+            // Create MillingCategory positions 16px icons one pixel inside each frame.
+            (slot.x, slot.y) = if slot.output() {
+                let x = if outputs == 1 {
+                    138
+                } else {
+                    132 + 19 * (i % 2)
+                };
+                let y = 26 - 19 * (i / 2);
+                i += 1;
+                (x, y)
+            } else {
+                (14, 8)
+            };
+            (slot.width, slot.height) = (18, 18);
+        }
+    }
+
     fn apply(&self, r: &mut recipe_dump::Recipe, positioned: bool) {
         let mut positions = Vec::new();
         let mut next = BTreeMap::new();
@@ -619,6 +651,9 @@ impl Snapshot {
                 && layout.background_png.is_some()
                 && (positioned || !r.grid_fallback)
             {
+                if positioned && ir.recipe_type == "create:milling" {
+                    layout.repair_milling(&mut r.slots);
+                }
                 r.grid_fallback = true;
                 layout.apply(r, positioned);
             }

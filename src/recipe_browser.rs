@@ -1848,6 +1848,49 @@ mod tests {
     }
 
     #[test]
+    fn milling_recovers_foreign_and_empty_input_layouts() {
+        use serde_json::json;
+        let slot = |role: &str, x: i32, y: i32, item: &str| {
+            json!({
+                "role":role,"kind":"item","entries":[item],"x":x,"y":y,"width":18,"height":18
+            })
+        };
+        let mut stations = json!([
+            {"id":"create:crushing","recipe_types":["create:milling"],"width":177,"height":100,"background_png":"crush.png"},
+            {"id":"create:milling","recipe_types":["create:milling"],"width":177,"height":53,"background_png":"mill.png",
+             "slots":[slot("input",14,8,""),slot("output",132,26,""),slot("output",151,26,""),slot("output",132,7,"")]}
+        ]);
+        let rows = json!([
+            {"id":"create:milling/terracotta","recipe_type":"create:milling","slots":[slot("input",50,2,"minecraft:terracotta"),slot("output",79,77,"minecraft:red_sand")]},
+            {"id":"create:milling/compat/botania/orange_petal","recipe_type":"create:milling","slots":[slot("output",90,18,"minecraft:orange_dye")]},
+            {"id":"create:milling/multi","recipe_type":"create:milling","slots":[slot("input",50,2,"a:b"),slot("output",70,77,"a:c"),slot("output",89,77,"a:d")]},
+            {"id":"create:milling/custom","recipe_type":"create:milling","slots":[slot("output",145,25,"a:c")]}
+        ]);
+        for _ in 0..2 {
+            let d = bridge_catalog(rows.clone(), stations.clone());
+            let mill = &d.categories[0];
+            assert_eq!(mill.background_png.as_deref(), Some("mill.png"));
+            for r in &mill.recipes {
+                assert!(!r.grid_fallback);
+                assert_eq!((r.width, r.height), (177, 53));
+                let positions = card_positions(&r.slots, 177);
+                match r.id.as_str() {
+                    "create:milling/terracotta" => assert_eq!(positions, [(14, 8), (138, 26)]),
+                    "create:milling/compat/botania/orange_petal" => {
+                        assert_eq!(positions, [(138, 26)])
+                    }
+                    "create:milling/multi" => {
+                        assert_eq!(positions, [(14, 8), (132, 26), (151, 26)])
+                    }
+                    "create:milling/custom" => assert_eq!(positions, [(145, 25)]),
+                    _ => panic!(),
+                }
+            }
+            stations.as_array_mut().unwrap().reverse();
+        }
+    }
+
+    #[test]
     fn bridge_exact_create_station_wins_over_alias() {
         use serde_json::json;
         let mut stations = json!([
