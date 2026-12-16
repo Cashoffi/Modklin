@@ -590,9 +590,25 @@ impl Snapshot {
             {
                 create_fluid_counts(&row["raw_json"], &mut r.slots);
             }
-            // Positioned JEI slots may report 100% even for a fractional extra roll.
+            // JEI may show only the main result. Include hidden outcomes in the
+            // denominator and leave the original weights in raw_json for export.
+            let assembly_weight = (ir.recipe_type == "create:sequenced_assembly")
+                .then(|| ir.outputs.iter().map(|out| out.chance).sum::<f64>());
             for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
                 let matches = |id: &str| slot.entries.iter().any(|e| e == id);
+                if let Some(total) = assembly_weight {
+                    if let Some(out) = ir
+                        .outputs
+                        .get(i)
+                        .filter(|out| matches(&out.value.label()))
+                        .or_else(|| ir.outputs.iter().find(|out| matches(&out.value.label())))
+                    {
+                        slot.count = out.count;
+                        slot.chance = if total > 0. { out.chance / total } else { 0. };
+                    }
+                    continue;
+                }
+                // Positioned JEI slots may report 100% even for a fractional extra roll.
                 let raw_chance = ir
                     .outputs
                     .get(i)

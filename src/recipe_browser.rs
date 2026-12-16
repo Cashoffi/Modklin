@@ -25,10 +25,17 @@ fn card_positions(slots: &[Slot], width: i32) -> Vec<(i32, i32)> {
     let mut origins = Vec::with_capacity(slots.len());
     let mut next = std::collections::HashMap::new();
     for s in slots {
-        let overlaps =
-            |&(x, y): &(i32, i32), a: i32, b: i32| x.abs_diff(a) < 16 && y.abs_diff(b) < 16;
+        // Keep the 16px icon footprint, but respect smaller JEI gauges.
+        let collision = |(a, b): (i32, i32)| {
+            placed.iter().zip(slots).position(|(&(x, y), other)| {
+                a < x.saturating_add(other.width.min(16) as i32)
+                    && x < a.saturating_add(s.width.min(16) as i32)
+                    && b < y.saturating_add(other.height.min(16) as i32)
+                    && y < b.saturating_add(s.height.min(16) as i32)
+            })
+        };
         let mut pos = (s.x, s.y);
-        if let Some(index) = placed.iter().position(|p| overlaps(p, s.x, s.y)) {
+        if let Some(index) = collision(pos) {
             let (left, top): (i32, i32) = origins[index];
             origins.push((left, top));
             let cols = ((width - left.clamp(0, width)) / 18).max(1);
@@ -40,7 +47,7 @@ fn card_positions(slots: &[Slot], width: i32) -> Vec<(i32, i32)> {
                     left.saturating_add(i % cols * 18),
                     top.saturating_add(i / cols * 18),
                 );
-                if !placed.iter().any(|p| overlaps(p, pos.0, pos.1)) || pos.1 == i32::MAX {
+                if collision(pos).is_none() || pos.1 == i32::MAX {
                     break;
                 }
             }
@@ -1783,6 +1790,70 @@ mod tests {
         }
         .dump(std::path::Path::new("."))
         .unwrap()
+    }
+
+    #[test]
+    fn assembly_weights_include_hidden_results() {
+        use serde_json::json;
+        let raw = json!({"type":"create:sequenced_assembly","results":[
+            {"item":"create:precision_mechanism","chance":120.0},
+            {"item":"create:golden_sheet","chance":8.0,"count":3},
+            {"item":"create:andesite_alloy","chance":8.0},
+            {"item":"create:cogwheel","chance":5.0},
+            {"item":"minecraft:gold_nugget","chance":3.0},
+            {"item":"create:shaft","chance":2.0},
+            {"item":"create:crushed_raw_gold","chance":2.0},
+            {"item":"minecraft:iron_ingot"},{"item":"minecraft:clock"}
+        ]});
+        let mut row = json!({"id":"create:sequenced_assembly/precision_mechanism",
+            "recipe_type":"create:sequenced_assembly","source":"recipe_manager","raw_json":raw,
+            "slots":[{"kind":"item","role":"output","x":124,"y":90,"width":18,"height":18,
+                "entries":["create:precision_mechanism"],"count":1,"chance":120.0}]});
+        for lang in [Language::Russian, Language::English] {
+            let data = bridge_catalog(json!([row]), json!([]));
+            assert_eq!(data.categories[0].recipes[0].raw_json.as_ref(), Some(&raw));
+            let mut view = RecipeView::default();
+            view.browser.data = Some(Arc::new(data));
+            view.browser.filter(None);
+            let _ = Context::default().run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    view.dump_card(ui, lang.text(), None, &mut Vec::new())
+                });
+            });
+            let slot = &view.browser.slots[0];
+            assert_eq!((slot.count, slot.chance), (1, 0.8));
+            let display = crate::recipe_ir::OutputDisplay::new(slot.count, slot.chance);
+            assert_eq!(display.badge.as_deref(), Some("80%"));
+            assert_eq!(slot_summary(slot, &display), "× 1 · 80%");
+        }
+        row.as_object_mut().unwrap().remove("slots");
+        let data = bridge_catalog(json!([row]), json!([]));
+        let slots = &data.categories[0].recipes[0].slots;
+        assert_eq!((slots[1].count, slots[1].chance), (3, 8. / 150.));
+    }
+
+    #[test]
+    fn injection_chamber_keeps_salt_below_gauge() {
+        use serde_json::json;
+        let data = bridge_catalog(
+            json!([{
+                "id":"mekanism:processing/copper/shard/from_ore","recipe_type":"mekanism:injecting",
+                "slots":[
+                    {"kind":"item","role":"input","x":35,"y":0,"width":18,"height":18,"entries":["minecraft:copper_ore","minecraft:deepslate_copper_ore"]},
+                    {"kind":"item","role":"input","x":41,"y":21,"width":6,"height":12,"entries":[]},
+                    {"kind":"item","role":"output","x":87,"y":18,"width":18,"height":18,"entries":["mekanism:shard_copper"],"count":4},
+                    {"kind":"item","role":"input","x":35,"y":36,"width":18,"height":18,"entries":["mekanism:basic_chemical_tank","mekanism:salt"]}
+                ]
+            }]),
+            json!([{"id":"mekanism:chemical_injection_chamber","width":144,"height":54,
+            "recipe_types":["mekanism:chemical_injection_chamber","mekanism:injecting"],"slots":[],
+            "background_png":"backgrounds/44_mekanism_chemical_injection_chamber.png"}]),
+        );
+        let category = &data.categories[0];
+        assert_eq!(
+            card_positions(&category.recipes[0].slots, category.width as i32),
+            [(35, 0), (41, 21), (87, 18), (35, 36)]
+        );
     }
 
     #[test]
