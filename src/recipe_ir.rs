@@ -294,9 +294,12 @@ impl UniversalRecipe {
                 || k.ends_with('s')
                 || (k == "input" && !recipe_type.starts_with("minecraft:"));
             let width = v["width"].as_u64().filter(|w| {
-                (1..=3).contains(w)
-                    && k == "ingredients"
-                    && recipe_type == "minecraft:crafting_shaped"
+                k == "ingredients"
+                    && match recipe_type.as_str() {
+                        "minecraft:crafting_shaped" => (1..=3).contains(w),
+                        "create:mechanical_crafting" => (1..=9).contains(w),
+                        _ => false,
+                    }
             });
             for (index, part) in val
                 .as_array()

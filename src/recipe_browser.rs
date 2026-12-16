@@ -5,6 +5,39 @@ use std::sync::Arc;
 
 type PageKey = (usize, usize);
 
+// Keep display coordinates separate from the slot order and JSON patch targets.
+fn card_positions(slots: &[Slot], width: i32) -> Vec<(i32, i32)> {
+    let mut placed: Vec<(i32, i32)> = Vec::with_capacity(slots.len());
+    let mut origins = Vec::with_capacity(slots.len());
+    let mut next = std::collections::HashMap::new();
+    for s in slots {
+        let overlaps =
+            |&(x, y): &(i32, i32), a: i32, b: i32| x.abs_diff(a) < 16 && y.abs_diff(b) < 16;
+        let mut pos = (s.x, s.y);
+        if let Some(index) = placed.iter().position(|p| overlaps(p, s.x, s.y)) {
+            let (left, top): (i32, i32) = origins[index];
+            origins.push((left, top));
+            let cols = ((width - left.clamp(0, width)) / 18).max(1);
+            let cursor = next.entry((left, top)).or_insert(0);
+            loop {
+                *cursor += 1;
+                let i = *cursor;
+                pos = (
+                    left.saturating_add(i % cols * 18),
+                    top.saturating_add(i / cols * 18),
+                );
+                if !placed.iter().any(|p| overlaps(p, pos.0, pos.1)) || pos.1 == i32::MAX {
+                    break;
+                }
+            }
+        } else {
+            origins.push(pos);
+        }
+        placed.push(pos);
+    }
+    placed
+}
+
 struct Background {
     texture: TextureHandle,
     size: [usize; 2],
@@ -1104,7 +1137,7 @@ impl RecipeView {
                     .show(ui, |ui| {
                         *ui.visuals_mut() = crate::design::visuals(true);
                         ui.set_width(ui.available_width());
-                        let size = if let Some(g) = b.grid {
+                        let mut size = if let Some(g) = b.grid {
                             vec2((g.width * 18 + 44) as f32, (g.height * 18) as f32)
                         } else {
                             vec2(
@@ -1112,6 +1145,17 @@ impl RecipeView {
                                 c.height.max(r.height as u32).clamp(1, 4096) as f32,
                             )
                         };
+                        let positions = card_positions(&b.slots, size.x as i32);
+                        let mut moved = false;
+                        for (s, &(x, y)) in b.slots.iter().zip(&positions) {
+                            moved |= (s.x, s.y) != (x, y);
+                            size.x = size
+                                .x
+                                .max(x.saturating_add_unsigned(s.width).min(4096) as f32);
+                            size.y = size
+                                .y
+                                .max(y.saturating_add_unsigned(s.height).min(4096) as f32);
+                        }
                         let ppp = ui.ctx().pixels_per_point();
                         let fit = ui.available_width() / size.x;
                         let max_scale = if ui.ctx().content_rect().height() < 600. {
@@ -1155,9 +1199,9 @@ impl RecipeView {
                             output.count = self.draft.count as u64;
                         }
                         let bounds = |s: &Slot| (s.x, s.y, s.width, s.height);
-                        let rect_for = |s: &Slot| {
+                        let rect_for = |s: &Slot, (x, y): (i32, i32)| {
                             Rect::from_min_size(
-                                origin + vec2(s.x as f32, s.y as f32) * scale,
+                                origin + vec2(x as f32, y as f32) * scale,
                                 vec2(s.width as f32, s.height as f32) * scale,
                             )
                         };
@@ -1166,18 +1210,27 @@ impl RecipeView {
                                 .is_none_or(|image| image.needs_frame(s, c.width, c.height))
                         };
                         let is_crafting = recipe_dump::is_crafting_category(&c.id);
-                        let reference = &c.recipes[0].slots;
-                        let dynamic = !is_crafting
-                            && bg.is_some()
-                            && reference.iter().map(bounds).ne(b.slots.iter().map(bounds));
+                        let reference = if c.frame_slots.is_empty() {
+                            &c.recipes[0].slots
+                        } else {
+                            &c.frame_slots
+                        };
+                        let dynamic = bg.is_some()
+                            && (moved
+                                || (!is_crafting
+                                    && (matches!(c.id.as_str(), MECHANICAL | "create:splashing")
+                                        || reference
+                                            .iter()
+                                            .map(bounds)
+                                            .ne(b.slots.iter().map(bounds)))));
                         if dynamic {
                             for old in reference {
-                                if old.width == 18
-                                    && old.height == 18
-                                    && !needs_frame(old)
-                                    && !b.slots.iter().any(|s| bounds(s) == bounds(old))
-                                {
-                                    ui.painter().rect_filled(rect_for(old), 0., EMI_SURFACE);
+                                if old.width == 18 && old.height == 18 && !needs_frame(old) {
+                                    ui.painter().rect_filled(
+                                        rect_for(old, (old.x, old.y)),
+                                        0.,
+                                        EMI_SURFACE,
+                                    );
                                 }
                             }
                         }
@@ -1205,9 +1258,9 @@ impl RecipeView {
                         if b.editing
                             && (primary_pressed || secondary_pressed)
                             && let Some(pos) = pointer_pos
-                            && b.slots
-                                .iter()
-                                .any(|s| s.role != "catalyst" && rect_for(s).contains(pos))
+                            && b.slots.iter().zip(&positions).any(|(s, &xy)| {
+                                s.role != "catalyst" && rect_for(s, xy).contains(pos)
+                            })
                         {
                             paint_mode = Some(primary_pressed);
                         }
@@ -1220,7 +1273,7 @@ impl RecipeView {
                         let mut changed = false;
                         let creating = b.creating();
                         for (i, s) in b.slots.iter_mut().enumerate() {
-                            let rect = rect_for(s);
+                            let rect = rect_for(s, positions[i]);
                             if !rect.is_positive() {
                                 continue;
                             }
@@ -1232,7 +1285,7 @@ impl RecipeView {
                                     s.entries.first().map_or(s.role.as_str(), String::as_str),
                                 )
                             });
-                            if needs_frame(s) {
+                            if dynamic || needs_frame(s) {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
@@ -1414,7 +1467,10 @@ impl RecipeView {
                                     badge(
                                         rect.right_top() + vec2(-4., 3.),
                                         Align2::RIGHT_TOP,
-                                        FontId::monospace(12.),
+                                        FontId::monospace(12_f32.min(
+                                            (rect.width() - 6.).max(1.)
+                                                / (percent.len() as f32 * 0.62),
+                                        )),
                                         percent,
                                         false,
                                     )
@@ -1700,6 +1756,68 @@ mod tests {
         }
         .dump(std::path::Path::new("."))
         .unwrap()
+    }
+
+    #[test]
+    fn splashing_avoids_overlaps_and_wraps_at_card_edge() {
+        use serde_json::json;
+        let output = |x| json!({"role":"output","kind":"item","x":x,"y":47,"width":18,"height":18,"entries":["demo:x"],"chance":0.25});
+        let data = bridge_catalog(
+            json!([{"id":"demo:wash","recipe_type":"create:splashing","slots":[output(131),output(141),output(149)]}]),
+            json!([{"id":"create:fan_washing","recipe_types":["create:splashing"],"background_png":"wash.png","width":177,"height":80,"slots":[output(150)]}]),
+        );
+        let slots = &data.categories[0].recipes[0].slots;
+        assert_eq!(
+            card_positions(slots, 177),
+            [(131, 47), (149, 47), (131, 65)]
+        );
+        assert_eq!(slots[1].x, 141);
+        assert_eq!(slots[1].chance, 0.25);
+        for lang in [Language::Russian, Language::English] {
+            let mut view = RecipeView::default();
+            view.browser.data = Some(Arc::new(bridge_catalog(
+                json!([{"id":"demo:wash","recipe_type":"create:splashing","source":"recipe_manager","raw_json":{},"slots":slots}]),
+                json!([]),
+            )));
+            view.browser.filter(None);
+            let _ = Context::default().run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    view.dump_card(ui, lang.text(), None, &mut Vec::new())
+                });
+            });
+            assert_eq!(view.browser.slots.len(), 3);
+        }
+    }
+
+    #[test]
+    fn wand_uses_its_own_three_by_five_grid() {
+        use serde_json::json;
+        let cells = |w: i32, h: i32, x: i32, y: i32| {
+            (0..w*h).map(|i| json!({"role":"input","kind":"item","x":x+i%w*19,"y":y+i/w*19,"width":18,"height":18})).collect::<Vec<_>>()
+        };
+        let data = bridge_catalog(
+            json!([
+                {"id":"create:mechanical_crafting/wand_of_symmetry","recipe_type":MECHANICAL,"raw_json":{"pattern":[" G ","GEG"," P "," B "," O "]},"slots":cells(3,5,25,6)},
+                {"id":"demo:wide","recipe_type":MECHANICAL,"width":5,"height":4,"raw_json":{"ingredients":[null,null,null,null,{"item":"demo:a"},{"item":"demo:b"}],"result":{"item":"demo:x"}}}
+            ]),
+            json!([{"id":MECHANICAL,"recipe_types":[MECHANICAL],"background_png":"mechanical.png","width":177,"height":107,"slots":cells(5,2,6,34)}]),
+        );
+        let recipes = &data.categories[0].recipes;
+        let wand = &recipes[0];
+        assert!(!wand.grid_fallback);
+        assert_eq!(
+            card_positions(&wand.slots, 177),
+            (0..15)
+                .map(|i| (25 + i % 3 * 19, 6 + i / 3 * 19))
+                .collect::<Vec<_>>()
+        );
+        let wide = &recipes[1];
+        assert!(wide.grid_fallback);
+        assert_eq!(wide.height, 72);
+        assert_eq!(
+            card_positions(&wide.slots, 177),
+            [(72, 0), (0, 18), (108, 0)]
+        );
     }
 
     #[test]

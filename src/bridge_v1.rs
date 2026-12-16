@@ -272,25 +272,18 @@ impl Layout {
         let mut positions = Vec::new();
         let mut next = BTreeMap::new();
         for s in &r.slots {
-            // Crafting omits empty cells. Keep the index within the full JEI grid.
-            let n = next.entry((&s.kind, &s.role)).or_insert(0usize);
-            let index = if positioned
-                && recipe_dump::is_crafting_category(&r.category_id)
-                && s.role == "input"
-                && (0..=36).contains(&s.x)
-                && (0..=36).contains(&s.y)
-            {
-                (s.y / 18 * 3 + s.x / 18) as usize
+            let target = if positioned {
+                Some(s)
             } else {
-                *n
+                let n = next.entry((&s.kind, &s.role)).or_insert(0usize);
+                let target = self
+                    .slots
+                    .iter()
+                    .filter(|t| t.role == s.role && t.kind == s.kind)
+                    .nth(*n);
+                *n += 1;
+                target
             };
-            *n += 1;
-            let target = self
-                .slots
-                .iter()
-                .filter(|t| t.role == s.role && t.kind == s.kind)
-                .nth(index)
-                .or_else(|| positioned.then_some(s));
             let Some(t) = target else { return };
             if t.x < 0
                 || t.y < 0
@@ -444,6 +437,13 @@ impl Snapshot {
             if !raw.is_object() {
                 raw = json!({"type":row["recipe_type"].as_str().or(row["type"].as_str()).unwrap_or("unknown")})
             }
+            if raw["type"] == crate::recipe_patch::MECHANICAL {
+                for axis in ["width", "height"] {
+                    if raw[axis].is_null() && row[axis].is_u64() {
+                        raw[axis] = row[axis].clone();
+                    }
+                }
+            }
             let mut ir = crate::recipe_ir::UniversalRecipe::parse(id.to_owned(), raw);
             let special = |ty: &str| {
                 ty == "minecraft:crafting_special" || ty.starts_with("minecraft:crafting_special_")
@@ -487,6 +487,7 @@ impl Snapshot {
                         .filter_map(stack)
                         .collect();
                     category.background_png = layout.background_png.clone();
+                    category.frame_slots = layout.slots.clone();
                     if category.background_png.is_some() {
                         category.width = layout.width;
                         category.height = layout.height;
@@ -537,6 +538,7 @@ impl Snapshot {
                 .map(|s| s.y.saturating_add(s.height.min(4096) as i32))
                 .max()
                 .unwrap_or(54)
+                .max(if positioned { 54 } else { r.height })
                 .clamp(54, 4096);
             if self.manifest["tag_system"] == "ore_dictionary" {
                 let raw = &row["raw_json"];
@@ -563,6 +565,7 @@ impl Snapshot {
             }
             if let Some((_, layout)) = layout
                 && layout.background_png.is_some()
+                && (positioned || !r.grid_fallback)
             {
                 r.grid_fallback = true;
                 layout.apply(r, positioned);

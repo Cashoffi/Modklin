@@ -15,6 +15,8 @@ pub struct Category {
     pub background_png: Option<String>,
     #[serde(skip)]
     pub recipes: Vec<Recipe>,
+    #[serde(skip)]
+    pub frame_slots: Vec<Slot>,
 }
 #[derive(Deserialize)]
 pub struct ModInfo {
@@ -600,8 +602,23 @@ pub fn static_recipe(
             workstations: vec![],
             background_png: None,
             recipes: vec![],
+            frame_slots: vec![],
         });
     let mut slots = vec![];
+    let mechanical = ir.recipe_type == crate::recipe_patch::MECHANICAL;
+    let pattern = ir.raw_json["pattern"].as_array();
+    let dimension = |key: &str| ir.raw_json[key].as_u64().unwrap_or(0).min(16) as usize;
+    let columns = dimension("width").max(
+        pattern
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .map(|r| r.chars().take(16).count())
+            .max()
+            .unwrap_or(0),
+    );
+    let rows = dimension("height").max(pattern.map_or(0, |p| p.len().min(16)));
+    let output_x = if mechanical { (columns + 1).max(4) } else { 4 };
     let mut push = |value: &Ingredient, count, chance, (x, y): (usize, usize), output: bool| {
         let entries = match value {
             Ingredient::Alternatives(xs) => xs.iter().map(Ingredient::label).collect(),
@@ -609,7 +626,7 @@ pub fn static_recipe(
         };
         slots.push(Slot {
             extra: Default::default(),
-            x: (x * 18 + if output { 72 } else { 0 }) as i32,
+            x: (x * 18 + if output { output_x * 18 } else { 0 }) as i32,
             y: (y * 18) as i32,
             width: 18,
             height: 18,
@@ -644,9 +661,13 @@ pub fn static_recipe(
         raw_json_error: None,
         id: ir.id.clone(),
         category_id: category.id.clone(),
-        grid_fallback: false,
-        width: 126,
-        height,
+        grid_fallback: mechanical,
+        width: ((output_x + 3) * 18) as u32,
+        height: if mechanical {
+            height.max(rows as i32 * 18)
+        } else {
+            height
+        },
         slots,
     });
 }

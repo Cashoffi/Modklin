@@ -4726,7 +4726,8 @@ mod tests {
             assert_eq!((c.width, c.height), (116, 54));
             let r = &c.recipes[0];
             assert!(!r.grid_fallback);
-            assert_eq!(r.slots.iter().find(|s| s.output()).unwrap().x, 94);
+            // The recipe supplies x=90 even though the category template uses 94.
+            assert_eq!(r.slots.iter().find(|s| s.output()).unwrap().x, 90);
         }
         let furnace = &data.categories[2];
         assert_eq!(
@@ -4735,7 +4736,7 @@ mod tests {
         );
         let slots = &furnace.recipes[0].slots;
         assert_eq!(slots.len(), 2);
-        assert_eq!((slots[0].y, slots[1].y, slots[1].width), (0, 14, 26));
+        assert_eq!((slots[0].y, slots[1].y, slots[1].width), (18, 18, 18));
         let piston = &data.categories[0].recipes[0];
         let planks = &data.tags["plankWood"][0];
         assert_eq!(planks, "minecraft:planks:*");
