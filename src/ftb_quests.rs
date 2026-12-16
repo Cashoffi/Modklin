@@ -1,6 +1,7 @@
 //! FTB Quests files, relative to a Minecraft game directory. No UI or game process.
 use crate::{
     mc_version_profile::{McVersion, VersionProfile},
+    pack_lang::{self, Entries, LocalizedText, Settings},
     snbt::{self, SnbtValue as V},
 };
 use std::{
@@ -374,6 +375,7 @@ impl Codec for QuestIcon {
 }
 
 record!(Data {
+    fallback_locale:Option<String>,
     version: i32,
     default_quest_shape: String,
     default_hide_dependency_lines: Option<bool>,
@@ -637,6 +639,8 @@ pub struct FtbQuests {
     pub chapters: BTreeMap<String, Chapter>,
     pub reward_tables: BTreeMap<String, RewardTable>,
     pub lang: BTreeMap<String, Fields>,
+    pub settings: Settings,
+    managed: HashSet<String>,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum QuestValidationIssue {
@@ -750,22 +754,263 @@ fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
         None => err,
     })
 }
-fn export_text<T: Codec>(
-    lang: &mut BTreeMap<String, Fields>,
-    prefix: &str,
-    id: &str,
-    key: &str,
-    text: &mut Option<T>,
-) {
-    if id.is_empty() {
+// Some pre-migration books store a single paragraph as a scalar.
+fn inline_list(extra: &mut Fields, key: &str, target: &mut Option<Vec<String>>) {
+    if let Some(i) = extra
+        .iter()
+        .position(|(k, v)| k == key && matches!(v, V::String(_)))
+        && let V::String(s) = extra.remove(i).1
+    {
+        *target = Some(vec![s])
+    }
+}
+fn normalize_paragraphs(value: &mut V) {
+    const BREAK: &str = "{@pagebreak}";
+    let V::List(lines) = value else { return };
+    let needs_split =
+        |v: &V| matches!(v,V::String(s) if s.contains('\n') || (s!=BREAK && s.contains(BREAK)));
+    if !lines.iter().any(needs_split) {
         return;
     }
-    if let Some(value) = text.take() {
-        let en = lang.entry("en_us".into()).or_default();
-        let k = format!("{prefix}.{id}.{key}");
-        if get(en, &k).is_none() {
-            put(en, &k, value.write(Profile::V2101))
+    for line in std::mem::take(lines) {
+        let V::String(text) = line else {
+            lines.push(line);
+            continue;
+        };
+        for paragraph in text.split('\n') {
+            if paragraph.is_empty() {
+                lines.push(V::String(String::new()));
+                continue;
+            }
+            for (i, s) in paragraph.split(BREAK).enumerate() {
+                if i > 0 {
+                    lines.push(V::String(BREAK.into()));
+                }
+                if !s.is_empty() {
+                    lines.push(V::String(s.into()));
+                }
+            }
         }
+    }
+}
+fn text_key(key: &str) -> Option<(&str, u64, &str)> {
+    let mut parts = key.split('.');
+    if let (Some(kind), Some(id), Some(field), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+        && matches!(
+            (kind, field),
+            (
+                "chapter_group"
+                    | "chapter"
+                    | "quest"
+                    | "image"
+                    | "task"
+                    | "reward"
+                    | "reward_table",
+                "title"
+            ) | ("chapter", "chapter_subtitle")
+                | ("quest", "quest_subtitle" | "quest_desc")
+        )
+        && id.len() <= 16
+        && id.bytes().all(|c| c.is_ascii_hexdigit())
+        && let Ok(n) = u64::from_str_radix(id, 16)
+    {
+        return Some((kind, n, field));
+    }
+    None
+}
+pub(crate) fn canonical(key: &str) -> String {
+    match text_key(key) {
+        Some((kind, n, field)) => format!("{kind}.{n:016X}.{field}"),
+        None => key.into(),
+    }
+}
+pub(crate) fn filled(v: &V) -> bool {
+    match v {
+        V::String(s) => !s.trim().is_empty(),
+        V::List(lines) => lines.iter().any(filled),
+        _ => false,
+    }
+}
+fn as_lines(v: &V) -> Vec<String> {
+    match v {
+        V::String(s) => vec![s.clone()],
+        V::List(lines) => lines
+            .iter()
+            .filter_map(|v| String::read(v, Profile::V2101))
+            .collect(),
+        _ => vec![],
+    }
+}
+fn component(s: &str) -> Option<String> {
+    if !s.starts_with('{') {
+        return None;
+    }
+    let v = serde_json::from_str::<serde_json::Value>(s).ok()?;
+    let k = v["translate"].as_str()?;
+    (k.starts_with("modklin.ftb.") && v.as_object()?.len() == 1).then(|| k.to_owned())
+}
+type Assets = BTreeMap<String, BTreeMap<String, String>>;
+fn legacy_assets(game: &Path) -> io::Result<Assets> {
+    let mut out = Assets::new();
+    let dir = "kubejs/assets/modklin/lang";
+    let Some(path) = crate::tooltips::existing_safe_path(game, dir)? else {
+        return Ok(out);
+    };
+    for file in fs::read_dir(path)? {
+        let file = file?.path();
+        if file.extension().is_none_or(|v| v != "json") {
+            continue;
+        }
+        let Some(code) = file
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .filter(|v| pack_lang::valid(v))
+        else {
+            continue;
+        };
+        if let Some(raw) = pack_lang::read(game, &format!("{dir}/{code}.json"))? {
+            let map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&raw)?;
+            out.insert(
+                code.into(),
+                map.into_iter()
+                    .filter(|(k, _)| k.starts_with("modklin.ftb."))
+                    .filter_map(|(k, v)| Some((k, v.as_str()?.to_owned())))
+                    .collect(),
+            );
+        }
+    }
+    Ok(out)
+}
+
+// Index once for the full book. Only fields visited below belong to the editor.
+#[derive(Default)]
+struct TextPass {
+    fields: BTreeMap<String, BTreeMap<String, V>>,
+    keys: HashSet<String>,
+    fallback: String,
+    assets: Option<Assets>,
+    missing_component: Option<String>,
+    saving: bool,
+    inline: bool,
+    multilingual: bool,
+    entries: Entries,
+}
+impl TextPass {
+    fn field<T: Codec>(&mut self, kind: &str, id: &str, name: &str, inline: &mut Option<T>) {
+        let original = format!("{kind}.{id}.{name}");
+        let key = canonical(&original);
+        self.keys.insert(key.clone());
+        let list = matches!(name, "chapter_subtitle" | "quest_desc");
+        let value = |mut lines: Vec<String>| {
+            if list {
+                lines.write(Profile::V2101)
+            } else {
+                V::String(lines.pop().unwrap_or_default())
+            }
+        };
+        for fields in self.fields.values_mut() {
+            // Older Modklin builds used the literal object ID. Only migrate
+            // aliases of objects we actually opened, never arbitrary manual keys.
+            if original != key
+                && let Some(v) = fields.remove(&original)
+            {
+                fields.entry(key.clone()).or_insert(v);
+            }
+            if let Some(v) = fields.get_mut(&key) {
+                if !filled(v) {
+                    fields.remove(&key);
+                } else if list && matches!(v, V::String(_)) {
+                    *v = value(as_lines(v))
+                }
+            }
+        }
+        if let Some(old) = inline.take() {
+            let old = old.write(Profile::V2101);
+            let lines = as_lines(&old);
+            if let Some(assets) = &self.assets
+                && lines.iter().any(|s| component(s).is_some())
+            {
+                for k in lines.iter().filter_map(|s| component(s)) {
+                    if !assets.values().any(|m| m.contains_key(&k)) {
+                        self.missing_component = Some(k);
+                    }
+                }
+                for (code, map) in assets {
+                    let translated: Vec<_> = lines
+                        .iter()
+                        .map(|s| match component(s) {
+                            Some(k) => map.get(&k).cloned().unwrap_or_default(),
+                            None => s.clone(),
+                        })
+                        .collect();
+                    let v = value(translated);
+                    if filled(&v) {
+                        self.fields
+                            .entry(code.clone())
+                            .or_default()
+                            .insert(key.clone(), v);
+                    }
+                }
+            } else if filled(&old) && !self.fields.values().any(|m| m.contains_key(&key)) {
+                self.fields
+                    .entry(self.fallback.clone())
+                    .or_default()
+                    .insert(key.clone(), old);
+            }
+        }
+        if name == "quest_desc" {
+            for fields in self.fields.values_mut() {
+                if let Some(v) = fields.get_mut(&key) {
+                    normalize_paragraphs(v);
+                }
+            }
+        }
+        if !self.saving {
+            return;
+        }
+        let Some(first) = self.fields.values().find_map(|m| m.get(&key)).cloned() else {
+            return;
+        };
+        if !self.inline {
+            self.fields
+                .entry(self.fallback.clone())
+                .or_default()
+                .entry(key)
+                .or_insert(first);
+            return;
+        }
+        if !self.multilingual {
+            *inline = T::read(&first, Profile::V2001);
+            return;
+        }
+        let mut rows = Vec::<LocalizedText>::new();
+        for (code, fields) in &self.fields {
+            if let Some(v) = fields.get(&key) {
+                for (i, s) in as_lines(v).into_iter().enumerate() {
+                    if rows.len() <= i {
+                        rows.push(LocalizedText::default())
+                    }
+                    rows[i].set(code, s)
+                }
+            }
+        }
+        let base = format!("modklin.ftb.{}", key.replace(".quest_desc", ".desc"));
+        let mut components = vec![];
+        for (i, row) in rows.into_iter().enumerate() {
+            if row.is_empty() {
+                components.push(String::new());
+                continue;
+            }
+            let k = if list {
+                format!("{base}.{}", i + 1)
+            } else {
+                base.clone()
+            };
+            components.push(serde_json::json!({"translate":k}).to_string());
+            self.entries.insert(k, row);
+        }
+        *inline = T::read(&value(components), Profile::V2001);
     }
 }
 impl FtbQuests {
@@ -777,6 +1022,8 @@ impl FtbQuests {
             chapters: BTreeMap::new(),
             reward_tables: BTreeMap::new(),
             lang: BTreeMap::new(),
+            settings: Default::default(),
+            managed: Default::default(),
         }
     }
     pub fn load(game: &Path, version: VersionProfile) -> io::Result<Self> {
@@ -793,49 +1040,126 @@ impl FtbQuests {
             },
             chapters: read_dir(&root.join("chapters"), p)?,
             reward_tables: read_dir(&root.join("reward_tables"), p)?,
-            lang: read_dir(&root.join("lang"), p)?,
+            lang: if p == Profile::V2101 {
+                read_dir(&root.join("lang"), p)?
+            } else {
+                Default::default()
+            },
+            settings: Settings::load(game)?,
+            managed: Default::default(),
         };
-        project.localize();
+        project.ensure_ids();
+        let assets = if p == Profile::V2001 {
+            Some(legacy_assets(game)?)
+        } else {
+            None
+        };
+        project.localize(TextPass {
+            assets,
+            ..Default::default()
+        })?;
         Ok(project)
     }
+    #[cfg(test)]
     pub fn translation(&self, locale: &str, key: &str) -> Option<&V> {
-        get(self.lang.get(locale)?, key)
+        get(self.lang.get(locale)?, &canonical(key))
     }
     pub fn set_translation(&mut self, locale: &str, key: &str, value: V) {
-        put(self.lang.entry(locale.into()).or_default(), key, value)
+        put(
+            self.lang.entry(locale.into()).or_default(),
+            &canonical(key),
+            value,
+        )
     }
-    fn localize(&mut self) {
-        if self.profile == Profile::V2001 {
-            return;
+    pub fn fallback(&self) -> &str {
+        self.data
+            .fallback_locale
+            .as_deref()
+            .filter(|v| pack_lang::valid(v))
+            .unwrap_or("en_us")
+    }
+    fn translated_keys(&self) -> impl Iterator<Item = &str> {
+        self.lang.values().flatten().filter_map(|(key, v)| {
+            (filled(v)
+                && text_key(key).is_some_and(|(_, id, _)| {
+                    key.split('.')
+                        .nth(1)
+                        .is_some_and(|part| part.len() == 16 && id != 0)
+                }))
+            .then_some(key.as_str())
+        })
+    }
+    pub fn output_locales(&self) -> Vec<&str> {
+        let mut codes: Vec<_> = self.lang.keys().map(String::as_str).collect();
+        if !codes.contains(&self.fallback()) && self.translated_keys().next().is_some() {
+            codes.push(self.fallback())
         }
-        let lang = &mut self.lang;
+        codes
+    }
+    pub fn missing(&self, locale: &str) -> usize {
+        let mut all: HashSet<_> = self.translated_keys().collect();
+        if let Some(fields) = self.lang.get(locale) {
+            for (key, v) in fields {
+                if filled(v) {
+                    all.remove(key.as_str());
+                }
+            }
+        }
+        all.len()
+    }
+    fn localize(&mut self, mut pass: TextPass) -> io::Result<Entries> {
+        pass.fallback = self.fallback().into();
+        self.settings.include(&pass.fallback);
+        pass.fields = std::mem::take(&mut self.lang)
+            .into_iter()
+            .map(|(code, fields)| (code, fields.into_iter().collect()))
+            .collect();
         for g in &mut self.groups.chapter_groups {
-            export_text(lang, "chapter_group", &g.id, "title", &mut g.title)
+            pass.field("chapter_group", &g.id, "title", &mut g.title)
         }
         for c in self.chapters.values_mut() {
-            export_text(lang, "chapter", &c.id, "title", &mut c.title);
-            export_text(lang, "chapter", &c.id, "chapter_subtitle", &mut c.subtitle);
+            inline_list(&mut c.extra, "subtitle", &mut c.subtitle);
+            pass.field("chapter", &c.id, "title", &mut c.title);
+            pass.field("chapter", &c.id, "chapter_subtitle", &mut c.subtitle);
             for im in &mut c.images {
-                export_text(lang, "image", &im.id, "title", &mut im.title)
+                pass.field("image", &im.id, "title", &mut im.title)
             }
             for q in &mut c.quests {
-                export_text(lang, "quest", &q.id, "title", &mut q.title);
-                export_text(lang, "quest", &q.id, "quest_subtitle", &mut q.subtitle);
-                export_text(lang, "quest", &q.id, "quest_desc", &mut q.description);
+                inline_list(&mut q.extra, "description", &mut q.description);
+                pass.field("quest", &q.id, "title", &mut q.title);
+                pass.field("quest", &q.id, "quest_subtitle", &mut q.subtitle);
+                pass.field("quest", &q.id, "quest_desc", &mut q.description);
                 for t in &mut q.tasks {
-                    export_text(lang, "task", &t.id, "title", &mut t.title)
+                    pass.field("task", &t.id, "title", &mut t.title)
                 }
                 for r in &mut q.rewards {
-                    export_text(lang, "reward", &r.id, "title", &mut r.title)
+                    pass.field("reward", &r.id, "title", &mut r.title)
                 }
             }
         }
         for table in self.reward_tables.values_mut() {
-            export_text(lang, "reward_table", &table.id, "title", &mut table.title);
+            pass.field("reward_table", &table.id, "title", &mut table.title);
             for r in &mut table.rewards {
-                export_text(lang, "reward", &r.id, "title", &mut r.title)
+                pass.field("reward", &r.id, "title", &mut r.title)
             }
         }
+
+        let deleted: HashSet<_> = self.managed.difference(&pass.keys).collect();
+        for (code, fields) in pass.fields {
+            self.settings.include(&code);
+            self.lang.insert(
+                code,
+                fields
+                    .into_iter()
+                    .filter(|(k, _)| !deleted.contains(k))
+                    .collect(),
+            );
+        }
+        self.managed = pass.keys;
+        if let Some(k) = pass.missing_component {
+            return Err(invalid(format!("kubejs/assets/modklin/lang: {k}")));
+        }
+        Ok(pass.entries)
     }
     pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
         self.groups
@@ -983,8 +1307,41 @@ impl FtbQuests {
     pub fn save(&mut self, game: &Path) -> io::Result<()> {
         self.write_files(game, &mut ChapterFiles::default())
     }
+    fn ensure_ids(&mut self) {
+        let mut ids = self.ids().map(str::to_ascii_uppercase).collect();
+        let mut ensure_id = |id: &mut String| {
+            if id.is_empty() {
+                *id = snbt::new_id(&mut ids);
+            }
+        };
+        for g in &mut self.groups.chapter_groups {
+            ensure_id(&mut g.id)
+        }
+        for c in self.chapters.values_mut() {
+            ensure_id(&mut c.id);
+            for i in &mut c.images {
+                ensure_id(&mut i.id)
+            }
+            for q in &mut c.quests {
+                ensure_id(&mut q.id);
+                for t in &mut q.tasks {
+                    ensure_id(&mut t.id)
+                }
+                for r in &mut q.rewards {
+                    ensure_id(&mut r.id)
+                }
+            }
+        }
+        for table in self.reward_tables.values_mut() {
+            ensure_id(&mut table.id)
+        }
+        for r in self.reward_tables.values_mut().flat_map(|t| &mut t.rewards) {
+            if r.id.is_empty() {
+                r.id = snbt::new_id(&mut ids)
+            }
+        }
+    }
     fn write_files(&mut self, game: &Path, files: &mut ChapterFiles) -> io::Result<()> {
-        let root = quest_root(game);
         let p = self.profile;
         self.check_profile()?;
         for name in self
@@ -995,40 +1352,7 @@ impl FtbQuests {
         {
             check_name(name)?
         }
-        if p == Profile::V2101 {
-            let mut ids = self.ids().map(str::to_ascii_uppercase).collect();
-            let mut ensure_id = |id: &mut String| {
-                if id.is_empty() {
-                    *id = snbt::new_id(&mut ids);
-                }
-            };
-            for g in &mut self.groups.chapter_groups {
-                ensure_id(&mut g.id)
-            }
-            for c in self.chapters.values_mut() {
-                ensure_id(&mut c.id);
-                for i in &mut c.images {
-                    ensure_id(&mut i.id)
-                }
-                for q in &mut c.quests {
-                    ensure_id(&mut q.id);
-                    for t in &mut q.tasks {
-                        ensure_id(&mut t.id)
-                    }
-                    for r in &mut q.rewards {
-                        ensure_id(&mut r.id)
-                    }
-                }
-            }
-            for table in self.reward_tables.values_mut() {
-                ensure_id(&mut table.id)
-            }
-            for r in self.reward_tables.values_mut().flat_map(|t| &mut t.rewards) {
-                if r.id.is_empty() {
-                    r.id = snbt::new_id(&mut ids)
-                }
-            }
-        }
+        self.ensure_ids();
         for t in self
             .chapters
             .values_mut()
@@ -1039,7 +1363,40 @@ impl FtbQuests {
                 t.entity_type_tag = t.entity_type_tag.trim_start_matches('#').into()
             }
         }
-        self.localize();
+        if p == Profile::V2001 {
+            self.localize(TextPass::default())?;
+            let mut wire = self.clone();
+            let multilingual = self
+                .lang
+                .iter()
+                .any(|(code, fields)| code != "en_us" && fields.iter().any(|(_, v)| filled(v)));
+            let entries = wire.localize(TextPass {
+                saving: true,
+                inline: true,
+                multilingual,
+                ..Default::default()
+            })?;
+            pack_lang::sync_modklin_lang_files(
+                game,
+                &self.settings,
+                pack_lang::Export {
+                    ftb: Some(entries),
+                    ..Default::default()
+                },
+            )?;
+            wire.lang.clear();
+            return wire.persist_book(game, files);
+        }
+        self.localize(TextPass {
+            saving: true,
+            ..Default::default()
+        })?;
+        self.settings.save_settings(game)?;
+        self.persist_book(game, files)
+    }
+    fn persist_book(&self, game: &Path, files: &mut ChapterFiles) -> io::Result<()> {
+        let root = quest_root(game);
+        let p = self.profile;
         persist(
             &root.join("data.snbt"),
             format!("{}\n", self.data.write(p)).as_bytes(),
@@ -1118,6 +1475,7 @@ impl ChapterFiles {
                 )));
             }
             let mut doc = FtbQuests::new(version.into());
+            doc.settings = Settings::load(game)?;
             doc.data.version = 13;
             doc
         };
@@ -1127,7 +1485,12 @@ impl ChapterFiles {
             .keys()
             .map(|n| ("chapters", n))
             .chain(doc.reward_tables.keys().map(|n| ("reward_tables", n)))
-            .chain(doc.lang.keys().map(|n| ("lang", n)))
+            .chain(
+                doc.lang
+                    .keys()
+                    .filter(|_| doc.profile == Profile::V2101)
+                    .map(|n| ("lang", n)),
+            )
         {
             check_name(name)?;
             let relative = Path::new(dir).join(format!("{name}.snbt"));
@@ -1267,6 +1630,169 @@ mod tests {
         VersionProfile::detect(Some(mc), None)
     }
     #[test]
+    fn multilingual_2101() -> io::Result<()> {
+        let tmp = fixture()?;
+        let game = tmp.path();
+        let root = quest_root(game);
+        let chapter = root.join("chapters/main.snbt");
+        fs::write(
+            &chapter,
+            r#"{id:'00000000000000aa' title:'Intro' subtitle:['First']
+ quests:[{id:'00000000000000bb' title:'Quest' subtitle:'Sub' description:'One'
+ tasks:[{id:'00000000000000cc' type:'item' title:'Collect'}]
+ rewards:[{id:'00000000000000dd' type:'xp' title:'Points'}]}]}"#,
+        )?;
+        fs::write(
+            root.join("lang/ru_ru.snbt"),
+            "{manual:'Ручной' quest.00000000000000BB.quest_subtitle:'' quest.00000000000000BB.quest_desc:[]}",
+        )?;
+        fs::write(
+            root.join("lang/de_de.snbt"),
+            "{other:7s quest.dead.title:'Manual'}",
+        )?;
+        let v = version("1.21.1");
+        let (mut doc, mut files) = ChapterFiles::open(game, v)?;
+        assert!(doc.settings.locales.contains(&"de_de".into()));
+        assert!(!game.join(".modklin/pack_lang.json").exists());
+        for (k, t) in [
+            ("chapter.aa.title", "Начало"),
+            ("quest.bb.title", "Квест"),
+            ("task.cc.title", "Собрать"),
+            ("reward.dd.title", "Очки"),
+        ] {
+            doc.set_translation("ru_ru", k, V::String(t.into()));
+        }
+        let lines =
+            vec!["Первая".to_owned(), "{@pagebreak}".into(), "Вторая".into()].write(Profile::V2101);
+        doc.set_translation("ru_ru", "quest.bb.quest_desc", lines.clone());
+        doc.set_translation("ru_ru", "chapter.aa.chapter_subtitle", V::List(vec![]));
+        doc.set_translation("ru_ru", "quest.bb.quest_subtitle", V::String("".into()));
+        files.save(game, &mut doc)?;
+        let saved = FtbQuests::load(game, v)?;
+        assert_eq!(doc.lang, saved.lang);
+        assert_eq!(
+            saved.translation("ru_ru", "manual"),
+            Some(&V::String("Ручной".into()))
+        );
+        assert_eq!(saved.translation("de_de", "other"), Some(&V::Short(7)));
+        assert_eq!(
+            get(&saved.lang["de_de"], "quest.dead.title"),
+            Some(&V::String("Manual".into()))
+        );
+        assert!(Settings::load(game)?.locales.contains(&"de_de".into()));
+        let ru = &saved.lang["ru_ru"];
+        let en = &saved.lang["en_us"];
+        for key in [
+            "chapter.00000000000000AA.title",
+            "quest.00000000000000BB.title",
+            "task.00000000000000CC.title",
+            "reward.00000000000000DD.title",
+        ] {
+            assert!(get(ru, key).is_some() && get(en, key).is_some());
+        }
+        assert_eq!(get(ru, "quest.00000000000000BB.quest_desc"), Some(&lines));
+        assert_eq!(
+            get(en, "quest.00000000000000BB.quest_desc"),
+            Some(&V::List(vec![V::String("One".into())]))
+        );
+        assert_eq!(
+            get(en, "quest.00000000000000BB.quest_subtitle"),
+            Some(&V::String("Sub".into()))
+        );
+        assert!(matches!(
+            get(en, "chapter.00000000000000AA.chapter_subtitle"),
+            Some(V::List(_))
+        ));
+        assert!(get(ru, "chapter.00000000000000AA.chapter_subtitle").is_none());
+        assert!(get(ru, "quest.00000000000000BB.quest_subtitle").is_none());
+        for path in [
+            chapter,
+            root.join("chapter_groups.snbt"),
+            root.join("reward_tables/test.snbt"),
+        ] {
+            let text = fs::read_to_string(path)?;
+            for field in ["title:", "subtitle:", "description:"] {
+                assert!(!text.contains(field))
+            }
+        }
+        assert!(!root.join("lang/en_us").exists());
+        doc.chapters.clear();
+        files.save(game, &mut doc)?;
+        assert_eq!(
+            doc.lang["ru_ru"],
+            vec![("manual".into(), V::String("Ручной".into()))]
+        );
+        Ok(())
+    }
+    #[test]
+    fn page_breaks_are_standalone() {
+        let mut value = V::List(vec![V::String("A{@pagebreak}B\n\nC".into())]);
+        normalize_paragraphs(&mut value);
+        assert_eq!(as_lines(&value), ["A", "{@pagebreak}", "B", "", "C"]);
+    }
+    #[test]
+    fn configured_fallback() -> io::Result<()> {
+        let tmp = fixture()?;
+        let game = tmp.path();
+        let root = quest_root(game);
+        fs::write(root.join("data.snbt"), "{fallback_locale:'de_de'}")?;
+        fs::write(root.join("chapters/a.snbt"), "{id:'AA' title:'Legacy'}")?;
+        fs::write(
+            root.join("lang/ru_ru.snbt"),
+            "{chapter.00000000000000AA.title:'Только русский'}",
+        )?;
+        let mut doc = FtbQuests::load(game, version("1.21.1"))?;
+        doc.save(game)?;
+        assert_eq!(
+            doc.translation("de_de", "chapter.AA.title"),
+            Some(&V::String("Только русский".into()))
+        );
+        assert!(!root.join("lang/en_us.snbt").exists());
+        Ok(())
+    }
+    #[test]
+    fn multilingual_2001() -> io::Result<()> {
+        let tmp = fixture()?;
+        let game = tmp.path();
+        let root = quest_root(game);
+        let path = root.join("chapters/a.snbt");
+        fs::write(
+            &path,
+            "{id:'A' title:'Start' quests:[{id:'B' title:'Hello' subtitle:'Read' description:['One','Two']}]}",
+        )?;
+        let v = version("1.20.1");
+        let mut doc = FtbQuests::load(game, v)?;
+        doc.set_translation("ru_ru", "quest.b.title", V::String("Привет".into()));
+        doc.set_translation(
+            "ru_ru",
+            "quest.b.quest_desc",
+            V::List(vec![V::String("Раз".into()), V::String("Два".into())]),
+        );
+        doc.save(game)?;
+        let raw: Chapter = read_file(&path, Profile::V2001)?;
+        let q = &raw.quests[0];
+        let base = "modklin.ftb.quest.000000000000000B";
+        assert_eq!(
+            component(q.title.as_ref().unwrap()),
+            Some(format!("{base}.title"))
+        );
+        for (i, s) in q.description.as_ref().unwrap().iter().enumerate() {
+            assert_eq!(component(s), Some(format!("{base}.desc.{}", i + 1)))
+        }
+        assert!(!root.join("lang/ru_ru.snbt").exists());
+        crate::astages::StageProject::default().save(game)?;
+        for (code, t) in [("ru_ru", "Два"), ("en_us", "Two")] {
+            let bytes = fs::read(game.join(format!("kubejs/assets/modklin/lang/{code}.json")))?;
+            let values: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(values[format!("{base}.desc.2")], t);
+        }
+        let mut loaded = FtbQuests::load(game, v)?;
+        assert_eq!(loaded.lang, doc.lang);
+        loaded.save(game)?;
+        assert_eq!(FtbQuests::load(game, v)?.lang, doc.lang);
+        Ok(())
+    }
+    #[test]
     fn modern_tree() -> io::Result<()> {
         let dir = fixture()?;
         let game = dir.path();
@@ -1394,14 +1920,17 @@ mod tests {
         }
         let loaded = FtbQuests::load(game, version("1.20.1"))?;
         let q = &loaded.chapters["old"].quests[0];
-        assert_eq!(q.title.as_deref(), Some("Q"));
+        assert_eq!(
+            loaded.translation("en_us", "quest.b.title"),
+            Some(&V::String("Q".into()))
+        );
         assert!(matches!(q.icon, Some(QuestIcon::Custom(_))));
         assert!(matches!(q.tasks[0].fluid, Some(Fluid::Legacy(_))));
         assert_eq!(
             q.tasks[1].item,
             project.chapters["old"].quests[0].tasks[1].item
         );
-        assert!(loaded.lang.is_empty());
+        assert!(!quest_root(game).join("lang/en_us.snbt").exists());
         let before = fs::read(&path)?;
         project.chapters.get_mut("old").unwrap().quests[0].tasks[1]
             .item

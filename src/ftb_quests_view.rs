@@ -91,13 +91,19 @@ fn thread<T: Send + 'static>(ctx: &Context, f: impl FnOnce() -> T + Send + 'stat
 }
 type Lang = BTreeMap<String, Fields>;
 fn localized<'a>(lang: &'a Lang, locale: &str, key: &str) -> Option<&'a V> {
+    let key = canonical(key);
     lang.get(locale)?
         .iter()
-        .find(|(k, _)| k == key)
+        .find(|(k, _)| *k == key)
         .map(|(_, v)| v)
 }
 fn translate(lang: &mut Lang, locale: &str, key: String, v: V) {
+    let key = canonical(&key);
     let fields = lang.entry(locale.into()).or_default();
+    if !filled(&v) {
+        fields.retain(|(k, _)| *k != key);
+        return;
+    }
     if let Some((_, old)) = fields.iter_mut().find(|(k, _)| *k == key) {
         *old = v
     } else {
@@ -111,8 +117,9 @@ fn label(lang: &Lang, locale: &str, prefix: &str, id: &str, inline: &Option<Stri
         .or_else(|| {
             [locale, "en_us"]
                 .into_iter()
+                .chain(lang.keys().map(String::as_str))
                 .find_map(|s| match localized(lang, s, &key) {
-                    Some(V::String(s)) => Some(s.clone()),
+                    Some(V::String(s)) if !s.trim().is_empty() => Some(s.clone()),
                     _ => None,
                 })
         })
@@ -138,7 +145,6 @@ enum Dialog {
     Chapter,
     Links([f64; 2]),
     Issues,
-    Language,
     Reload(usize),
     Delete,
 }
@@ -151,7 +157,6 @@ struct Editor {
     table: String,
     tables: bool,
     locale: String,
-    new_locale: String,
     dialog: Dialog,
     picker: bool,
     target: Option<Target>,
@@ -324,12 +329,12 @@ impl Editor {
             }
             Target::Description(id, locale) => {
                 if let Some(q) = c.quests.iter_mut().find(|q| q.id == id) {
-                    let mut text = forms::description(q, &doc.lang, &locale, doc.profile);
+                    let mut text = forms::description(q, &doc.lang, &locale);
                     if !text.is_empty() {
                         text.push('\n')
                     }
                     text.push_str(&format!("{{image:{path}}}"));
-                    forms::set_description(q, &mut doc.lang, &locale, doc.profile, &text);
+                    forms::set_description(q, &mut doc.lang, &locale, &text);
                 }
             }
             _ => {}
@@ -345,22 +350,18 @@ impl Editor {
             .or_else(|| doc.chapters.get(&self.chapter).map(|c| c.group.clone()))
             .unwrap_or_default();
         self.collapsed.remove(&group);
-        let mut c = Chapter {
+        let c = Chapter {
             group,
             id: id.clone(),
             filename: name.clone(),
             order_index: i32::MAX,
             ..Default::default()
         };
-        if doc.profile == Profile::V2101 {
-            doc.set_translation(
-                &self.locale,
-                &format!("chapter.{id}.title"),
-                V::String(title),
-            )
-        } else {
-            c.title = Some(title)
-        }
+        doc.set_translation(
+            &self.locale,
+            &format!("chapter.{id}.title"),
+            V::String(title),
+        );
         doc.chapters.insert(name.clone(), c);
         doc.reindex();
         self.chapter = name;
@@ -461,7 +462,7 @@ impl QuestView {
                         .min_by_key(|(_, c)| c.order_index)
                         .map(|(n, _)| n.clone())
                         .unwrap_or_default();
-                    self.editor.locale = if t.russian { "ru_ru" } else { "en_us" }.into();
+                    self.editor.locale = doc.settings.active_locale.clone();
                     self.editor.preview = 2;
                     self.files = files;
                     self.regs = regs;
@@ -578,6 +579,20 @@ impl QuestView {
             return close;
         };
         let e = &mut self.editor;
+        view.pack_language.merge(&self.root, &doc.settings);
+        if let Some(settings) = view
+            .pack_language
+            .show(ui, t, &self.root, |code| doc.missing(code))
+        {
+            if e.locale != settings.active_locale {
+                e.renaming = None;
+            }
+            e.locale = settings.active_locale.clone();
+            doc.settings = settings;
+        }
+        if self.saved {
+            view.pack_language.dirty = false;
+        }
         let empty = Registry::default();
         let mut res = Resources {
             stage_text: t.stages(),
@@ -598,7 +613,7 @@ impl QuestView {
         {
             // Index each locale once, including large quest books.
             let mut names = HashMap::new();
-            for locale in ["en_us", &e.locale] {
+            for locale in [doc.fallback(), &e.locale] {
                 if let Some(fields) = doc.lang.get(locale) {
                     for (key, value) in fields {
                         if let Some(id) = key
@@ -616,7 +631,11 @@ impl QuestView {
                 let name = q
                     .title
                     .as_ref()
-                    .or_else(|| names.get(q.id.as_str()).copied())
+                    .or_else(|| {
+                        names
+                            .get(format!("{:0>16}", q.id.to_ascii_uppercase()).as_str())
+                            .copied()
+                    })
                     .unwrap_or(&q.id);
                 res.quests.push((q.id.clone(), name.clone()));
             }
@@ -653,30 +672,6 @@ impl QuestView {
             let remaining = ui.available_rect_before_wrap().width();
             if remaining > actions {
                 ui.add_space(remaining - actions);
-            }
-            if doc.profile == Profile::V2101 {
-                ui.menu_button(e.locale.clone(), |ui| {
-                    let mut locales = vec!["ru_ru".to_owned(), "en_us".to_owned()];
-                    for name in doc.lang.keys() {
-                        if !locales.contains(name) {
-                            locales.push(name.clone())
-                        }
-                    }
-                    for name in locales {
-                        if ui
-                            .selectable_value(&mut e.locale, name.clone(), name)
-                            .clicked()
-                        {
-                            ui.close()
-                        }
-                    }
-                    if add(ui, l.language) {
-                        e.edit(Dialog::Language);
-                        ui.close()
-                    }
-                });
-            } else {
-                ui.weak(l.inline);
             }
             let profiles = [l.auto, "1.21+ (2101)", "1.20.1 (2001)"];
             ui.menu_button(profiles[self.profile], |ui| {
@@ -801,6 +796,11 @@ impl QuestView {
         if e.dialog != Dialog::None {
             reset = e.window(ui, area.with_max_x(center.right()), doc, &mut res);
         }
+        if e.locale != doc.settings.active_locale {
+            view.pack_language.select(&e.locale);
+            doc.settings.include(&e.locale);
+            doc.settings.active_locale = e.locale.clone();
+        }
         if save {
             let game = self.root.clone();
             let mut copy = doc.clone();
@@ -911,20 +911,16 @@ impl Editor {
             }
             if add(ui, l.group) {
                 let id = res.id();
-                let mut g = ChapterGroup {
+                let g = ChapterGroup {
                     id: id.clone(),
                     order_index: doc.groups.chapter_groups.len() as i32,
                     ..Default::default()
                 };
-                if doc.profile == Profile::V2101 {
-                    doc.set_translation(
-                        &self.locale,
-                        &format!("chapter_group.{id}.title"),
-                        V::String(l.group.into()),
-                    )
-                } else {
-                    g.title = Some(l.group.into())
-                }
+                doc.set_translation(
+                    &self.locale,
+                    &format!("chapter_group.{id}.title"),
+                    V::String(l.group.into()),
+                );
                 self.active_group = Some(id);
                 doc.groups.chapter_groups.push(g)
             }
@@ -954,23 +950,20 @@ impl Editor {
                             if let Some((id, draft)) = &mut self.renaming
                                 && id == group
                             {
-                                let field = ui
-                                    .add(TextEdit::singleline(draft).desired_width(f32::INFINITY));
+                                let field = ui.add(
+                                    TextEdit::singleline(draft)
+                                        .hint_text(name)
+                                        .desired_width(f32::INFINITY),
+                                );
                                 field.request_focus();
                                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                                     let title = draft.trim().to_owned();
-                                    if !title.is_empty() {
-                                        if doc.profile == Profile::V2101 {
-                                            translate(
-                                                &mut doc.lang,
-                                                &self.locale,
-                                                format!("chapter_group.{group}.title"),
-                                                V::String(title),
-                                            )
-                                        } else {
-                                            doc.groups.chapter_groups[i - 1].title = Some(title)
-                                        }
-                                    }
+                                    translate(
+                                        &mut doc.lang,
+                                        &self.locale,
+                                        format!("chapter_group.{group}.title"),
+                                        V::String(title),
+                                    );
                                     self.renaming = None;
                                 } else if ui.input(|i| i.key_pressed(Key::Escape))
                                     || field.clicked_elsewhere()
@@ -1028,7 +1021,15 @@ impl Editor {
                                     }
                                 });
                                 if rename {
-                                    self.renaming = Some((group.clone(), name.clone()));
+                                    let draft = match localized(
+                                        &doc.lang,
+                                        &self.locale,
+                                        &format!("chapter_group.{group}.title"),
+                                    ) {
+                                        Some(V::String(v)) => v.clone(),
+                                        _ => String::new(),
+                                    };
+                                    self.renaming = Some((group.clone(), draft));
                                 }
                             });
                         });
@@ -1363,7 +1364,7 @@ mod tests {
             assert_eq!(c.quest_links[1].linked_quest, copy.id);
             assert_eq!(c.images[1].dependency, c.quests[3].id);
             assert_ne!(copy.tasks[0].id, c.quests[0].tasks[0].id);
-            assert!(forms::description(copy, &doc.lang, "en_us", doc.profile).contains("Hello"));
+            assert!(forms::description(copy, &doc.lang, "en_us").contains("Hello"));
             assert!(doc.validate().is_empty());
             self.frame(vec![]);
             self.key(Key::Delete);
@@ -1432,6 +1433,10 @@ mod tests {
                         asset_sources: Default::default(),
                     },
                 };
+                s.click("en_us");
+                assert_eq!(s.view.editor.locale, "en_us");
+                s.click("ru_ru");
+                assert_eq!(s.view.editor.locale, "ru_ru");
                 s.click(l.create);
                 assert!(s.view.editor.assets.enabled);
                 assert!(s.view.editor.assets.shapes.contains_key("custom"));
@@ -1616,7 +1621,6 @@ mod tests {
                         &s.view.doc.as_ref().unwrap().chapters[&chapter].quests[0],
                         &s.view.doc.as_ref().unwrap().lang,
                         locale,
-                        Profile::V2101,
                     );
                     assert_eq!(desc, format!("{text}\n{{@pagebreak}}\n2"));
                     assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains(&text[2..])&&x.galley.job.sections.iter().any(|s|s.format.color==Color32::from_rgb(85,255,85)))));
@@ -1678,7 +1682,7 @@ mod tests {
                 assert_eq!(c.images[0].image, path);
                 assert_eq!(doc.reward_tables.values().next().unwrap().rewards.len(), 1);
                 for (locale, text) in [("ru_ru", "&aПривет"), ("en_us", "&aHello")] {
-                    assert!(forms::description(q, &doc.lang, locale, doc.profile).starts_with(text))
+                    assert!(forms::description(q, &doc.lang, locale).starts_with(text))
                 }
             }
         }

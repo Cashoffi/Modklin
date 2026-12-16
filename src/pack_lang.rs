@@ -43,15 +43,27 @@ impl Default for Settings {
         }
     }
 }
-fn valid(code: &str) -> bool {
+pub(crate) fn valid(code: &str) -> bool {
     let Some((a, b)) = code.split_once('_') else {
         return false;
     };
     (2..=3).contains(&a.len())
         && (2..=3).contains(&b.len())
-        && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_lowercase())
+        && a.bytes().all(|c| c.is_ascii_lowercase())
+        && b.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 impl Settings {
+    pub fn include(&mut self, code: &str) {
+        if valid(code) && !self.locales.iter().any(|c| c == code) {
+            self.locales.push(code.into())
+        }
+    }
+    pub fn save_settings(&self, root: &Path) -> io::Result<()> {
+        let mut saved = self.clone();
+        saved.generated = Self::load(root)?.generated;
+        write_file(&root.join(CONFIG), &serde_json::to_vec_pretty(&saved)?)
+    }
     pub fn load(root: &Path) -> io::Result<Self> {
         let mut s: Self = read(root, CONFIG)?
             .as_deref()
@@ -182,6 +194,7 @@ pub struct Export {
     pub viewer: Option<Entries>,
     pub stages: Option<Entries>,
     pub extra: Entries,
+    pub ftb: Option<Entries>,
     pub legacy_en: BTreeMap<String, u64>,
     pub changes: Changes,
 }
@@ -189,6 +202,8 @@ pub struct Export {
 // Commit languages alongside the module files so any failed write rolls back both.
 pub fn sync_modklin_lang_files(root: &Path, settings: &Settings, export: Export) -> io::Result<()> {
     let mut entries = export.extra;
+    let keep_ftb = export.ftb.is_none();
+    entries.extend(export.ftb.unwrap_or_default());
     entries.extend(match export.viewer {
         Some(v) => v,
         None => crate::viewer_tooltips::Document::load(root)
@@ -236,6 +251,14 @@ pub fn sync_modklin_lang_files(root: &Path, settings: &Settings, export: Export)
             .unwrap_or_default();
         let before = lang.clone();
         for (key, hash) in saved.generated.remove(&code).unwrap_or_default() {
+            if keep_ftb && key.starts_with("modklin.ftb.") {
+                saved
+                    .generated
+                    .entry(code.clone())
+                    .or_default()
+                    .insert(key, hash);
+                continue;
+            }
             if key.starts_with("modklin.")
                 && lang
                     .get(&key)
@@ -288,6 +311,26 @@ pub struct Panel {
     pub dirty: bool,
 }
 impl Panel {
+    pub fn merge(&mut self, root: &Path, settings: &Settings) {
+        if self.root.as_deref() != Some(root) {
+            *self = Self {
+                root: Some(root.into()),
+                settings: settings.clone(),
+                ..Default::default()
+            };
+            self.settings.generated.clear();
+        }
+        for code in &settings.locales {
+            self.settings.include(code)
+        }
+    }
+    pub fn select(&mut self, code: &str) {
+        if self.settings.active_locale != code && valid(code) {
+            self.settings.include(code);
+            self.settings.active_locale = code.into();
+            self.dirty = true;
+        }
+    }
     pub fn show(
         &mut self,
         ui: &mut Ui,

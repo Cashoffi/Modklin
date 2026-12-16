@@ -147,63 +147,46 @@ fn lines(text: &str) -> Vec<String> {
 fn list(text: &str) -> V {
     V::List(lines(text).into_iter().map(V::String).collect())
 }
-#[allow(clippy::too_many_arguments)]
-pub(super) fn title(
-    ui: &mut Ui,
-    name: &str,
-    kind: &str,
-    id: &str,
-    inline: &mut Option<String>,
-    lang: &mut Lang,
-    locale: &str,
-    p: Profile,
-) {
-    let key = if kind == "quest_subtitle" {
-        format!("quest.{id}.quest_subtitle")
-    } else {
-        format!("{kind}.{id}.title")
-    };
-    let mut s = if p == Profile::V2001 {
-        inline.clone().unwrap_or_default()
-    } else {
-        string(localized(lang, locale, &key))
-    };
-    if field(ui, name, &mut s) {
-        if p == Profile::V2001 {
-            *inline = Some(s)
-        } else {
-            translate(lang, locale, key, V::String(s))
-        }
-    }
+fn hint(lang: &Lang, locale: &str, key: &str, empty: &str) -> String {
+    std::iter::once("en_us")
+        .chain(lang.keys().map(String::as_str))
+        .filter(|code| *code != locale)
+        .find_map(|code| {
+            let text = string(localized(lang, code, key));
+            (!text.trim().is_empty()).then(|| format!("[{code}] {text}"))
+        })
+        .unwrap_or_else(|| empty.into())
 }
-pub(super) fn description(q: &Quest, lang: &Lang, locale: &str, p: Profile) -> String {
-    if p == Profile::V2001 {
-        q.description.as_deref().unwrap_or_default().join("\n")
-    } else {
-        string(localized(
-            lang,
-            locale,
-            &format!("quest.{}.quest_desc", q.id),
-        ))
-    }
-}
-pub(super) fn set_description(
-    q: &mut Quest,
-    lang: &mut Lang,
-    locale: &str,
-    p: Profile,
-    text: &str,
-) {
-    if p == Profile::V2001 {
-        q.description = Some(lines(text))
-    } else {
-        translate(
-            lang,
-            locale,
-            format!("quest.{}.quest_desc", q.id),
-            list(text),
+fn title(ui: &mut Ui, name: &str, kind: &str, id: &str, lang: &mut Lang, locale: &str) {
+    let key = format!("{kind}.{id}.title");
+    let mut s = string(localized(lang, locale, &key));
+    ui.weak(name);
+    if ui
+        .add(
+            TextEdit::singleline(&mut s)
+                .id_salt((&key, locale))
+                .hint_text(hint(lang, locale, &key, ""))
+                .desired_width(f32::INFINITY),
         )
+        .changed()
+    {
+        translate(lang, locale, key, V::String(s))
     }
+}
+pub(super) fn description(q: &Quest, lang: &Lang, locale: &str) -> String {
+    string(localized(
+        lang,
+        locale,
+        &format!("quest.{}.quest_desc", q.id),
+    ))
+}
+pub(super) fn set_description(q: &mut Quest, lang: &mut Lang, locale: &str, text: &str) {
+    translate(
+        lang,
+        locale,
+        format!("quest.{}.quest_desc", q.id),
+        list(text),
+    )
 }
 fn issue(l: &L, v: Issue) -> String {
     match v {
@@ -343,7 +326,6 @@ impl Editor {
             Dialog::Image(_) => l.inspect,
             Dialog::Links(_) => l.link,
             Dialog::Issues => l.check,
-            Dialog::Language => l.newlang,
             Dialog::Reload(_) => l.profile,
             Dialog::Delete => l.delete_chapter,
             Dialog::None => return None,
@@ -375,36 +357,21 @@ impl Editor {
                         Dialog::Chapter => {
                             if let Some(c) = doc.chapters.get_mut(&self.chapter) {
                                 self.icon_row(ui, res, &c.id, c.icon.as_ref());
-                                title(
-                                    ui,
-                                    l.name,
-                                    "chapter",
-                                    &c.id,
-                                    &mut c.title,
-                                    &mut doc.lang,
-                                    &self.locale,
-                                    res.profile,
-                                );
+                                title(ui, l.name, "chapter", &c.id, &mut doc.lang, &self.locale);
                                 let key = format!("chapter.{}.chapter_subtitle", c.id);
-                                let mut sub = if res.profile == Profile::V2001 {
-                                    c.subtitle.as_deref().unwrap_or_default().join("\n")
-                                } else {
-                                    string(localized(&doc.lang, &self.locale, &key))
-                                };
+                                let mut sub = string(localized(&doc.lang, &self.locale, &key));
                                 ui.weak(l.sub);
                                 if ui
                                     .add(
                                         TextEdit::multiline(&mut sub)
+                                            .id_salt((&key, &self.locale))
+                                            .hint_text(hint(&doc.lang, &self.locale, &key, ""))
                                             .desired_rows(2)
                                             .desired_width(f32::INFINITY),
                                     )
                                     .changed()
                                 {
-                                    if res.profile == Profile::V2001 {
-                                        c.subtitle = Some(lines(&sub))
-                                    } else {
-                                        translate(&mut doc.lang, &self.locale, key, list(&sub))
-                                    }
+                                    translate(&mut doc.lang, &self.locale, key, list(&sub))
                                 }
                                 let mut group = c.group.clone();
                                 let choices = group_choices(
@@ -449,6 +416,15 @@ impl Editor {
                             }
                         }
                         Dialog::Issues => {
+                            if doc.profile == Profile::V2101 {
+                                ui.label(l.lang_files);
+                                for code in doc.output_locales() {
+                                    ui.monospace(format!("lang/{code}.snbt"));
+                                }
+                                ui.weak(l.apply_quests);
+                            } else {
+                                ui.weak(l.inline);
+                            }
                             let issues = doc.validate();
                             for path in &self.assets.missing {
                                 ui.colored_label(
@@ -470,18 +446,6 @@ impl Editor {
                                 .and_then(|c| c.images.iter_mut().find(|im| im.id == *id))
                             {
                                 self.image_form(ui, res, im, &mut doc.lang)
-                            }
-                        }
-                        Dialog::Language => {
-                            field(ui, l.language, &mut self.new_locale);
-                            let valid = !self.new_locale.is_empty()
-                                && self.new_locale.bytes().all(|b| {
-                                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
-                                });
-                            if ui.add_enabled(valid, Button::new(l.newlang)).clicked() {
-                                self.locale = std::mem::take(&mut self.new_locale);
-                                doc.lang.entry(self.locale.clone()).or_default();
-                                done = true
                             }
                         }
                         Dialog::Reload(i) => {
@@ -523,7 +487,7 @@ impl Editor {
             {
                 self.png = Some(Target::Icon(id.into()))
             }
-            if res.profile == Profile::V2101 {
+            {
                 for (key, label) in [("ru_ru", "RU"), ("en_us", "EN")] {
                     ui.selectable_value(&mut self.locale, key.into(), label);
                 }
@@ -603,41 +567,27 @@ impl Editor {
                     ui.close()
                 }
             });
-            let width = (ui.available_width()
-                - if res.profile == Profile::V2101 {
-                    224.
-                } else {
-                    146.
-                })
-            .max(100.);
+            let width = (ui.available_width() - 224.).max(100.);
             ui.allocate_ui_with_layout(vec2(width, 54.), Layout::top_down(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.y = 1.;
-                for (field, inline, hint, size) in [
-                    ("title", &mut q.title, l.quest_title, 20.),
-                    ("quest_subtitle", &mut q.subtitle, l.sub, 14.),
+                for (field, placeholder, size) in [
+                    ("title", l.quest_title, 20.),
+                    ("quest_subtitle", l.sub, 14.),
                 ] {
                     let key = format!("quest.{}.{field}", q.id);
-                    let mut s = if res.profile == Profile::V2001 {
-                        inline.clone().unwrap_or_default()
-                    } else {
-                        string(localized(lang, &self.locale, &key))
-                    };
+                    let mut s = string(localized(lang, &self.locale, &key));
                     if ui
                         .add(
                             TextEdit::singleline(&mut s)
                                 .id_salt((&q.id, &self.locale, field))
                                 .font(FontId::proportional(size))
-                                .hint_text(hint)
+                                .hint_text(hint(lang, &self.locale, &key, placeholder))
                                 .frame(false)
                                 .desired_width(width - 10.),
                         )
                         .changed()
                     {
-                        if res.profile == Profile::V2001 {
-                            *inline = Some(s)
-                        } else {
-                            translate(lang, &self.locale, key, V::String(s))
-                        }
+                        translate(lang, &self.locale, key, V::String(s))
                     }
                 }
             });
@@ -656,7 +606,7 @@ impl Editor {
                 if ui.selectable_label(self.properties, l.properties).clicked() {
                     self.properties = !self.properties
                 }
-                if res.profile == Profile::V2101 {
+                {
                     ui.selectable_value(&mut self.locale, "en_us".into(), "EN");
                     ui.selectable_value(&mut self.locale, "ru_ru".into(), "RU");
                 }
@@ -938,22 +888,13 @@ impl Editor {
                         }
                     });
                     ui.push_id(selected, |ui| match selected {
-                        Tile::Task(i) => self.task(ui, res, &mut q.tasks[i]),
+                        Tile::Task(i) => {
+                            self.task(ui, res, &mut q.tasks[i]);
+                            title(ui, l.name, "task", &q.tasks[i].id, lang, &self.locale);
+                        }
                         Tile::Reward(i) => {
                             let r = &mut q.rewards[i];
-                            self.reward_fields(ui, res, r, None);
-                            if res.profile == Profile::V2101
-                                && r.kind == RewardKind::Command
-                                && StageCommand::parse(&r.command).is_some()
-                                && let Some(title) = r.title.take()
-                            {
-                                translate(
-                                    lang,
-                                    &self.locale,
-                                    format!("reward.{}.title", r.id),
-                                    V::String(title),
-                                );
-                            }
+                            self.reward_fields(ui, res, r, None, lang);
                         }
                     });
                 });
@@ -989,16 +930,7 @@ impl Editor {
         {
             self.png = Some(Target::Picture(im.id.clone()))
         }
-        title(
-            ui,
-            l.name,
-            "image",
-            &im.id,
-            &mut im.title,
-            lang,
-            &self.locale,
-            res.profile,
-        );
+        title(ui, l.name, "image", &im.id, lang, &self.locale);
         ui.horizontal(|ui| {
             num(ui, "X", &mut im.x);
             num(ui, "Y", &mut im.y);
@@ -1272,10 +1204,8 @@ impl Editor {
                     l.name,
                     "reward_table",
                     &t.id,
-                    &mut t.title,
                     &mut doc.lang,
                     &self.locale,
-                    res.profile,
                 );
                 let mut n = t.loot_size.unwrap_or(1);
                 if num(ui, l.loot, &mut n) {
@@ -1294,7 +1224,7 @@ impl Editor {
                         *v = Some(b)
                     }
                 }
-                self.rewards(ui, res, &mut t.rewards, Some(empty));
+                self.rewards(ui, res, &mut t.rewards, Some(empty), &mut doc.lang);
             });
     }
     fn rewards(
@@ -1303,6 +1233,7 @@ impl Editor {
         res: &mut Resources,
         rewards: &mut Vec<Reward>,
         empty: Option<f32>,
+        lang: &mut Lang,
     ) {
         let l = res.l;
         let options = reward_types(l);
@@ -1340,7 +1271,7 @@ impl Editor {
                             );
                         });
                     }
-                    self.reward_fields(ui, res, r, empty.map(|_| i));
+                    self.reward_fields(ui, res, r, empty.map(|_| i), lang);
                 });
             });
         }
@@ -1350,6 +1281,26 @@ impl Editor {
         }
     }
     fn reward_fields(
+        &mut self,
+        ui: &mut Ui,
+        res: &mut Resources,
+        r: &mut Reward,
+        table: Option<usize>,
+        lang: &mut Lang,
+    ) {
+        self.reward_options(ui, res, r, table);
+        let l = res.l;
+        if let Some(value) = r.title.take() {
+            translate(
+                lang,
+                &self.locale,
+                format!("reward.{}.title", r.id),
+                V::String(value),
+            );
+        }
+        title(ui, l.name, "reward", &r.id, lang, &self.locale);
+    }
+    fn reward_options(
         &mut self,
         ui: &mut Ui,
         res: &mut Resources,
@@ -1468,7 +1419,7 @@ impl Editor {
     fn description_ui(&mut self, ui: &mut Ui, res: &Resources, q: &mut Quest, lang: &mut Lang) {
         let l = res.l;
 
-        let mut text = description(q, lang, &self.locale, res.profile);
+        let mut text = description(q, lang, &self.locale);
         let mut insert = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4., 3.);
@@ -1534,7 +1485,12 @@ impl Editor {
                     }
                     let response = ui.add(
                         TextEdit::multiline(&mut text)
-                            .hint_text(l.description)
+                            .hint_text(hint(
+                                lang,
+                                &self.locale,
+                                &format!("quest.{}.quest_desc", q.id),
+                                l.description,
+                            ))
                             .id(id)
                             .desired_width(f32::INFINITY)
                             .desired_rows(1)
@@ -1554,7 +1510,7 @@ impl Editor {
                         response.request_focus();
                     }
                     if response.changed() || insert.is_some() {
-                        set_description(q, lang, &self.locale, res.profile, &text)
+                        set_description(q, lang, &self.locale, &text)
                     }
                 });
         }

@@ -345,7 +345,11 @@ impl Editor {
         let mut copies = HashMap::new();
         let mut renew = |kind: &str, id: &mut String| {
             let new = res.id();
-            copies.insert(format!("{kind}.{id}"), format!("{kind}.{new}"));
+            let source = canonical(&format!("{kind}.{id}.title"));
+            copies.insert(
+                source.trim_end_matches(".title").to_owned(),
+                format!("{kind}.{new}"),
+            );
             std::mem::replace(id, new)
         };
         let mut remap = HashMap::new();
