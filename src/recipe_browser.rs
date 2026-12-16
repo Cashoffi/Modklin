@@ -5,6 +5,57 @@ use std::sync::Arc;
 
 type PageKey = (usize, usize);
 
+struct Background {
+    texture: TextureHandle,
+    size: [usize; 2],
+    alpha: Vec<u8>,
+}
+
+impl Background {
+    fn new(ctx: &Context, name: String, icon: Icon) -> Self {
+        let size = [icon.width, icon.height];
+        let image = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+        let alpha = image.pixels.iter().map(|pixel| pixel.a()).collect();
+        let texture = ctx.load_texture(name, image, TextureOptions::NEAREST);
+        Self {
+            texture,
+            size,
+            alpha,
+        }
+    }
+
+    fn needs_frame(&self, slot: &Slot, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 || slot.width == 0 || slot.height == 0 {
+            return true;
+        }
+        // Sample logical pixel centers, independent of PNG resolution and UI zoom.
+        let [w, h] = self.size;
+        let sample = |x: u32, y: u32| {
+            let x = i64::from(slot.x) + i64::from(x);
+            let y = i64::from(slot.y) + i64::from(y);
+            if !(0..i64::from(width)).contains(&x) || !(0..i64::from(height)).contains(&y) {
+                return 0;
+            }
+            let px = (2 * x as usize + 1) * w / (2 * width as usize);
+            let py = (2 * y as usize + 1) * h / (2 * height as usize);
+            self.alpha[py * w + px]
+        };
+        let (cx, cy) = (slot.width / 2, slot.height / 2);
+        // Keep hollow frames, but tolerate a stray pixel from an arrow.
+        [
+            sample(0, cy),
+            sample(slot.width - 1, cy),
+            sample(cx, 0),
+            sample(cx, slot.height - 1),
+            sample(cx, cy),
+        ]
+        .into_iter()
+        .filter(|&alpha| alpha > 16)
+        .count()
+            < 2
+    }
+}
+
 struct TemplateDraft {
     grid: Option<MechanicalGrid>,
     slots: Vec<Slot>,
@@ -65,7 +116,7 @@ pub(super) struct Browser {
     pub(super) slots: Vec<Slot>,
     pub(super) selected: Option<usize>,
     pub(super) current: Option<(usize, usize)>,
-    backgrounds: HashMap<String, Option<TextureHandle>>,
+    backgrounds: HashMap<String, Option<Arc<Background>>>,
     loading: Option<Receiver<Icons>>,
     pub query: String,
     pub station_query: String,
@@ -272,13 +323,7 @@ impl Browser {
                     self.loading = None;
                     self.backgrounds.insert(
                         name.clone(),
-                        icon.map(|i| {
-                            ctx.load_texture(
-                                name,
-                                ColorImage::from_rgba_unmultiplied([i.width, i.height], &i.rgba),
-                                TextureOptions::NEAREST,
-                            )
-                        }),
+                        icon.map(|i| Arc::new(Background::new(ctx, name, i))),
                     );
                 }
                 Err(TryRecvError::Disconnected) => self.loading = None,
@@ -514,9 +559,9 @@ impl Browser {
             }
         }
     }
-    fn background(&mut self, ctx: &Context, game: &Path, name: &str) -> Option<TextureId> {
+    fn background(&mut self, ctx: &Context, game: &Path, name: &str) -> Option<Arc<Background>> {
         if let Some(tex) = self.backgrounds.get(name) {
-            return tex.as_ref().map(TextureHandle::id);
+            return tex.clone();
         }
         if self.loading.is_none() {
             let (tx, rx) = mpsc::channel();
@@ -1092,9 +1137,9 @@ impl RecipeView {
                             .round()
                             .to_pos2()
                             / ppp;
-                        if let Some(tex) = bg {
+                        if let Some(tex) = &bg {
                             ui.painter().image(
-                                tex,
+                                tex.texture.id(),
                                 Rect::from_min_size(
                                     origin,
                                     vec2(c.width as f32, c.height as f32) * scale,
@@ -1116,6 +1161,10 @@ impl RecipeView {
                                 vec2(s.width as f32, s.height as f32) * scale,
                             )
                         };
+                        let needs_frame = |s: &Slot| {
+                            bg.as_ref()
+                                .is_none_or(|image| image.needs_frame(s, c.width, c.height))
+                        };
                         let is_crafting = recipe_dump::is_crafting_category(&c.id);
                         let reference = &c.recipes[0].slots;
                         let dynamic = !is_crafting
@@ -1125,6 +1174,7 @@ impl RecipeView {
                             for old in reference {
                                 if old.width == 18
                                     && old.height == 18
+                                    && !needs_frame(old)
                                     && !b.slots.iter().any(|s| bounds(s) == bounds(old))
                                 {
                                     ui.painter().rect_filled(rect_for(old), 0., EMI_SURFACE);
@@ -1182,11 +1232,7 @@ impl RecipeView {
                                     s.entries.first().map_or(s.role.as_str(), String::as_str),
                                 )
                             });
-                            if bg.is_none()
-                                || (s.entries.is_empty() && (creating || is_crafting))
-                                || (dynamic
-                                    && !reference.iter().any(|old| bounds(old) == bounds(s)))
-                            {
+                            if needs_frame(s) {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
@@ -2284,6 +2330,46 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn create_mixing_frames_follow_slot_alpha() {
+        let ctx = Context::default();
+        for scale in [1, 2] {
+            let mut png = image::RgbaImage::new(64 * scale, 48 * scale);
+            // Opaque panel around a transparent 18x18 slot and a hollow fluid tank.
+            for (x, y, pixel) in png.enumerate_pixels_mut() {
+                let (x, y) = (x / scale, y / scale);
+                let mixing = (33..51).contains(&x) && (21..39).contains(&y);
+                let tank = (5..19).contains(&x) && (5..35).contains(&y);
+                if !mixing && !tank {
+                    *pixel = image::Rgba([90, 90, 90, 255]);
+                }
+            }
+            let bg = Background::new(
+                &ctx,
+                "mixing".into(),
+                Icon {
+                    width: png.width() as usize,
+                    height: png.height() as usize,
+                    rgba: png.into_raw(),
+                },
+            );
+            for kind in ["item", "fluid"] {
+                let mut slot: Slot = serde_json::from_value(serde_json::json!({
+                    "x":33,"y":21,"width":18,"height":18,"kind":kind,"role":"input"
+                }))
+                .unwrap();
+                assert!(bg.needs_frame(&slot, 64, 48));
+                slot.y = 2;
+                assert!(!bg.needs_frame(&slot, 64, 48));
+                slot.x = 4;
+                slot.y = 4;
+                slot.width = 16;
+                slot.height = 32;
+                assert!(!bg.needs_frame(&slot, 64, 48));
+            }
+        }
+    }
+
     #[test]
     fn static_tags_and_safe_background() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
