@@ -57,8 +57,10 @@ pub struct UniversalRecipe {
     pub params: Vec<RecipeParam>,
     pub raw_json: Value,
 }
+pub const CHANCE_KEYS: [&str; 3] = ["chance", "probability", "secondary_chance"];
+
 pub fn output_chance(value: &Value) -> Option<f64> {
-    let chance = value["chance"].as_f64();
+    let chance = CHANCE_KEYS.iter().find_map(|k| value[*k].as_f64());
     let extra = [
         "extra_chance",
         "additional_chance",
@@ -74,6 +76,15 @@ pub fn output_chance(value: &Value) -> Option<f64> {
     }
 }
 
+pub fn guaranteed_count(count: u64, chance: f64) -> u64 {
+    // JEI can already include the guaranteed items in the stack size.
+    if chance > 1. && count == 1 {
+        chance.floor() as u64
+    } else {
+        count
+    }
+}
+
 pub struct OutputDisplay {
     pub count: u64,
     pub badge: Option<String>,
@@ -83,12 +94,7 @@ impl OutputDisplay {
     pub fn new(count: u64, chance: f64) -> Self {
         let chance = chance.max(0.);
         if chance > 1. {
-            // JEI can already include the guaranteed items in the stack size.
-            let count = if count == 1 {
-                chance.floor() as u64
-            } else {
-                count
-            };
+            let count = guaranteed_count(count, chance);
             let percent = (chance.fract() * 10000.).round() / 100.;
             let badge = (percent > 0.).then(|| format!("+{percent}%"));
             let summary = match &badge {

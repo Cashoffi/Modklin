@@ -49,6 +49,8 @@ pub(super) struct Browser {
     pub editing: bool,
     pub(super) show_original: bool,
     pub(super) edit_base: Option<Vec<Slot>>,
+    // One guaranteed item with zero bonus is numerically identical to 100%.
+    pub(super) bonus_slot: Option<usize>,
     pub(super) craft_mode: Option<Kind>,
     pub(super) original_json: Option<serde_json::Value>,
     pub grid: Option<MechanicalGrid>,
@@ -197,6 +199,7 @@ impl Browser {
     }
 
     pub fn bind_original(&mut self, draft: &Draft) {
+        self.bonus_slot = None;
         self.edit_base = None;
         self.grid = None;
         self.original_json = if draft.kind == Kind::Custom {
@@ -213,6 +216,7 @@ impl Browser {
         self.selected = None;
     }
     pub fn resume(&mut self) {
+        self.bonus_slot = None;
         self.edit_base = None;
         self.grid = None;
         self.original_json = None;
@@ -992,6 +996,7 @@ impl RecipeView {
                         }
                     }
                     b.current = Some(key);
+                    b.bonus_slot = None;
                     b.selected = None;
                     b.pick = None;
                     self.show_json = false;
@@ -1536,6 +1541,30 @@ impl RecipeView {
         self.copied = false;
     }
 
+    pub(super) fn discard_slot_edits(&mut self) {
+        let b = &mut self.browser;
+        let (Some(raw), Some(data), Some((ci, ri))) = (&b.original_json, &b.data, b.current) else {
+            return;
+        };
+        let c = &data.categories[ci];
+        b.slots = b.edit_base.clone().unwrap_or_else(|| {
+            recipe_dump::normalize_crafting_slots(&c.id, c.recipes[ri].slots.clone())
+        });
+        self.draft.custom = serde_json::to_string_pretty(raw).unwrap();
+        self.draft.output = b
+            .slots
+            .iter()
+            .find(|s| s.output())
+            .and_then(|s| s.entries.first())
+            .cloned();
+        b.craft_mode = crate::recipe_patch::craft_mode(raw);
+        b.grid = None;
+        b.patch_failed = false;
+        b.bonus_slot = None;
+        b.selected = None;
+        b.pick = None;
+    }
+
     pub(super) fn sync_browser_slots(&mut self) {
         let Some(d) = self.browser.data.clone() else {
             return;
@@ -1733,6 +1762,99 @@ mod tests {
     }
 
     #[test]
+    fn selected_output_chance_preview_and_discard() {
+        use serde_json::{Value, json};
+        for (result, key, initial, count, percent, expected) in [
+            ("results", "chance", 0.75, 1, 35., 0.35),
+            ("result", "chance", 1.25, 2, 50., 2.5),
+            ("outputs", "probability", 1., 1, 12.5, 0.125),
+            ("result", "secondary_chance", 0.75, 1, 100., 1.),
+        ] {
+            let raw = json!({"type":"thermal:smelter", (result):[
+                {"item":"demo:a","chance":0.15},
+                {"item":"demo:b", (key):initial,"components":{"demo:data":7}}
+            ]});
+            let data = bridge_catalog(
+                json!([{"id":"demo:test","source":"recipe_manager",
+                "recipe_type":"thermal:smelter","raw_json":raw}]),
+                json!([]),
+            );
+            let mut view = RecipeView::default();
+            view.browser.slots = data.categories[0].recipes[0].slots.clone();
+            view.browser.data = Some(Arc::new(data));
+            view.browser.pages = vec![(0, vec![0])];
+            view.browser.current = Some((0, 0));
+            view.draft = Draft {
+                kind: Kind::Custom,
+                custom: raw.to_string(),
+                id: "demo:test".into(),
+                replaces: true,
+                ..Default::default()
+            };
+            view.browser.bind_original(&view.draft);
+            let i = view
+                .browser
+                .slots
+                .iter()
+                .position(|s| s.entries == ["demo:b"])
+                .unwrap();
+            view.browser.selected = Some(i);
+            assert_eq!(view.browser.slots[i].chance, initial);
+            for lang in [Language::Russian, Language::English] {
+                let t = lang.text();
+                let output = Context::default().run(RawInput::default(), |ctx| {
+                    CentralPanel::default()
+                        .show(ctx, |ui| view.show_edit_parameters_card(ui, t, None));
+                });
+                let label = if initial > 1. {
+                    t.recipe_extra_percent
+                } else {
+                    t.recipe_percent
+                };
+                assert!(
+                    output.shapes.iter().any(
+                        |s| matches!(&s.shape, Shape::Text(text) if text.galley.text() == label)
+                    ),
+                    "{label}"
+                );
+            }
+            view.browser.slots[i].set_output_percent(count, percent, initial > 1.);
+            view.sync_browser_slots();
+            assert!(!view.browser.patch_failed);
+            let mut edited = raw.clone();
+            edited[result][1][key] = json!(expected);
+            assert_eq!(
+                serde_json::from_str::<Value>(&view.draft.custom).unwrap(),
+                edited
+            );
+            for backend in [Backend::KubeJsV7, Backend::CraftTweaker] {
+                let preview = backend
+                    .preview(&view.draft, VersionProfile::default(), "demo:test")
+                    .unwrap();
+                let fragment = if backend == Backend::CraftTweaker {
+                    edited.to_string()
+                } else {
+                    format!("JSON.parse({})", json!(edited.to_string()))
+                };
+                assert!(preview.contains(&fragment), "{preview}");
+            }
+            if initial > 1. {
+                view.browser.slots[i].set_output_percent(2, 35., false);
+                view.sync_browser_slots();
+                let normal: Value = serde_json::from_str(&view.draft.custom).unwrap();
+                assert_eq!(normal[result][1]["count"], 2);
+                assert_eq!(normal[result][1][key], 0.35);
+            }
+            view.discard_slot_edits();
+            assert_eq!(view.browser.slots[i].chance, initial);
+            assert_eq!(
+                serde_json::from_str::<Value>(&view.draft.custom).unwrap(),
+                raw
+            );
+        }
+    }
+
+    #[test]
     fn thermal_lapis_guaranteed_count_is_applied_once() {
         use serde_json::json;
         for count in [8, 1, 3] {
@@ -1754,6 +1876,22 @@ mod tests {
             assert_eq!(display.count, expected);
             assert_eq!(display.badge.as_deref(), Some("+50%"));
             assert_eq!(display.summary, format!("× {expected} (+50%)"));
+            let recipe = &dump.categories[0].recipes[0];
+            let mut edited = recipe.slots.clone();
+            edited[0].set_output_percent(display.count, 25., true);
+            let patched = crate::recipe_patch::patch_original(
+                recipe.raw_json.as_ref().unwrap(),
+                &recipe.slots,
+                &edited,
+                None,
+                &dump.tags,
+            )
+            .unwrap();
+            let raw: serde_json::Value = serde_json::from_str(&patched).unwrap();
+            assert_eq!(
+                raw["result"][0],
+                json!({"item":"minecraft:lapis_lazuli","chance":expected as f64 + 0.25})
+            );
         }
     }
 

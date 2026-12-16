@@ -306,15 +306,16 @@ fn extract_machine_slot(
                     (Some(entry_ptr.to_owned()), None, None)
                 };
 
-            let (chance_pointer, chance) = map
-                .get("chance")
-                .and_then(Value::as_f64)
-                .map_or((None, None), |v| {
-                    (Some(format!("{entry_ptr}/chance")), Some(v))
-                });
+            let mut keys = crate::recipe_ir::CHANCE_KEYS
+                .into_iter()
+                .filter(|k| map.contains_key(*k));
+            let key = keys.next();
+            let chance = key.and_then(|k| map[k].as_f64());
+            let chance_pointer = key.map(|k| format!("{entry_ptr}/{k}"));
 
             let supports_count = is_result || count_pointer.is_some();
-            let supports_chance = chance_pointer.is_some() || (is_result && array.is_some());
+            let supports_chance = keys.next().is_none()
+                && (chance.is_some() || (key.is_none() && is_result && array.is_some()));
 
             Some(MachineSlot {
                 is_result,
@@ -468,8 +469,7 @@ pub fn set_machine_slot_count(recipe: &mut Value, slot: &MachineSlot, count: u64
 }
 
 pub fn set_machine_slot_chance(recipe: &mut Value, slot: &MachineSlot, chance: f64) -> bool {
-    let clamped = chance.max(0.0);
-    let rounded = (clamped * 1000.0).round() / 1000.0;
+    let rounded = (chance.max(0.0) * 10000.0).round() / 10000.0;
     if let Some(ptr) = &slot.chance_pointer
         && let Some(target) = recipe.pointer_mut(ptr)
     {
@@ -479,8 +479,7 @@ pub fn set_machine_slot_chance(recipe: &mut Value, slot: &MachineSlot, chance: f
         }
         return false;
     }
-    if rounded != 1.0
-        && let Some(Value::Object(map)) = recipe.pointer_mut(&slot.entry_pointer)
+    if let Some(Value::Object(map)) = recipe.pointer_mut(&slot.entry_pointer)
         && let Some(number) = serde_json::Number::from_f64(rounded)
     {
         map.insert("chance".into(), Value::Number(number));

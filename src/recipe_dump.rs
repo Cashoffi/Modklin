@@ -367,6 +367,17 @@ fn png(file: &Path, max: u32) -> Option<crate::recipe_assets::Icon> {
     })
 }
 impl Slot {
+    pub fn set_output_percent(&mut self, count: u64, percent: f64, bonus: bool) {
+        self.count = count;
+        let base = if bonus { count as f64 } else { 0. };
+        let percent = if bonus {
+            percent.clamp(0., 99.)
+        } else {
+            percent.clamp(1., 100.)
+        };
+        self.chance = base + (percent * 100.).round() / 10000.;
+    }
+
     pub fn replacement_kind(&self, id: &str) -> &'static str {
         match (self.fluid(), id.starts_with('#')) {
             (true, true) => "fluid_tag",
@@ -538,7 +549,7 @@ pub fn draft(category: &str, slots: &[Slot], modern: bool) -> Draft {
             json!({"item":id})
         };
         if s.output() {
-            if s.chance < 1. {
+            if s.chance != 1. {
                 value["chance"] = json!(s.chance)
             }
             if results.is_empty() {

@@ -236,6 +236,56 @@ pub fn requires_raw(raw: &Value) -> bool {
     raw["sequence"].is_array() || raw["type"] == "create:sequenced_assembly"
 }
 
+fn can_set_chance(raw: &Value, field: &crate::recipes::MachineSlot, before: &Slot) -> bool {
+    let Some(entry) = raw.pointer(&field.entry_pointer).filter(|v| v.is_object()) else {
+        return false;
+    };
+    // Separate bonus keys have different semantics. Don't add a conflicting chance.
+    if [
+        "extra_chance",
+        "additional_chance",
+        "extraChance",
+        "additionalChance",
+    ]
+    .iter()
+    .any(|key| entry.get(*key).is_some())
+    {
+        return false;
+    }
+    field.supports_chance
+        || (field.chance_pointer.is_none()
+            && (before.chance != 1.
+                || raw["type"]
+                    .as_str()
+                    .is_some_and(|ty| ty.starts_with("thermal:"))))
+}
+
+pub fn editable_chance(raw: &Value, original: &[Slot], index: usize, tags: &Tags) -> bool {
+    let Some(slot) = original.get(index).filter(|s| s.output()) else {
+        return false;
+    };
+    if requires_raw(raw) {
+        return false;
+    }
+    let Some(template) = crate::recipes::parse_machine_template(raw) else {
+        return false;
+    };
+    let mut fields = template
+        .results
+        .iter()
+        .filter(|field| matches_id(slot, &field.id, tags));
+    let Some(field) = fields.next() else {
+        return false;
+    };
+    fields.next().is_none()
+        && original
+            .iter()
+            .filter(|s| s.output() && matches_id(s, &field.id, tags))
+            .count()
+            == 1
+        && can_set_chance(raw, field, slot)
+}
+
 pub fn patch_original(
     raw: &Value,
     original: &[Slot],
@@ -330,13 +380,24 @@ pub fn patch_original(
                     return None;
                 }
             }
-            if before.count != after.count
+            // Thermal can encode the entire stack in chance without a count key.
+            let count_in_chance = output
+                && field.count_pointer.is_none()
+                && after.chance > 1.
+                && after.chance.floor() as u64 == after.count;
+            let count_changed = if output && before.chance > 1. && after.chance <= 1. {
+                field.count.unwrap_or(1) != after.count
+            } else {
+                before.count != after.count
+            };
+            if count_changed
+                && !count_in_chance
                 && (!field.supports_count || !set_machine_slot_count(&mut json, field, after.count))
             {
                 return None;
             }
             if before.chance != after.chance
-                && (!field.supports_chance
+                && (!can_set_chance(raw, field, before)
                     || !set_machine_slot_chance(&mut json, field, after.chance))
             {
                 return None;

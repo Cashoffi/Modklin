@@ -3373,6 +3373,69 @@ impl RecipeView {
             });
     }
 
+    fn selected_slot_parameters(&mut self, ui: &mut Ui, t: &Text, i: usize) {
+        let b = &mut self.browser;
+        let original = b
+            .edit_base
+            .as_deref()
+            .or_else(|| b.current_recipe().map(|r| r.slots.as_slice()));
+        let editable = b.slots[i].output()
+            && match (&b.original_json, original, &b.data) {
+                (Some(raw), Some(slots), Some(data)) => {
+                    crate::recipe_patch::editable_chance(raw, slots, i, &data.tags)
+                }
+                (None, _, _) => true,
+                _ => false,
+            };
+        let allow_bonus = original
+            .and_then(|slots| slots.get(i))
+            .is_some_and(|s| s.chance > 1.)
+            || b.category_id().is_some_and(|id| id.starts_with("thermal:"));
+        let s = &mut b.slots[i];
+        let mut count = if editable {
+            crate::recipe_ir::guaranteed_count(s.count, s.chance)
+        } else {
+            s.count
+        };
+        ui.label(RichText::new(format!("{}:", t.recipe_count)).size(12.5));
+        let mut changed = ui
+            .add(DragValue::new(&mut count).range(1..=1_000_000))
+            .changed();
+        if editable {
+            let mut bonus = s.chance > 1. || b.bonus_slot == Some(i);
+            let mut percent = if bonus { s.chance.fract() } else { s.chance } * 100.;
+            if (allow_bonus || bonus) && ui.checkbox(&mut bonus, t.recipe_bonus_mode).changed() {
+                percent = if bonus { 0. } else { 100. };
+                changed = true;
+            }
+            let (label, range) = if bonus {
+                (t.recipe_extra_percent, 0.0..=99.)
+            } else {
+                (t.recipe_percent, 1.0..=100.)
+            };
+            ui.label(RichText::new(label).size(12.5));
+            changed |= ui
+                .add(
+                    DragValue::new(&mut percent)
+                        .range(range)
+                        .clamp_existing_to_range(false)
+                        .speed(0.1)
+                        .max_decimals(2),
+                )
+                .changed();
+            if changed {
+                b.bonus_slot = bonus.then_some(i);
+                s.set_output_percent(count, percent, bonus);
+            }
+        } else if changed {
+            s.count = count;
+        }
+        if changed {
+            self.sync_browser_slots();
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn show_edit_parameters_card(&mut self, ui: &mut Ui, t: &Text, minecraft: Option<&str>) {
         let dark = ui.visuals().dark_mode;
         let card_bg = if dark {
@@ -3472,32 +3535,13 @@ impl RecipeView {
                         ui.add_space(10.);
                     } else if self.browser.grid.is_none()
                         && let Some(i) = self.browser.selected
-                        && let Some(s) = self.browser.slots.get_mut(i)
-                        && s.role != "catalyst"
+                        && self
+                            .browser
+                            .slots
+                            .get(i)
+                            .is_some_and(|s| s.role != "catalyst")
                     {
-                        let mut changed = false;
-                        ui.label(RichText::new(format!("{}:", t.recipe_count)).size(12.5));
-                        changed |= ui
-                            .add(DragValue::new(&mut s.count).range(1..=1_000_000))
-                            .changed();
-                        if s.output() && s.chance > 1. {
-                            ui.label(
-                                crate::recipe_ir::OutputDisplay::new(s.count, s.chance).summary,
-                            );
-                        } else if s.output() {
-                            ui.label(RichText::new(t.recipe_chance).size(12.).weak());
-                            let mut percent = s.chance * 100.;
-                            if ui
-                                .add(DragValue::new(&mut percent).range(0.0..=100.).suffix("%"))
-                                .changed()
-                            {
-                                s.chance = percent / 100.;
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.sync_browser_slots();
-                        }
+                        self.selected_slot_parameters(ui, t, i);
                         ui.add_space(10.);
                     }
 
@@ -3511,26 +3555,8 @@ impl RecipeView {
                         );
                         if self.browser.original_json.is_some()
                             && ui.small_button(t.config_discard).clicked()
-                            && let (Some(d), Some((ci, ri))) =
-                                (self.browser.data.clone(), self.browser.current)
                         {
-                            let raw = self.browser.original_json.clone().unwrap();
-                            self.browser.slots = crate::recipe_dump::normalize_crafting_slots(
-                                &d.categories[ci].id,
-                                d.categories[ci].recipes[ri].slots.clone(),
-                            );
-                            self.draft.custom = serde_json::to_string_pretty(&raw).unwrap();
-                            self.browser.bind_original(&self.draft);
-                            self.draft.output = self
-                                .browser
-                                .slots
-                                .iter()
-                                .find(|s| s.output())
-                                .and_then(|s| s.entries.first())
-                                .cloned();
-                            self.browser.patch_failed = false;
-                            self.browser.selected = None;
-                            self.browser.pick = None;
+                            self.discard_slot_edits();
                         }
                     } else {
                         ui.label(RichText::new(t.recipe_id_short).size(12.).weak());
