@@ -17,6 +17,26 @@ pub struct Snapshot {
     pub manifest: Value,
     pub sections: BTreeMap<&'static str, Value>,
 }
+fn stack(v: &Value) -> Option<String> {
+    let id = v.as_str().or_else(|| v["id"].as_str())?;
+    Some(if v["meta_wildcard"] == true || v["legacy_meta"] == 32767 {
+        format!("{id}:*")
+    } else if let Some(meta) = v["legacy_meta"].as_u64() {
+        format!("{id}:{meta}")
+    } else {
+        id.to_owned()
+    })
+}
+pub fn base_item(id: &str) -> &str {
+    if let Some((base, m)) = id.rsplit_once(':')
+        && base.contains(':')
+        && (m == "*" || m.parse::<u16>().is_ok())
+    {
+        base
+    } else {
+        id
+    }
+}
 fn required<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
     v[k].as_str()
         .filter(|x| !x.is_empty())
@@ -131,10 +151,22 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
                 if line.trim_ascii().is_empty() {
                     continue;
                 }
-                if a.len() >= 250_000 || line.len() > 4194304 {
+                if i >= 250_000 || line.len() > 4194304 {
                     return Err(format!("{key}: limit"));
                 }
-                let row = parse(line).map_err(|e| format!("{name}:{} {e}", i + 1))?;
+                let row = match parse(line) {
+                    Ok(v) => v,
+                    Err(_) if key == "recipes" => continue,
+                    Err(e) => return Err(format!("{name}:{} {e}", i + 1)),
+                };
+                if key == "recipes"
+                    && (!row.is_object()
+                        || row["status"] == "error"
+                        || !row["encoding_error"].is_null()
+                        || !row["error"].is_null())
+                {
+                    continue;
+                }
                 if !row.is_object() {
                     return Err(format!("{name}:{}", i + 1));
                 }
@@ -181,7 +213,53 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
         sections,
     })
 }
+pub fn furnace_filter(r: &recipe_dump::Recipe) -> Option<crate::recipes::RemoveFilter> {
+    if r.source != Source::BridgeFurnace {
+        return None;
+    }
+    let raw = r.raw_json.as_ref()?;
+    let input = stack(&raw["ingredient"])?;
+    let output = stack(&raw["result"])?;
+    let [a, b] = r.slots.as_slice() else {
+        return None;
+    };
+    if a.role != "input"
+        || !b.output()
+        || a.entries != [input.as_str()]
+        || b.entries != [output.as_str()]
+        || output.ends_with(":*")
+    {
+        return None;
+    }
+    crate::crafttweaker_gen::stack(&input, true)?;
+    crate::crafttweaker_gen::stack(&output, true)?;
+    Some(crate::recipes::RemoveFilter {
+        furnace: true,
+        input: Some(input),
+        output: Some(output),
+        ..Default::default()
+    })
+}
+fn icons_available(m: &Value) -> bool {
+    matches!(
+        m["capabilities"]["icons"]["status"].as_str(),
+        Some("complete" | "partial")
+    )
+}
+pub fn use_dump_icons(game: &Path) -> bool {
+    let root = game.join(".modklin/dump");
+    if !root.join("manifest.json").is_file() {
+        return true;
+    }
+    bytes(&root, "manifest.json", &mut 4194304)
+        .and_then(|b| parse(&b))
+        .is_ok_and(|m| m["bridge_schema_version"] == 1 && icons_available(&m))
+}
 impl Snapshot {
+    pub fn icons_available(&self) -> bool {
+        icons_available(&self.manifest)
+    }
+
     pub fn rows(&self, key: &str) -> &[Value] {
         self.sections
             .get(key)
@@ -189,23 +267,29 @@ impl Snapshot {
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
+    pub fn items(&self) -> impl Iterator<Item = String> + '_ {
+        self.rows("registries")
+            .iter()
+            .filter(|v| v["kind"] == "item")
+            .filter_map(stack)
+    }
+    pub fn names(&self) -> BTreeMap<String, crate::item_names::Names> {
+        let mut names = BTreeMap::<String, crate::item_names::Names>::new();
+        for row in self.rows("names") {
+            if row["kind"] == "item"
+                && let (Some(id), Some(lang), Some(name)) =
+                    (stack(row), row["language"].as_str(), row["name"].as_str())
+            {
+                names.entry(id).or_default().insert_bridge(lang, name);
+            }
+        }
+        names
+    }
     pub fn tags(&self, kind: &str) -> Tags {
         let mut out = Tags::new();
         let mut add = |id: &str, a: &Value| {
             let Some(a) = a.as_array() else { return };
-            let values = a
-                .iter()
-                .filter_map(|x| {
-                    let name = x.as_str().or_else(|| x["id"].as_str())?;
-                    Some(if x["meta_wildcard"] == true || x["legacy_meta"] == 32767 {
-                        format!("{name}:*")
-                    } else if let Some(meta) = x["legacy_meta"].as_u64() {
-                        format!("{name}:{meta}")
-                    } else {
-                        name.to_owned()
-                    })
-                })
-                .collect();
+            let values = a.iter().filter_map(stack).collect();
             out.insert(id.to_owned(), values);
         };
         if let Some(o) = self.sections.get("tags").and_then(Value::as_object)
@@ -258,17 +342,23 @@ impl Snapshot {
                 continue;
             };
             let mut raw = row["raw_json"].clone();
+            if raw.is_object() && raw["type"].is_null() {
+                raw["type"] = row["recipe_type"].clone();
+            }
             if !raw.is_object() {
                 raw = json!({"type":row["recipe_type"].as_str().or(row["type"].as_str()).unwrap_or("unknown")})
             }
             let ir = crate::recipe_ir::UniversalRecipe::parse(id.to_owned(), raw);
             recipe_dump::static_recipe(&mut categories, &ir);
-            let r = categories
-                .get_mut(&ir.recipe_type)
-                .unwrap()
-                .recipes
-                .last_mut()
-                .unwrap();
+            let category = categories.get_mut(&ir.recipe_type).unwrap();
+            category.icon_item = match ir.recipe_type.as_str() {
+                "minecraft:smelting" => Some("minecraft:furnace".into()),
+                ty if recipe_dump::is_crafting_category(ty) => {
+                    Some("minecraft:crafting_table".into())
+                }
+                _ => None,
+            };
+            let r = category.recipes.last_mut().unwrap();
             if row["slots"].is_array() && row["slots"].as_array().is_some_and(|a| !a.is_empty()) {
                 if let Ok(slots) =
                     serde_json::from_value::<Vec<recipe_dump::Slot>>(row["slots"].clone())
@@ -276,6 +366,36 @@ impl Snapshot {
                     r.slots = slots
                 } else {
                     notes.push(format!("{id}: slots"));
+                }
+            }
+            r.height = r
+                .slots
+                .iter()
+                .map(|s| s.y.saturating_add(s.height.min(4096) as i32))
+                .max()
+                .unwrap_or(54)
+                .clamp(54, 4096);
+            if self.manifest["tag_system"] == "ore_dictionary" {
+                let raw = &row["raw_json"];
+                // Empty cells are null in the ingredient array and absent from slots.
+                let mut inputs = raw["ingredients"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|x| !x.is_null());
+                for slot in &mut r.slots {
+                    for e in &mut slot.entries {
+                        if let Some(base) = e.strip_suffix(":32767") {
+                            *e = format!("{base}:*");
+                        }
+                    }
+                    if slot.role == "input"
+                        && let Some(v) = inputs.next()
+                        && let Some(ore) = v["ore"].as_str()
+                        && crate::crafttweaker_gen::ore(ore)
+                    {
+                        slot.entries = vec![format!("#{ore}")];
+                    }
                 }
             }
             r.raw_json = row["raw_json"].as_object().cloned().map(Value::Object);
@@ -290,6 +410,14 @@ impl Snapshot {
                 && !matches!(row["status"].as_str(), Some("partial" | "error"))
             {
                 Source::RecipeManager
+            } else if row["source"] == "furnace"
+                && row["id_origin"] == "synthetic"
+                && ir.recipe_type == "minecraft:smelting"
+                && self.manifest["tag_system"] == "ore_dictionary"
+                && r.raw_json_error.is_none()
+                && row["status"] != "partial"
+            {
+                Source::BridgeFurnace
             } else {
                 Source::Unknown
             };
@@ -313,6 +441,37 @@ impl Snapshot {
         })
     }
 }
+#[test]
+fn synthetic_furnace_requires_matching_stacks() {
+    let fixture: Value = serde_json::from_str(include_str!("../tests/bridge_112.json")).unwrap();
+    let mut row = fixture["recipes"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    row["raw_json"]["ingredient"]
+        .as_object_mut()
+        .unwrap()
+        .remove("meta_wildcard");
+    let s = Snapshot {
+        manifest: fixture["manifest"].clone(),
+        sections: BTreeMap::from([("recipes", json!([row]))]),
+    };
+    let mut d = s.dump(Path::new(".")).unwrap();
+    let recipe = &mut d.categories[0].recipes[0];
+    assert_eq!(
+        furnace_filter(recipe).unwrap().input.as_deref(),
+        Some("minecraft:iron_sword:*")
+    );
+    recipe.slots[0]
+        .entries
+        .push("minecraft:iron_sword:1".into());
+    assert!(furnace_filter(recipe).is_none());
+    recipe.slots[0].entries.remove(0);
+    assert!(furnace_filter(recipe).is_none());
+}
+
 #[test]
 fn contract() {
     let d = tempfile::tempdir().unwrap();

@@ -113,7 +113,10 @@ impl TagPatchset {
         for id in self.names(b) {
             let base = b.get(&id).unwrap_or(&empty);
             let p = self.0.get(&id).unwrap_or(&default);
-            if p.has(base, e) {
+            if p.has(base, e)
+                || (crate::bridge_v1::base_item(e) != e
+                    && p.has(base, &format!("{}:*", crate::bridge_v1::base_item(e))))
+            {
                 found.insert(id.clone());
             }
             for x in base.iter().chain(&p.add) {
@@ -323,7 +326,10 @@ pub fn load_for(root: &Path, p: VersionProfile) -> io::Result<Data> {
         for (tag, entries) in raw {
             let id = tag.strip_prefix('#').unwrap_or(&tag);
             if !(valid_id(id) && entries.iter().all(|e| valid_entry(e))
-                || p.ct()
+                || (p.ct()
+                    || bridge
+                        .as_ref()
+                        .is_some_and(|s| s.manifest["tag_system"] == "ore_dictionary"))
                     && crate::crafttweaker_gen::ore(id)
                     && entries
                         .iter()
@@ -334,22 +340,31 @@ pub fn load_for(root: &Path, p: VersionProfile) -> io::Result<Data> {
             ids.extend(entries.iter().filter(|e| !e.starts_with('#')).cloned());
             tags.insert(id.to_owned(), entries);
         }
-        icons(
-            &dir.join(format!("icons/{kind}s")),
-            "",
-            &mut ids,
-            &mut 100000,
-            0,
-        );
+        if bridge.as_ref().is_none_or(|s| s.icons_available()) {
+            icons(
+                &dir.join(format!("icons/{kind}s")),
+                "",
+                &mut ids,
+                &mut 100000,
+                0,
+            );
+        }
+        let mut names = std::collections::BTreeMap::new();
+        if kind == "item"
+            && let Some(s) = &bridge
+        {
+            ids.extend(s.items());
+            names = s.names();
+        }
         let mut picker = Registry {
             entries: ids
                 .into_iter()
                 .map(|id| Entry {
                     kind: Kind::Item,
+                    names: names.remove(&id).unwrap_or_default(),
                     id,
                     source: "".into(),
                     tag_registry: None,
-                    names: Default::default(),
                 })
                 .collect(),
             ..Default::default()

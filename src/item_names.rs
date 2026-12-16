@@ -19,6 +19,20 @@ struct Name {
 }
 
 impl Names {
+    pub fn insert_bridge(&mut self, language: &str, display: &str) {
+        if display.trim().is_empty() {
+            return;
+        }
+        let target = match language {
+            "ru_ru" => &mut self.russian,
+            "en_us" => &mut self.english,
+            _ => return,
+        };
+        *target = Some(Name {
+            display: display.into(),
+            search: normalize(display),
+        });
+    }
     pub fn display(&self, russian: bool) -> Option<&str> {
         let name = if russian {
             self.russian.as_ref().or(self.english.as_ref())

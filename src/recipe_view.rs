@@ -388,7 +388,7 @@ fn texture_slot(
         ui.strong(role);
         if let Some(id) = slot {
             ui.label(id.as_str());
-            if let Some(items) = tags.get(id) {
+            if let Some(items) = crate::recipe_dump::members(tags, id) {
                 ui.label(items.join(", "));
             }
             if !id.starts_with('#') && textures.get(id).is_some_and(Option::is_none) {
@@ -631,10 +631,13 @@ impl RecipeView {
             .unwrap_or_else(|| assets.game.clone());
         std::thread::spawn(move || {
             let mut fallback = vec![];
+            let dump_icons = crate::bridge_v1::use_dump_icons(&game);
             for (key, source) in requests {
                 let fluid = key.strip_prefix("fluid/");
                 let id = fluid.unwrap_or(&key);
-                if let Some(icon) = crate::recipe_dump::icon(&game, id, fluid.is_some()) {
+                if dump_icons
+                    && let Some(icon) = crate::recipe_dump::icon(&game, id, fluid.is_some())
+                {
                     if sender.send((key, Some(icon))).is_err() {
                         return;
                     }
@@ -2131,13 +2134,16 @@ impl RecipeView {
                         }
                         if ui
                             .add_enabled(
-                                target.is_some() && availability.writable && !availability.busy,
+                                this.removal_filter(target.clone()).is_some()
+                                    && availability.writable
+                                    && !availability.busy,
                                 Button::new(t.recipe_remove_from_game),
                             )
                             .clicked()
-                            && let Some(id) = target
+                            && let Some(filter) = this.removal_filter(target)
                         {
-                            action = Some(this.remove_game_recipe(t, id));
+                            action =
+                                Some(this.add_remove_filter(t, filter, this.draft.output.clone()));
                         }
                         if ui
                             .add_enabled(
@@ -2648,13 +2654,29 @@ impl RecipeView {
         }
     }
 
+    fn removal_filter(&self, target: Option<String>) -> Option<RemoveFilter> {
+        if let Some(target_id) = target {
+            let filter = RemoveFilter {
+                recipe_id: Some(target_id),
+                furnace: self.browser.category_id() == Some("minecraft:smelting"),
+                ..Default::default()
+            };
+            return Some(filter);
+        }
+        if self.automatic == Backend::CraftTweaker
+            && self.profile.format == crate::mc_version_profile::Format::Ore
+        {
+            return crate::bridge_v1::furnace_filter(self.browser.current_recipe()?);
+        }
+        None
+    }
+    #[cfg(test)]
     fn remove_game_recipe(&mut self, t: &Text, target_id: String) -> Action {
-        let filter = RemoveFilter {
-            recipe_id: Some(target_id),
-            furnace: self.browser.category_id() == Some("minecraft:smelting"),
-            ..Default::default()
-        };
-        self.add_remove_filter(t, filter, self.draft.output.clone())
+        self.add_remove_filter(
+            t,
+            self.removal_filter(Some(target_id)).unwrap(),
+            self.draft.output.clone(),
+        )
     }
 
     fn add_remove_filter(
@@ -3990,7 +4012,10 @@ impl RecipeView {
                 }
                 // Contextual action bar
                 let target = this.browser.target(registry);
-                let cur_id = target.clone().unwrap_or_default();
+                let cur_id = target
+                    .clone()
+                    .or_else(|| this.removal_filter(None).map(|f| f.summary()))
+                    .unwrap_or_default();
                 let cur_status = if cur_id.is_empty() {
                     browser::RecipeStatus::Normal
                 } else {
@@ -4044,13 +4069,15 @@ impl RecipeView {
                         browser::RecipeStatus::Normal | browser::RecipeStatus::Modified
                     ) && ui
                         .add_enabled(
-                            target.is_some() && availability.writable && !availability.busy,
+                            this.removal_filter(target.clone()).is_some()
+                                && availability.writable
+                                && !availability.busy,
                             Button::new(t.recipe_remove_from_game).min_size(vec2(0., 32.)),
                         )
                         .clicked()
-                        && let Some(id) = target.clone()
+                        && let Some(filter) = this.removal_filter(target)
                     {
-                        action = Some(this.remove_game_recipe(t, id));
+                        action = Some(this.add_remove_filter(t, filter, this.draft.output.clone()));
                         this.browser.apply_status_filter(&this.my_recipes, registry);
                         ui.ctx().request_repaint();
                     }
@@ -4106,16 +4133,30 @@ impl RecipeView {
                                 && !cur_id.is_empty()
                                 && browser::matches_recipe_entry(e, &cur_id)
                         });
-                        if let Some(entry) = preview_entry {
-                            let code = format!(
-                                "// server_scripts/{}\n{}",
-                                entry.target_file,
-                                this.export()
-                                    .0
-                                    .entry_fragment(entry, this.profile)
-                                    .unwrap_or_default()
-                                    .trim()
-                            );
+                        let code = if let Some(entry) = preview_entry {
+                            let fragment = this
+                                .automatic
+                                .entry_fragment(entry, this.profile)
+                                .unwrap_or_default();
+                            Some(if this.automatic == Backend::CraftTweaker {
+                                format!("// scripts/modklin/recipes.zs\n{}", fragment.trim())
+                            } else {
+                                format!(
+                                    "// server_scripts/{}\n{}",
+                                    entry.target_file,
+                                    fragment.trim()
+                                )
+                            })
+                        } else if this.automatic == Backend::CraftTweaker
+                            && this.browser.data.as_ref().is_some_and(|d| d.bridge_v1())
+                        {
+                            this.automatic
+                                .preview(&this.draft, this.profile, &this.next_auto_id())
+                                .ok()
+                        } else {
+                            None
+                        };
+                        if let Some(code) = code {
                             Frame::new()
                                 .fill(if dark {
                                     crate::design::BG_DEEP
@@ -4529,6 +4570,123 @@ mod tests {
             ..Default::default()
         };
         assert!(filter.exact_id().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_112_catalog_cards_and_zen() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let root = game.join(".modklin/dump");
+        std::fs::create_dir_all(&root)?;
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/bridge_112.json"))?;
+        for key in ["manifest", "registries", "names", "tags"] {
+            std::fs::write(root.join(format!("{key}.json")), fixture[key].to_string())?;
+        }
+        let lines = fixture["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("recipes.ndjson"), format!("{{broken\n{lines}"))?;
+        let profile = VersionProfile::detect(Some("1.12.2"), Some("forge"));
+        let reg = crate::registry::build(game, None, None, &[]);
+        for (meta, name) in ["Oak", "Spruce", "Birch", "Jungle"].iter().enumerate() {
+            let e = reg
+                .entries
+                .iter()
+                .find(|e| e.id == format!("minecraft:leaves:{meta}"))
+                .unwrap();
+            assert_eq!(e.display_name(true), format!("{name} Leaves"));
+        }
+        let tags = crate::tags::load_for(game, profile)?;
+        assert!(tags.catalogs["item"].tags["logWood"].contains("minecraft:log:*"));
+        assert!(!crate::bridge_v1::use_dump_icons(game));
+        assert!(reg.entries.iter().any(|e| e.id == "#plankWood"));
+        assert!(
+            crate::tags::TagPatchset::default()
+                .reverse(&tags.catalogs["item"].tags, "minecraft:log:2")
+                .contains("logWood")
+        );
+        let data = std::sync::Arc::new(crate::recipe_dump::load(game).unwrap());
+        assert_eq!(data.categories.len(), 2);
+        let piston = &data.categories[0].recipes[0];
+        assert!(piston.slots[0].matches("minecraft:planks:3", &data.tags));
+        for lang in [Language::English, Language::Russian] {
+            let mut view = RecipeView::default();
+            view.configure(profile, false, true);
+            view.browser.data = Some(data.clone());
+            view.browser.filter(None);
+            view.browser.apply_status_filter(&[], Some(&reg));
+            assert_eq!(view.browser.pages, vec![(0, vec![0, 1]), (1, vec![0])]);
+            let ctx = Context::default();
+            for (category, page, expected) in [
+                (0, 0, "<ore:plankWood>"),
+                (0, 1, "<minecraft:sandstone:2> * 4"),
+                (
+                    1,
+                    0,
+                    "furnace.addRecipe(<minecraft:iron_nugget:0>, <minecraft:iron_sword:*>, 0.1);",
+                ),
+            ] {
+                view.browser.category = category;
+                view.browser.page = page;
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 720.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            view.dump_card(ui, lang.text(), Some(&reg), &mut Vec::new())
+                        });
+                    },
+                );
+                assert!(view.browser.target(None).is_none());
+                let zs = Backend::CraftTweaker
+                    .preview(&view.draft, profile, "demo:test")
+                    .unwrap();
+                assert!(zs.contains(expected), "{zs}");
+            }
+            let filter = view.removal_filter(None).unwrap();
+            assert!(filter.recipe_id.is_none());
+            let summary = filter.summary();
+            view.add_remove_filter(lang.text(), filter, view.draft.output.clone());
+            let zs = Backend::CraftTweaker
+                .entry_fragment(&view.my_recipes[0], profile)
+                .unwrap();
+            assert_eq!(
+                zs,
+                "furnace.remove(<minecraft:iron_nugget:0>, <minecraft:iron_sword:*>);"
+            );
+            assert_eq!(
+                browser::entry_status(&summary, &view.my_recipes),
+                browser::RecipeStatus::Removed
+            );
+            view.browser.create();
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    view.dump_card(ui, lang.text(), Some(&reg), &mut Vec::new())
+                });
+            });
+            assert_eq!(view.draft.experience, 0.1);
+            assert_eq!(
+                view.draft.ingredients[0].as_deref(),
+                Some("minecraft:iron_sword:*")
+            );
+            view.save_current_recipe(lang.text(), Some(&reg));
+            Backend::CraftTweaker.sync_scripts(game, &view.my_recipes, &[], profile)?;
+            let script = std::fs::read_to_string(game.join("scripts/modklin/recipes.zs"))?;
+            assert_eq!(
+                script.trim_end(),
+                format!(
+                    "// Generated by Modklin\n{zs}\nfurnace.addRecipe(<minecraft:iron_nugget:0>, <minecraft:iron_sword:*>, 0.1);"
+                )
+            );
+        }
         Ok(())
     }
 

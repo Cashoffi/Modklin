@@ -27,6 +27,8 @@ pub enum Source {
     #[default]
     Legacy,
     RecipeManager,
+    #[serde(skip)]
+    BridgeFurnace,
     SyntheticEmi,
     Datamap,
     #[serde(other)]
@@ -78,6 +80,10 @@ pub struct Dump {
     pub fluids: std::collections::HashSet<String>,
 }
 impl Dump {
+    pub fn bridge_v1(&self) -> bool {
+        self.schema_version == 1 && self.viewer == "Bridge"
+    }
+
     pub fn mod_version(&self, id: &str) -> Option<&str> {
         self.mods
             .iter()
@@ -339,13 +345,20 @@ impl Slot {
     }
     pub fn matches(&self, id: &str, tags: &Tags) -> bool {
         self.entries.iter().any(|e| {
-            e == id
-                || tags
-                    .get(e)
-                    .is_some_and(|items| items.iter().any(|i| i == id))
+            stack_matches(e, id)
+                || members(tags, e).is_some_and(|items| items.iter().any(|i| stack_matches(i, id)))
         })
     }
 }
+pub fn members<'a>(tags: &'a Tags, id: &str) -> Option<&'a Vec<String>> {
+    tags.get(id).or_else(|| tags.get(id.strip_prefix('#')?))
+}
+fn stack_matches(a: &str, b: &str) -> bool {
+    a == b
+        || ((a.ends_with(":*") || b.ends_with(":*"))
+            && crate::bridge_v1::base_item(a) == crate::bridge_v1::base_item(b))
+}
+
 pub fn is_crafting_category(category: &str) -> bool {
     matches!(
         category,

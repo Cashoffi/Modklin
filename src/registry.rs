@@ -254,12 +254,46 @@ impl Builder {
         }
     }
 
-    fn finish(mut self) -> Registry {
+    fn finish(mut self, bridge: Option<&crate::bridge_v1::Snapshot>) -> Registry {
+        let mut localized = BTreeMap::new();
+        if let Some(snapshot) = bridge {
+            localized = snapshot.names();
+            let source: Arc<str> = "Bridge".into();
+            for id in snapshot.items() {
+                if self.ids.len() >= MAX_IDS {
+                    self.report.limited = true;
+                    break;
+                }
+                let base = crate::bridge_v1::base_item(&id);
+                let origin = self
+                    .ids
+                    .get(&(Kind::Item, base.into(), None))
+                    .cloned()
+                    .unwrap_or_else(|| source.clone());
+                self.ids.insert((Kind::Item, id, None), origin);
+            }
+            for id in snapshot.tags("item").into_keys() {
+                if self.ids.len() >= MAX_IDS {
+                    self.report.limited = true;
+                    break;
+                }
+                self.ids
+                    .entry((
+                        Kind::Tag,
+                        format!("#{}", id.trim_start_matches('#')),
+                        Some("item".into()),
+                    ))
+                    .or_insert_with(|| source.clone());
+            }
+        }
         self.report.entries = self
             .ids
             .into_iter()
             .filter_map(|((kind, id, tag_registry), source)| {
-                let names = self.languages.names(kind, &id, tag_registry.as_deref());
+                let names = (kind == Kind::Item)
+                    .then(|| localized.remove(&id))
+                    .flatten()
+                    .unwrap_or_else(|| self.languages.names(kind, &id, tag_registry.as_deref()));
                 if kind == Kind::Item
                     && id.starts_with("minecraft:")
                     && names.display(false).is_none()
@@ -542,7 +576,15 @@ pub fn build(
         }
     }
     builder.local_data(game);
-    builder.finish()
+    let root = game.join(".modklin/dump");
+    let bridge = if root.join("manifest.json").is_file() {
+        crate::bridge_v1::load(&root)
+            .map_err(|e| builder.report.unreadable.push(e))
+            .ok()
+    } else {
+        None
+    };
+    builder.finish(bridge.as_ref())
 }
 
 #[cfg(test)]

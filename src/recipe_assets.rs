@@ -274,11 +274,18 @@ impl Source {
             let cached = cache.as_ref().and_then(|cache| cache.get(&id, preferred));
             let picture = cached
                 .or_else(|| {
-                    let image = mc_model_renderer::render(&id, &mut |namespace, path, limit| {
+                    let base = match id.as_str() {
+                        "minecraft:leaves:0" | "minecraft:leaves:*" => "minecraft:oak_leaves",
+                        "minecraft:leaves:1" => "minecraft:spruce_leaves",
+                        "minecraft:leaves:2" => "minecraft:birch_leaves",
+                        "minecraft:leaves:3" => "minecraft:jungle_leaves",
+                        _ => crate::bridge_v1::base_item(&id),
+                    };
+                    let image = mc_model_renderer::render(base, &mut |namespace, path, limit| {
                         assets.bytes(preferred, namespace, path, limit)
                     })
                     .or_else(|| {
-                        let fallback = icon(&mut assets, preferred, &id)?;
+                        let fallback = icon(&mut assets, preferred, base)?;
                         let image = image::RgbaImage::from_raw(
                             fallback.width as u32,
                             fallback.height as u32,
@@ -603,6 +610,8 @@ fn texture_paths(
     }
     paths.push((namespace.into(), format!("item/{name}")));
     paths.push((namespace.into(), format!("block/{name}")));
+    paths.push((namespace.into(), format!("items/{name}")));
+    paths.push((namespace.into(), format!("blocks/{name}")));
     paths
 }
 
@@ -895,9 +904,11 @@ mod tests {
             ("demo:hammer".into(), "mods/example.jar".into()),
             ("demo:missing".into(), "mods/example.jar".into()),
             ("demo:anvil".into(), "mods/example.jar".into()),
+            ("demo:hammer:3".into(), "mods/example.jar".into()),
         ]);
         assert_eq!(&icons[0].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
         assert!(icons[1].1.is_none());
+        assert_eq!(&icons[3].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
         assert_eq!(&icons[2].1.as_ref().unwrap().rgba[..4], &[3, 7, 229, 255]);
         assert_eq!(
             &mod_logo(root, "mods/palette.jar").unwrap().rgba[..4],

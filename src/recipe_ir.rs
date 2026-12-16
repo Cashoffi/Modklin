@@ -75,6 +75,12 @@ fn ingredient(v: &Value, fluid: bool) -> Ingredient {
     if let Some(s) = v["ore"].as_str() {
         return Ingredient::OreDict(s.into());
     }
+    if let Some(entries) = v["entries"].as_array() {
+        if let [only] = entries.as_slice() {
+            return ingredient(only, fluid);
+        }
+        return ingredient(&v["entries"], fluid);
+    }
     if let Some(s) = v["tag"].as_str()
         && !fluid
         && !v["type"].as_str().is_some_and(|s| s.contains("fluid"))
@@ -115,7 +121,14 @@ fn ingredient(v: &Value, fluid: bool) -> Ingredient {
     } else {
         Ingredient::Item(
             normalize(s),
-            v["data"].as_u64().and_then(|x| x.try_into().ok()),
+            if v["meta_wildcard"] == true {
+                Some(32767)
+            } else {
+                v["legacy_meta"]
+                    .as_u64()
+                    .or_else(|| v["data"].as_u64())
+                    .and_then(|x| x.try_into().ok())
+            },
         )
     }
 }
@@ -220,12 +233,22 @@ impl UniversalRecipe {
             let many = output
                 || k.ends_with('s')
                 || (k == "input" && !recipe_type.starts_with("minecraft:"));
-            for part in val
+            let width = v["width"].as_u64().filter(|w| {
+                (1..=3).contains(w)
+                    && k == "ingredients"
+                    && recipe_type == "minecraft:crafting_shaped"
+            });
+            for (index, part) in val
                 .as_array()
                 .filter(|_| many)
                 .map(Vec::as_slice)
                 .unwrap_or(std::slice::from_ref(val))
+                .iter()
+                .enumerate()
             {
+                if width.is_some() && part.is_null() {
+                    continue;
+                }
                 let mut value = ingredient(part, k.contains("fluid"));
                 if output {
                     outputs.push(RecipeOutput {
@@ -244,7 +267,9 @@ impl UniversalRecipe {
                 if energy {
                     value = Ingredient::Energy
                 }
-                let grid_pos = if smith {
+                let grid_pos = if let Some(w) = width {
+                    Some((index % w as usize, index / w as usize))
+                } else if smith {
                     match k.as_str() {
                         "template" => Some((0, 0)),
                         "base" => Some((1, 0)),

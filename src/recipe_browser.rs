@@ -72,6 +72,15 @@ pub(super) struct Browser {
     pub unlisted: Vec<String>,
     pub hide_removed: bool,
 }
+fn card_draft(r: &recipe_dump::Recipe, slots: &[Slot], modern: bool) -> Draft {
+    let mut draft = recipe_dump::draft(&r.category_id, slots, modern);
+    if r.source == recipe_dump::Source::BridgeFurnace
+        && let Some(xp) = r.raw_json.as_ref().and_then(|v| v["experience"].as_f64())
+    {
+        draft.experience = xp as f32;
+    }
+    draft
+}
 fn managed(r: &recipe_dump::Recipe) -> bool {
     matches!(
         r.source,
@@ -110,7 +119,8 @@ fn excluded(c: &recipe_dump::Category) -> bool {
 }
 impl Browser {
     pub fn can_create(&self) -> bool {
-        self.current_recipe().is_none_or(managed)
+        self.data.as_ref().is_some_and(|d| d.bridge_v1())
+            || self.current_recipe().is_none_or(managed)
     }
     pub fn category_id(&self) -> Option<&str> {
         let (ci, _) = self.pages.get(self.category)?;
@@ -122,7 +132,7 @@ impl Browser {
 
     pub fn create(&mut self) {
         let key = self.current;
-        let origin = Creation {
+        let mut origin = Creation {
             query: std::mem::take(&mut self.query),
             uses: self.uses.take(),
             category: self.category,
@@ -144,6 +154,26 @@ impl Browser {
             } else {
                 i
             };
+        }
+        // Seed only the selected legacy recipe. Clearing or switching templates still starts empty.
+        if let Some(key) = key
+            && let Some(r) = self.current_recipe()
+            && self.data.as_ref().is_some_and(|d| d.bridge_v1())
+            && (r.source == recipe_dump::Source::BridgeFurnace
+                || recipe_dump::is_crafting_category(&r.category_id))
+            && r.slots.iter().all(|s| s.entries.len() <= 1)
+        {
+            let slots = recipe_dump::normalize_crafting_slots(&r.category_id, r.slots.clone());
+            let draft = card_draft(r, &slots, false);
+            origin.drafts.insert(
+                key,
+                TemplateDraft {
+                    grid: None,
+                    slots,
+                    draft,
+                    saved_id: None,
+                },
+            );
         }
         self.creation = Some(origin);
         self.editing = true;
@@ -318,7 +348,7 @@ impl Browser {
         self.unlisted.clear();
         self.pages.clear();
         for (i, c) in d.categories.iter().enumerate() {
-            if excluded(c) {
+            if !d.bridge_v1() && excluded(c) {
                 continue;
             }
             let all = q.is_empty() || c.title.to_lowercase().contains(&q) || c.id.contains(&q);
@@ -326,7 +356,7 @@ impl Browser {
                 .recipes
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| self.show_readonly || managed(r))
+                .filter(|(_, r)| d.bridge_v1() || self.show_readonly || managed(r))
                 .filter(|(_, r)| {
                     let (resolved, st) = display_status(r, registry, my_recipes);
                     if st != RecipeStatus::Normal {
@@ -336,7 +366,7 @@ impl Browser {
                         let matches = |s: &Slot| {
                             s.output() != uses
                                 && (s.matches(id, &d.tags)
-                                    || d.tags.get(id).is_some_and(|items| {
+                                    || recipe_dump::members(&d.tags, id).is_some_and(|items| {
                                         items.iter().any(|entry| s.matches(entry, &d.tags))
                                     }))
                         };
@@ -360,7 +390,7 @@ impl Browser {
                         all || r.id.contains(&q)
                             || r.slots
                                 .iter()
-                                .any(|s| s.entries.iter().any(|id| id.contains(&q)))
+                                .any(|s| s.entries.iter().any(|id| id.to_lowercase().contains(&q)))
                     };
                     if !query_ok {
                         return false;
@@ -445,7 +475,7 @@ impl Browser {
         self.pages.clear();
         let q = self.query.trim().to_lowercase();
         for (i, c) in d.categories.iter().enumerate() {
-            if excluded(c) {
+            if !d.bridge_v1() && excluded(c) {
                 continue;
             }
             let all = q.is_empty() || c.title.to_lowercase().contains(&q) || c.id.contains(&q);
@@ -453,13 +483,13 @@ impl Browser {
                 .recipes
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| self.show_readonly || managed(r))
+                .filter(|(_, r)| d.bridge_v1() || self.show_readonly || managed(r))
                 .filter(|(_, r)| {
                     if let Some(id) = item {
                         r.slots.iter().any(|s| {
                             s.output() != uses
                                 && (s.matches(id, &d.tags)
-                                    || d.tags.get(id).is_some_and(|items| {
+                                    || recipe_dump::members(&d.tags, id).is_some_and(|items| {
                                         items.iter().any(|entry| s.matches(entry, &d.tags))
                                     }))
                         })
@@ -467,7 +497,7 @@ impl Browser {
                         all || r.id.contains(&q)
                             || r.slots
                                 .iter()
-                                .any(|s| s.entries.iter().any(|id| id.contains(&q)))
+                                .any(|s| s.entries.iter().any(|id| id.to_lowercase().contains(&q)))
                     }
                 })
                 .map(|(i, _)| i)
@@ -495,7 +525,7 @@ impl Browser {
     }
 }
 pub(super) fn cycle<'a>(ctx: &Context, id: &'a str, tags: &'a Tags) -> &'a str {
-    let Some(items) = tags.get(id).filter(|v| !v.is_empty()) else {
+    let Some(items) = recipe_dump::members(tags, id).filter(|v| !v.is_empty()) else {
         return id;
     };
     let time = ctx.input(|i| i.time);
@@ -513,6 +543,10 @@ fn display_status(
     let id = match r.source {
         Source::Legacy => resolved_recipe_id(&r.id, registry),
         Source::RecipeManager => r.id.clone(),
+        Source::BridgeFurnace => match crate::bridge_v1::furnace_filter(r) {
+            Some(f) => f.summary(),
+            None => return (r.id.clone(), RecipeStatus::Normal),
+        },
         _ => return (r.id.clone(), RecipeStatus::Normal),
     };
     let status = entry_status(&id, entries);
@@ -927,7 +961,7 @@ impl RecipeView {
                             }
                         }
                         if !(b.editing && self.draft.replaces) {
-                            self.draft = recipe_dump::draft(&c.id, &b.slots, modern);
+                            self.draft = card_draft(r, &b.slots, modern);
                             self.editing_entry_id = None;
                         }
                     }
@@ -1311,7 +1345,12 @@ impl RecipeView {
                                         s.count,
                                         s.chance * 100.
                                     ));
-                                    if let Some(items) = d.tags.get(id) {
+                                    if let Some(e) = registry.and_then(|reg| resource(reg, icon))
+                                        && let Some(name) = e.names.display(t.russian)
+                                    {
+                                        ui.label(name);
+                                    }
+                                    if let Some(items) = recipe_dump::members(&d.tags, id) {
                                         ui.label(items.join(", "));
                                     } else if s.entries.len() > 1 {
                                         ui.label(s.entries.join(", "));
@@ -1348,6 +1387,8 @@ impl RecipeView {
                     &c.id
                 } else if b.editing && !self.draft.id.is_empty() {
                     &self.draft.id
+                } else if r.source == recipe_dump::Source::BridgeFurnace {
+                    &r.id
                 } else {
                     &resolved_id
                 };
