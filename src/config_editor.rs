@@ -185,7 +185,8 @@ fn entry_button(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolDialog {
+enum ToolScreen {
+    WorldRules,
     StarterKit,
     Trades,
     Patchouli,
@@ -203,7 +204,29 @@ enum Tool {
     Quests,
     Stages,
     Loot,
-    Dialog(ToolDialog),
+    Dialog(ToolScreen),
+}
+
+pub fn tool_header(ui: &mut Ui, t: &Text, title: &str, dirty: bool, enabled: bool) -> (bool, bool) {
+    let mut back = false;
+    let mut save = false;
+    ui.horizontal(|ui| {
+        let (arrow, response) = ui.allocate_exact_size(Vec2::splat(18.), Sense::click());
+        crate::design::paint_chevron(ui.painter(), arrow, false, ui.visuals().text_color());
+        back = ui.button(t.recipe_tools).clicked() || response.clicked();
+        ui.weak("/");
+        ui.heading(title);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            save = ui
+                .add_enabled(enabled, Button::new(t.lt_save).min_size(vec2(110., 30.)))
+                .clicked();
+            if dirty {
+                ui.colored_label(ui.visuals().warn_fg_color, t.config_unsaved);
+            }
+        });
+    });
+    ui.separator();
+    (back, save)
 }
 
 pub enum DialogAction {
@@ -214,7 +237,8 @@ pub enum DialogAction {
 
 #[derive(Default)]
 pub struct ConfigEditor {
-    dialog: Option<ToolDialog>,
+    screen: Option<ToolScreen>,
+    rules: crate::world_rules_view::WorldRulesView,
     starter_kit: crate::starter_kit_view::StarterKitView,
     trades: crate::trade_view::TradeView,
     patchouli: crate::patchouli_view::PatchouliView,
@@ -972,7 +996,8 @@ impl ConfigEditor {
         }
     }
 
-    pub fn invalidate_dialogs(&mut self) {
+    pub fn invalidate_screens(&mut self) {
+        self.rules.invalidate();
         self.starter_kit.invalidate();
         self.trades.invalidate();
         self.patchouli.invalidate();
@@ -989,6 +1014,24 @@ impl ConfigEditor {
             return;
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
+        if let Some(screen) = self.screen {
+            let index = self.registry.index.as_ref();
+            let busy = self.busy();
+            let action = match screen {
+                ToolScreen::WorldRules => self.rules.show(ui, t, project),
+                ToolScreen::StarterKit => self.starter_kit.show(ui, t, project, index, busy),
+                ToolScreen::Trades => self.trades.show(ui, t, project, index, busy),
+                ToolScreen::Patchouli => self.patchouli.show(ui, t, project, index, busy),
+                ToolScreen::Advancements => self.advancements.show(ui, t, project, index, busy),
+            };
+            match action {
+                Some(DialogAction::Close) => self.screen = None,
+                Some(DialogAction::EnsureRegistry) => self.ensure_registry(ui.ctx(), project),
+                Some(DialogAction::Saved) => {}
+                None => {}
+            }
+            return;
+        }
         if !self.recipe_visible
             && !self.tags.open
             && !self.loot.open
@@ -1055,15 +1098,16 @@ impl ConfigEditor {
                         &[
                             (t.quests().title, Tool::Quests),
                             (t.stages().title, Tool::Stages),
-                            (t.gp_patchouli, Tool::Dialog(ToolDialog::Patchouli)),
-                            (t.gp_advancements, Tool::Dialog(ToolDialog::Advancements)),
+                            (t.gp_patchouli, Tool::Dialog(ToolScreen::Patchouli)),
+                            (t.gp_advancements, Tool::Dialog(ToolScreen::Advancements)),
                         ],
                     );
                     let economy = group(
                         t.tools_economy,
                         &[
-                            (t.gp_starter_kit, Tool::Dialog(ToolDialog::StarterKit)),
-                            (t.gp_villagers, Tool::Dialog(ToolDialog::Trades)),
+                            (t.gp_world_rules, Tool::Dialog(ToolScreen::WorldRules)),
+                            (t.gp_starter_kit, Tool::Dialog(ToolScreen::StarterKit)),
+                            (t.gp_villagers, Tool::Dialog(ToolScreen::Trades)),
                             (t.loot.title, Tool::Loot),
                         ],
                     );
@@ -1078,31 +1122,10 @@ impl ConfigEditor {
                             Tool::Quests => self.quests.open = true,
                             Tool::Stages => self.stages.open = true,
                             Tool::Loot => self.loot.open = true,
-                            Tool::Dialog(dialog) => self.dialog = Some(dialog),
+                            Tool::Dialog(screen) => self.screen = Some(screen),
                         }
                     }
                 });
-            if let Some(dialog) = self.dialog {
-                let index = self.registry.index.as_ref();
-                let busy = self.busy();
-                let action = match dialog {
-                    ToolDialog::StarterKit => {
-                        self.starter_kit.show(ui.ctx(), t, project, index, busy)
-                    }
-                    ToolDialog::Trades => self.trades.show(ui.ctx(), t, project, index, busy),
-                    ToolDialog::Patchouli => self.patchouli.show(ui.ctx(), t, project, index, busy),
-                    ToolDialog::Advancements => {
-                        self.advancements.show(ui.ctx(), t, project, index, busy)
-                    }
-                };
-                match action {
-                    Some(DialogAction::Close) => self.dialog = None,
-                    Some(DialogAction::EnsureRegistry) => self.ensure_registry(ui.ctx(), project),
-                    Some(DialogAction::Saved) => self.invalidate_dialogs(),
-                    None => {}
-                }
-                return;
-            }
         }
 
         if self.recipe_visible
@@ -1337,10 +1360,6 @@ impl ConfigEditor {
         }
     }
 
-    pub fn registry(&self) -> Option<&registry::Registry> {
-        self.registry.index.as_ref()
-    }
-
     pub fn ensure_registry(&mut self, ctx: &Context, project: &Project) {
         if self.registry.index.is_some() || self.busy() {
             return;
@@ -1353,20 +1372,6 @@ impl ConfigEditor {
             return;
         };
         self.build_registry(ctx, project, root);
-    }
-
-    pub fn open_file(&mut self, ctx: &Context, project: &Project, path: String) {
-        if self.busy() {
-            return;
-        }
-        let Some(root) = project
-            .prism_game
-            .as_ref()
-            .or_else(|| project.snapshot.as_ref().map(|_| &project.source))
-        else {
-            return;
-        };
-        self.open_document(ctx, root, path, None);
     }
 
     fn open_document(
@@ -1442,8 +1447,15 @@ mod tests {
                         },
                         |ctx| {
                             SidePanel::left("sidebar")
-                                .exact_width(220.)
-                                .show(ctx, |_| {});
+                                .exact_width(230.)
+                                .show(ctx, |ui| {
+                                    crate::project_navigation(
+                                        ui,
+                                        &mut { crate::Page::Tools },
+                                        t,
+                                        Some(&project),
+                                    )
+                                });
                             CentralPanel::default()
                                 .show(ctx, |ui| editor.show_tools(ui, t, &project));
                         },
@@ -1478,6 +1490,17 @@ mod tests {
                 };
                 frame(&mut editor, vec![]);
                 let catalog = frame(&mut editor, vec![]);
+                assert!(!catalog.shapes.iter().any(|c| {
+                    find(
+                        &c.shape,
+                        if t.russian {
+                            "Геймплей"
+                        } else {
+                            "Gameplay"
+                        },
+                    )
+                    .is_some()
+                }));
                 for label in [
                     t.tools_content,
                     t.tools_progress,
@@ -1494,21 +1517,30 @@ mod tests {
                 ] {
                     pos(&catalog, label);
                 }
-                for (label, dialog) in [
-                    (t.gp_starter_kit, ToolDialog::StarterKit),
-                    (t.gp_villagers, ToolDialog::Trades),
-                    (t.gp_patchouli, ToolDialog::Patchouli),
-                    (t.gp_advancements, ToolDialog::Advancements),
+                for (label, screen) in [
+                    (t.gp_world_rules, ToolScreen::WorldRules),
+                    (t.gp_starter_kit, ToolScreen::StarterKit),
+                    (t.gp_villagers, ToolScreen::Trades),
+                    (t.gp_patchouli, ToolScreen::Patchouli),
+                    (t.gp_advancements, ToolScreen::Advancements),
                 ] {
                     let out = frame(&mut editor, vec![]);
                     click(&mut editor, pos(&out, label));
-                    assert_eq!(editor.dialog, Some(dialog));
+                    assert_eq!(editor.screen, Some(screen));
                     frame(&mut editor, vec![]);
                     let out = frame(&mut editor, vec![]);
                     let back = pos(&out, t.recipe_tools);
-                    assert!(back.y > 100.);
+                    assert!(back.y < 60. && back.x > 230.);
+                    let title = pos(&out, label);
+                    assert!(title.y < 60. && title.x > back.x);
+                    assert!(pos(&out, t.lt_save).x > size.x - 150.);
+                    assert!(
+                        !out.shapes
+                            .iter()
+                            .any(|c| find(&c.shape, t.tools_content).is_some())
+                    );
                     click(&mut editor, back);
-                    assert_eq!(editor.dialog, None, "{label}");
+                    assert_eq!(editor.screen, None, "{label}");
                     pos(&frame(&mut editor, vec![]), t.tools_content);
                 }
             }

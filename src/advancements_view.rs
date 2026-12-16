@@ -40,6 +40,12 @@ pub struct AdvancementsView {
     show_json: bool,
     pan: Vec2,
     zoom: f32,
+    layout_dirty: bool,
+    confirm_tab: Option<String>,
+    create_point: Option<Pos2>,
+    previous_selection: Option<String>,
+    #[cfg(test)]
+    canvas: Option<Rect>,
     status: Option<(String, bool)>,
     textures: HashMap<String, Option<TextureHandle>>,
     icons: Option<Receiver<Icons>>,
@@ -47,6 +53,9 @@ pub struct AdvancementsView {
 
 impl AdvancementsView {
     pub fn invalidate(&mut self) {
+        if self.layout_dirty || !self.modified.is_empty() || !self.removed.is_empty() {
+            return;
+        }
         self.loaded_root = None;
         self.scanning = None;
         self.modified.clear();
@@ -162,12 +171,13 @@ impl AdvancementsView {
 
     pub fn show(
         &mut self,
-        ctx: &Context,
+        ui: &mut Ui,
         t: &Text,
         project: &Project,
         registry: Option<&Registry>,
         busy_registry: bool,
     ) -> Option<Action> {
+        let ctx = &ui.ctx().clone();
         self.poll(ctx);
         let mut action = None;
         if registry.is_none() && !busy_registry {
@@ -196,175 +206,165 @@ impl AdvancementsView {
         let mode = loot_tables::save_mode(project);
         let mc_version = project.minecraft.as_deref().unwrap_or("1.21.1");
 
-        let area = ctx.content_rect();
-        let width = (area.width() - 48.).min(2160.);
-        let height = (area.height() - 48.).min(1260.);
-        let frame = Frame::popup(&ctx.style())
-            .inner_margin(16)
-            .corner_radius(10);
-        let modal_id = Id::new("advancements_modal");
-        let modal_area = Modal::default_area(modal_id).order(Order::Middle);
-
+        let dirty = !self.modified.is_empty() || !self.removed.is_empty() || self.layout_dirty;
+        let (back, save) = crate::config_editor::tool_header(ui, t, t.adv_title, dirty, dirty);
+        if back {
+            return Some(Action::Close);
+        }
+        let height = ui.available_height();
         let mut visible_items = Vec::new();
-        let response = Modal::new(modal_id)
-            .area(modal_area)
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width((width - 32.).max(320.));
+        if self.scanning.is_some() {
+            ui.spinner();
+            return action;
+        }
+        let footer_reserve = if mode == SaveMode::Datapack {
+            104.
+        } else {
+            76.
+        };
+        let body_height = (height - footer_reserve - 44.).max(200.);
 
-                ui.horizontal(|ui| {
-                    ui.strong(RichText::new(t.adv_title).size(16.));
-                    if self.scanning.is_some() {
-                        ui.spinner();
-                    }
+        ui.scope(|ui| {
+            ui.set_min_height(body_height);
+            ui.set_max_height(body_height);
+            let wide = ui.available_width() >= 820.;
+            if wide {
+                let avail = ui.available_width();
+                let left_w = (avail * 0.19).clamp(210., 290.);
+                let right_w = (avail * 0.27).clamp(280., 420.);
+                let center_w =
+                    (avail - left_w - right_w - 4. * ui.spacing().item_spacing.x - 12.).max(260.);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(left_w);
+                            self.show_tabs_sidebar(ui, t, &mut visible_items, body_height);
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        vec2(center_w, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(center_w);
+                            self.show_tree_canvas(ui, t, &mut visible_items, body_height);
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right_w);
+                            self.show_inspector(
+                                ui,
+                                t,
+                                project,
+                                registry,
+                                mc_version,
+                                &mut visible_items,
+                                body_height,
+                            );
+                        },
+                    );
                 });
-                ui.separator();
-
-                let footer_reserve = if mode == SaveMode::Datapack {
-                    104.
-                } else {
-                    76.
-                };
-                let body_height = (height - footer_reserve - 44.).max(200.);
-
-                ui.scope(|ui| {
-                    ui.set_min_height(body_height);
-                    ui.set_max_height(body_height);
-                    let wide = ui.available_width() >= 900.;
-                    if wide {
-                        let avail = ui.available_width();
-                        let left_w = (avail * 0.19).clamp(210., 290.);
-                        let right_w = (avail * 0.27).clamp(280., 420.);
-                        let center_w = (avail - left_w - right_w - 24.).max(300.);
-                        ui.horizontal_top(|ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(left_w, body_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(left_w);
-                                    self.show_tabs_sidebar(ui, t, &mut visible_items, body_height);
-                                },
-                            );
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                vec2(center_w, body_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(center_w);
-                                    self.show_tree_canvas(ui, &mut visible_items, body_height);
-                                },
-                            );
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                vec2(right_w, body_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(right_w);
-                                    self.show_inspector(
-                                        ui,
-                                        t,
-                                        project,
-                                        registry,
-                                        mc_version,
-                                        &mut visible_items,
-                                        body_height,
-                                    );
-                                },
-                            );
-                        });
-                    } else {
-                        ScrollArea::vertical()
-                            .id_salt("adv_narrow_scroll")
-                            .max_height(body_height)
-                            .show(ui, |ui| {
-                                self.show_tabs_sidebar(ui, t, &mut visible_items, 180.);
-                                ui.add_space(8.);
-                                ui.separator();
-                                self.show_tree_canvas(ui, &mut visible_items, 260.);
-                                ui.add_space(8.);
-                                ui.separator();
-                                self.show_inspector(
-                                    ui,
-                                    t,
-                                    project,
-                                    registry,
-                                    mc_version,
-                                    &mut visible_items,
-                                    320.,
-                                );
-                            });
-                    }
-                });
-
-                ui.add_space(8.);
-                ui.separator();
-                ui.add_space(6.);
-
-                if mode == SaveMode::Datapack {
-                    ui.colored_label(ui.visuals().warn_fg_color, t.lt_no_datapack_mod);
-                    ui.add_space(4.);
-                }
-
-                let dir = advancements::output_rel_dir(mode);
-                ui.weak(RichText::new(format!("{} {dir}.", t.adv_files_dir)).size(11.5));
-                if let Some((msg, is_err)) = &self.status {
-                    if *is_err {
-                        ui.colored_label(ui.visuals().error_fg_color, msg);
-                    } else {
-                        ui.weak(msg);
-                    }
-                }
-
-                let change_count = self.modified.len() + self.removed.len();
-                let save_label = if change_count > 0 {
-                    format!("{} ({change_count})", t.lt_save)
-                } else {
-                    t.lt_save.to_string()
-                };
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let dirty = change_count > 0;
-                    let save_btn = if dirty {
-                        Button::new(RichText::new(&save_label).color(Color32::from_gray(20)))
-                            .fill(design::ACCENT)
-                    } else {
-                        Button::new(&save_label)
-                    };
-                    if ui.add_enabled(dirty, save_btn).clicked() {
-                        let docs_to_save: Vec<AdvDoc> = self
-                            .modified
-                            .iter()
-                            .filter_map(|id| self.scan.docs.get(id).cloned())
-                            .collect();
-                        match advancements::save_changes(
-                            &root,
-                            mode,
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("adv_narrow_scroll")
+                    .max_height(body_height)
+                    .show(ui, |ui| {
+                        self.show_tabs_sidebar(ui, t, &mut visible_items, 180.);
+                        ui.add_space(8.);
+                        ui.separator();
+                        self.show_tree_canvas(ui, t, &mut visible_items, 260.);
+                        ui.add_space(8.);
+                        ui.separator();
+                        self.show_inspector(
+                            ui,
+                            t,
+                            project,
+                            registry,
                             mc_version,
-                            &docs_to_save,
-                            &self.removed,
-                        ) {
-                            Ok(()) => {
-                                self.modified.clear();
-                                self.removed.clear();
-                                self.status = Some((t.adv_saved.to_string(), false));
-                                action = Some(Action::Saved);
-                            }
-                            Err(err) => {
-                                self.status = Some((err.to_string(), true));
-                            }
-                        }
+                            &mut visible_items,
+                            320.,
+                        );
+                    });
+            }
+        });
+
+        ui.add_space(8.);
+        ui.separator();
+        ui.add_space(6.);
+
+        if mode == SaveMode::Datapack {
+            ui.colored_label(ui.visuals().warn_fg_color, t.lt_no_datapack_mod);
+            ui.add_space(4.);
+        }
+
+        let dir = advancements::output_rel_dir(mode);
+        ui.weak(RichText::new(format!("{} {dir}.", t.adv_files_dir)).size(11.5));
+        if let Some((msg, is_err)) = &self.status {
+            if *is_err {
+                ui.colored_label(ui.visuals().error_fg_color, msg);
+            } else {
+                ui.weak(msg);
+            }
+        }
+
+        if let Some(id) = self.confirm_tab.clone() {
+            let response = Modal::new(Id::new("confirm_delete_adv_tab")).show(ctx, |ui| {
+                ui.strong(t.adv_confirm);
+                ui.label(&id);
+                ui.horizontal(|ui| {
+                    if ui.button(t.adv_delete_tab).clicked() {
+                        self.remove_custom(&id);
+                        self.confirm_tab = None;
                     }
-                    if ui.button(t.recipe_tools).clicked() {
-                        action = Some(Action::Close);
+                    if ui.button(t.cancel).clicked() {
+                        self.confirm_tab = None;
                     }
                 });
             });
-
-        self.load_icons(ctx, &assets, visible_items);
-
-        if response.should_close() {
-            action = Some(Action::Close);
+            if response.should_close() {
+                self.confirm_tab = None;
+            }
         }
+        if save {
+            let docs_to_save: Vec<AdvDoc> = self
+                .modified
+                .iter()
+                .filter_map(|id| self.scan.docs.get(id).cloned())
+                .collect();
+            match advancements::save_changes(&root, mode, mc_version, &docs_to_save, &self.removed)
+                .and_then(|_| {
+                    if self.layout_dirty {
+                        advancements::save_positions(&root, &self.scan.positions)
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                Ok(()) => {
+                    for id in &self.modified {
+                        if let Some(doc) = self.scan.docs.get_mut(id) {
+                            doc.is_override = self.scan.originals.contains_key(id);
+                        }
+                    }
+                    self.scan.local_ids.extend(self.modified.iter().cloned());
+                    self.scan.local_ids.retain(|id| !self.removed.contains(id));
+                    self.layout_dirty = false;
+                    self.modified.clear();
+                    self.removed.clear();
+                    self.status = Some((t.adv_saved.to_string(), false));
+                    action = Some(Action::Saved);
+                }
+                Err(err) => {
+                    self.status = Some((err.to_string(), true));
+                }
+            }
+        }
+        self.load_icons(ctx, &assets, visible_items);
         action
     }
 
@@ -402,7 +402,7 @@ impl AdvancementsView {
             .cloned()
             .collect();
 
-        let list_h = (max_height - 70.).max(80.);
+        let list_h = (max_height - 110.).max(80.);
         ScrollArea::vertical()
             .id_salt("adv_tabs_scroll")
             .max_height(list_h)
@@ -446,6 +446,12 @@ impl AdvancementsView {
                 }
             });
 
+        if let Some(id) = &self.active_tab
+            && self.scan.docs.get(id).is_some_and(|d| d.is_custom)
+            && ui.button(t.adv_delete_tab).clicked()
+        {
+            self.confirm_tab = Some(id.clone());
+        }
         ui.add_space(6.);
         ui.horizontal(|ui| {
             let edit_w = (ui.available_width() - 32.).max(60.);
@@ -469,7 +475,7 @@ impl AdvancementsView {
         let slug = patchouli::sanitize_id(&title);
         let mut id = format!("modklin:{slug}/root");
         let mut n = 2usize;
-        while self.scan.docs.contains_key(&id) {
+        while self.scan.docs.contains_key(&id) || self.removed.contains(&id) {
             id = format!("modklin:{slug}_{n}/root");
             n += 1;
         }
@@ -506,7 +512,10 @@ impl AdvancementsView {
         self.scan.docs.insert(id.clone(), doc);
         self.scan.tabs.push(id.clone());
         self.active_tab = Some(id.clone());
-        self.selected_id = Some(id.clone());
+        self.selected_id = None;
+        self.pan = Vec2::ZERO;
+        self.zoom = 1.;
+        self.picker_target = None;
         self.modified.insert(id);
         self.new_tab_name.clear();
     }
@@ -514,12 +523,17 @@ impl AdvancementsView {
     fn show_tree_canvas(
         &mut self,
         ui: &mut Ui,
+        t: &Text,
         visible_items: &mut Vec<(String, String)>,
         max_height: f32,
     ) {
         let Some(root_id) = self.active_tab.clone() else {
             return;
         };
+        if ui.button(t.adv_auto).clicked() {
+            self.auto_layout(&root_id);
+        }
+        let max_height = (max_height - 30.).max(60.);
         let layout = compute_tree_layout(&self.scan.docs, &root_id);
         if layout.nodes.is_empty() {
             return;
@@ -532,6 +546,10 @@ impl AdvancementsView {
         let (rect, canvas_resp) =
             ui.allocate_exact_size(vec2(avail_w, max_height), Sense::click_and_drag());
 
+        #[cfg(test)]
+        {
+            self.canvas = Some(rect);
+        }
         // Mouse-drag panning (left drag on canvas, or middle/right drag anywhere over canvas)
         if canvas_resp.dragged_by(PointerButton::Primary)
             || canvas_resp.dragged_by(PointerButton::Middle)
@@ -558,9 +576,6 @@ impl AdvancementsView {
         }
 
         let z = self.zoom;
-        let cell_x = 84. * z;
-        let cell_y = 66. * z;
-        let pad = 32. * z;
         let node_size = 44. * z;
         let half_node = node_size * 0.5;
         let icon_size = (30. * z).max(10.);
@@ -570,13 +585,15 @@ impl AdvancementsView {
         painter.rect_filled(rect, 8., ui.visuals().extreme_bg_color);
 
         let pan = self.pan;
-        let node_pos = |col: usize, row: f32| -> Pos2 {
-            rect.min
-                + pan
-                + vec2(
-                    pad + col as f32 * cell_x + half_node,
-                    pad + row * cell_y + half_node,
-                )
+        let mut moved = None;
+        let node_pos = |id: &str, col: usize, row: f32| -> Pos2 {
+            let [x, y] = self
+                .scan
+                .positions
+                .get(id)
+                .copied()
+                .unwrap_or([54. + col as f32 * 84., 54. + row * 66.]);
+            rect.min + pan + vec2(x, y) * z
         };
 
         // Draw connector lines
@@ -585,8 +602,8 @@ impl AdvancementsView {
                 && !doc.parent.is_empty()
                 && let Some(&(p_col, p_row)) = layout.pos_map.get(&doc.parent)
             {
-                let p_center = node_pos(p_col, p_row);
-                let c_center = node_pos(col, row);
+                let p_center = node_pos(&doc.parent, p_col, p_row);
+                let c_center = node_pos(id, col, row);
                 let highlighted = self.selected_id.as_ref() == Some(id)
                     || self.selected_id.as_ref() == Some(&doc.parent);
                 let stroke = if highlighted {
@@ -613,14 +630,14 @@ impl AdvancementsView {
                 .max_rect(rect)
                 .layout(Layout::left_to_right(Align::Min)),
         );
-        node_ui.set_clip_rect(rect);
+        node_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
 
         for &(ref id, col, row) in &layout.nodes {
             let Some(doc) = self.scan.docs.get(id) else {
                 continue;
             };
             visible_items.push((doc.icon_id.clone(), "minecraft".into()));
-            let center = node_pos(col, row);
+            let center = node_pos(id, col, row);
             let node_rect = Rect::from_center_size(center, vec2(node_size, node_size));
             if !rect.intersects(node_rect) {
                 continue;
@@ -630,10 +647,11 @@ impl AdvancementsView {
                 Id::new(("adv_node", id)),
                 Sense::click_and_drag(),
             );
-            if resp.dragged_by(PointerButton::Primary)
-                || resp.dragged_by(PointerButton::Middle)
-                || resp.dragged_by(PointerButton::Secondary)
-            {
+            if resp.dragged_by(PointerButton::Primary) {
+                let pos = (center + resp.drag_delta() - rect.min - pan) / z;
+                moved = Some((id.clone(), [pos.x, pos.y]));
+                clicked_id = Some(id.clone());
+            } else if resp.dragged_by(PointerButton::Middle) {
                 self.pan += resp.drag_delta();
             }
 
@@ -685,6 +703,41 @@ impl AdvancementsView {
             });
         }
 
+        if let Some((id, pos)) = moved {
+            self.scan.positions.insert(id, pos);
+            self.layout_dirty = true;
+        }
+        if canvas_resp.secondary_clicked() {
+            self.create_point = canvas_resp.interact_pointer_pos();
+        }
+        let mut create = None;
+        canvas_resp.context_menu(|ui| {
+            if ui.button(t.adv_here).clicked() {
+                create = self.create_point.take();
+                ui.close();
+            }
+        });
+        let mut parent = self.selected_id.clone();
+        if canvas_resp.double_clicked() {
+            create = canvas_resp.interact_pointer_pos();
+            parent = self.previous_selection.take();
+        } else if canvas_resp.clicked() {
+            self.previous_selection = self.selected_id.take();
+            self.picker_target = None;
+            self.xp_draft.clear();
+        }
+        if let Some(point) = create {
+            let parent = parent
+                .filter(|id| layout.pos_map.contains_key(id))
+                .unwrap_or(root_id);
+            self.create_child(&parent, t);
+            let pos = (point - rect.min - pan) / z;
+            self.scan
+                .positions
+                .insert(self.selected_id.clone().unwrap(), [pos.x, pos.y]);
+            self.layout_dirty = true;
+        }
+
         // Top-right zoom controls overlay
         let ctrl_rect =
             Rect::from_min_size(pos2(rect.right() - 122., rect.top() + 8.), vec2(114., 26.));
@@ -724,7 +777,8 @@ impl AdvancementsView {
         visible_items: &mut Vec<(String, String)>,
         max_height: f32,
     ) {
-        let Some(selected_id) = self.selected_id.clone() else {
+        let tab_settings = self.selected_id.is_none();
+        let Some(selected_id) = self.selected_id.clone().or_else(|| self.active_tab.clone()) else {
             ui.weak(t.adv_select_hint);
             return;
         };
@@ -733,6 +787,9 @@ impl AdvancementsView {
             return;
         }
 
+        let is_root = self.active_tab.as_ref() == Some(&selected_id);
+        let parents = self.parent_choices(&selected_id);
+        let mut delete = false;
         let mut add_child = false;
         let mut revert = false;
         let mut mark_modified = false;
@@ -743,7 +800,54 @@ impl AdvancementsView {
             .show(ui, |ui| {
                 {
                     let doc = self.scan.docs.get_mut(&selected_id).unwrap();
-                    ui.strong(RichText::new(&doc.id).size(12.5));
+                    if tab_settings {
+                        ui.strong(t.adv_settings);
+                    }
+                    ui.add(Label::new(RichText::new(&doc.id).size(12.5)).truncate())
+                        .on_hover_text(&doc.id);
+                    if ui
+                        .button(if tab_settings {
+                            t.adv_create
+                        } else {
+                            t.adv_add_child
+                        })
+                        .clicked()
+                    {
+                        add_child = true;
+                    }
+                    if doc.is_custom {
+                        if is_root {
+                            if ui.button(t.adv_delete_tab).clicked() {
+                                self.confirm_tab = Some(selected_id.clone());
+                            }
+                        } else if ui.button(t.adv_delete_node).clicked() {
+                            delete = true;
+                        }
+                    }
+                    if is_root {
+                        ui.weak(t.adv_background);
+                        if ui
+                            .text_edit_singleline(doc.background.get_or_insert_with(String::new))
+                            .changed()
+                        {
+                            mark_modified = true;
+                        }
+                    } else {
+                        ui.weak(t.adv_parent);
+                        ComboBox::from_id_salt(("adv_parent", &selected_id))
+                            .width(ui.available_width())
+                            .selected_text(&doc.parent)
+                            .show_ui(ui, |ui| {
+                                for id in &parents {
+                                    if ui
+                                        .selectable_value(&mut doc.parent, id.clone(), id)
+                                        .changed()
+                                    {
+                                        mark_modified = true;
+                                    }
+                                }
+                            });
+                    }
                     let sub = if doc.is_custom {
                         t.adv_custom_note.to_string()
                     } else {
@@ -844,18 +948,6 @@ impl AdvancementsView {
                         });
                     }
                     ui.add_space(4.);
-
-                    ui.weak(RichText::new(t.adv_parent).size(11.5));
-                    if ui
-                        .add(
-                            TextEdit::singleline(&mut doc.parent)
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        mark_modified = true;
-                    }
-                    ui.add_space(10.);
 
                     // Criteria
                     ui.horizontal(|ui| {
@@ -1100,11 +1192,9 @@ impl AdvancementsView {
                     // Actions
                     ui.strong(RichText::new(t.adv_actions).size(12.5));
                     ui.add_space(4.);
-                    if ui.button(t.adv_add_child).clicked() {
-                        add_child = true;
-                    }
-                    let can_revert =
-                        doc.is_custom || doc.is_override || self.modified.contains(&selected_id);
+                    let can_revert = !doc.is_custom
+                        && self.scan.originals.contains_key(&selected_id)
+                        && (doc.is_override || self.modified.contains(&selected_id));
                     if can_revert && ui.button(t.adv_revert).clicked() {
                         revert = true;
                     }
@@ -1196,7 +1286,9 @@ impl AdvancementsView {
             self.modified.insert(selected_id.clone());
             self.removed.remove(&selected_id);
         }
-        if add_child {
+        if delete {
+            self.remove_custom(&selected_id);
+        } else if add_child {
             self.create_child(&selected_id, t);
         } else if revert {
             self.revert_doc(&selected_id);
@@ -1206,7 +1298,7 @@ impl AdvancementsView {
     fn create_child(&mut self, parent_id: &str, t: &Text) {
         let mut n = 1usize;
         let mut id = format!("modklin:custom_{n}");
-        while self.scan.docs.contains_key(&id) {
+        while self.scan.docs.contains_key(&id) || self.removed.contains(&id) {
             n += 1;
             id = format!("modklin:custom_{n}");
         }
@@ -1241,8 +1333,84 @@ impl AdvancementsView {
             extra: Default::default(),
         };
         self.scan.docs.insert(id.clone(), doc);
+        self.picker_target = None;
         self.selected_id = Some(id.clone());
         self.modified.insert(id);
+        self.xp_draft.clear();
+    }
+
+    fn parent_choices(&self, id: &str) -> Vec<String> {
+        let Some(root) = &self.active_tab else {
+            return vec![];
+        };
+        if root == id {
+            return vec![];
+        }
+        let subtree = compute_tree_layout(&self.scan.docs, id);
+        compute_tree_layout(&self.scan.docs, root)
+            .nodes
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .filter(|key| !subtree.pos_map.contains_key(key))
+            .collect()
+    }
+
+    fn auto_layout(&mut self, root: &str) {
+        for (id, _, _) in compute_tree_layout(&self.scan.docs, root).nodes {
+            self.layout_dirty |= self.scan.positions.remove(&id).is_some();
+        }
+        self.zoom = 1.;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn remove_custom(&mut self, id: &str) {
+        if !self.scan.docs.get(id).is_some_and(|d| d.is_custom) {
+            return;
+        }
+        let tab = self.scan.tabs.iter().any(|t| t == id);
+        let ids = if tab {
+            compute_tree_layout(&self.scan.docs, id)
+                .pos_map
+                .into_keys()
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::from([id.to_owned()])
+        };
+        let parent = self.scan.docs[id].parent.clone();
+        if ids.iter().any(|key| !self.scan.docs[key].is_custom)
+            || self
+                .scan
+                .docs
+                .values()
+                .any(|d| !d.is_custom && ids.contains(&d.parent))
+        {
+            return;
+        }
+        for child in self
+            .scan
+            .docs
+            .values_mut()
+            .filter(|d| ids.contains(&d.parent) && !ids.contains(&d.id))
+        {
+            child.parent = parent.clone();
+            self.modified.insert(child.id.clone());
+        }
+        for key in ids {
+            self.modified.remove(&key);
+            self.scan.docs.remove(&key);
+            self.layout_dirty |= self.scan.positions.remove(&key).is_some();
+            if self.scan.local_ids.contains(&key) {
+                self.removed.insert(key);
+            }
+        }
+        if tab {
+            self.scan.tabs.retain(|t| t != id);
+            if self.active_tab.as_deref() == Some(id) {
+                self.active_tab = self.scan.tabs.first().cloned();
+            }
+        }
+        self.selected_id = None;
+        self.picker_target = None;
         self.xp_draft.clear();
     }
 
@@ -1250,12 +1418,9 @@ impl AdvancementsView {
         self.modified.remove(id);
         if let Some(orig) = self.scan.originals.get(id).cloned() {
             self.scan.docs.insert(id.to_string(), orig);
-            self.removed.insert(id.to_string());
-        } else {
-            self.scan.docs.remove(id);
-            self.scan.tabs.retain(|t| t != id);
-            self.removed.insert(id.to_string());
-            self.selected_id = None;
+            if self.scan.local_ids.contains(id) {
+                self.removed.insert(id.to_string());
+            }
         }
         self.xp_draft.clear();
     }
@@ -1377,7 +1542,140 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn advancements_modal_renders_edits_and_saves_in_both_languages() -> io::Result<()> {
+    fn parent_choices_exclude_descendants_and_delete_reparents() {
+        let mut v = AdvancementsView {
+            new_tab_name: "test".into(),
+            ..Default::default()
+        };
+        v.create_tab();
+        let root = v.active_tab.clone().unwrap();
+        let t = Language::English.text();
+        v.create_child(&root, t);
+        let first = v.selected_id.clone().unwrap();
+        v.create_child(&first, t);
+        let second = v.selected_id.clone().unwrap();
+        assert_eq!(v.parent_choices(&first), vec![root.clone()]);
+        assert!(v.parent_choices(&second).contains(&root));
+        v.remove_custom(&first);
+        assert_eq!(v.scan.docs[&second].parent, root);
+        assert!(v.modified.contains(&second));
+        v.remove_custom(&root);
+        assert!(v.scan.docs.is_empty());
+        assert!(v.removed.is_empty());
+    }
+
+    #[test]
+    fn canvas_round_trip() -> io::Result<()> {
+        fn find(shape: &Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        for language in [Language::Russian, Language::English] {
+            let t = language.text();
+            for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
+                let tmp = tempfile::tempdir()?;
+                let game = tmp.path().join("minecraft");
+                fs::create_dir_all(game.join("mods"))?;
+                fs::write(tmp.path().join("mmc-pack.json"), br#"{"components":[]}"#)?;
+                let project = crate::project::open(tmp.path().into())?;
+                let ctx = Context::default();
+                design::apply_theme(&ctx, false);
+                let mut v = AdvancementsView {
+                    loaded_root: Some(game.clone()),
+                    new_tab_name: "123".into(),
+                    ..Default::default()
+                };
+                let frame = |v: &mut AdvancementsView, events| {
+                    ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            SidePanel::left("sidebar")
+                                .exact_width(230.)
+                                .show(ctx, |_| {});
+                            CentralPanel::default().show(ctx, |ui| {
+                                v.show(ui, t, &project, None, false);
+                            });
+                        },
+                    )
+                };
+                let button = |pos, button, pressed| Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                let click = |v: &mut AdvancementsView, pos, b| {
+                    for pressed in [true, false] {
+                        frame(v, vec![Event::PointerMoved(pos), button(pos, b, pressed)]);
+                    }
+                };
+                let press = |v: &mut AdvancementsView, label: &str| {
+                    frame(v, vec![]);
+                    let out = frame(v, vec![]);
+                    let pos = out
+                        .shapes
+                        .iter()
+                        .rev()
+                        .find_map(|s| find(&s.shape, label))
+                        .unwrap_or_else(|| panic!("missing {label} {size:?}"));
+                    click(v, pos, PointerButton::Primary);
+                };
+                frame(&mut v, vec![]);
+                frame(&mut v, vec![]);
+                press(&mut v, "+");
+                let root = v.active_tab.clone().unwrap();
+                frame(&mut v, vec![]);
+                let point = v.canvas.unwrap().min + vec2(140., 140.);
+                click(&mut v, point, PointerButton::Secondary);
+                press(&mut v, t.adv_here);
+                let id = v.selected_id.clone().expect("created");
+                assert_eq!(v.scan.docs[&id].parent, root);
+                frame(&mut v, vec![]);
+                let end = point + vec2(48., 30.);
+                frame(&mut v, vec![button(point, PointerButton::Primary, true)]);
+                frame(&mut v, vec![Event::PointerMoved(end)]);
+                frame(&mut v, vec![button(end, PointerButton::Primary, false)]);
+                assert_eq!(v.scan.positions[&id], [188., 170.]);
+                press(&mut v, t.lt_save);
+                assert_eq!(advancements::load_positions(&game)?[&id], [188., 170.]);
+                let data = game.join("datapacks/Modklin/data/modklin/advancement");
+                assert!(data.join("123/root.json").exists());
+                let assets = Source {
+                    game: game.clone(),
+                    asset_sources: Default::default(),
+                    client: None,
+                };
+                v.scan =
+                    advancements::scan_sources(&assets, &[], &game, SaveMode::Datapack, t.russian);
+                assert!(v.scan.docs[&root].is_custom);
+                assert_eq!(v.scan.positions[&id], [188., 170.]);
+                assert_eq!(v.scan.docs[&id].parent, root);
+                press(&mut v, t.adv_auto);
+                assert!(!v.scan.positions.contains_key(&id));
+                press(&mut v, t.adv_delete_node);
+                assert!(!v.scan.docs.contains_key(&id));
+                assert!(data.join("custom_1.json").exists());
+                press(&mut v, t.adv_delete_tab);
+                assert!(v.confirm_tab.is_some());
+                press(&mut v, t.adv_delete_tab);
+                assert!(v.scan.tabs.is_empty());
+                press(&mut v, t.lt_save);
+                assert!(!data.join("123/root.json").exists());
+                assert!(!data.join("custom_1.json").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn advancements_screen_renders_edits_and_saves_in_both_languages() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::write(root.join("mmc-pack.json"), br#"{"components":[]}"#)?;
@@ -1413,7 +1711,9 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        let _ = view.show(ctx, t, &project, None, false);
+                        CentralPanel::default().show(ctx, |ui| {
+                            let _ = view.show(ui, t, &project, None, false);
+                        });
                     },
                 );
                 if view.scanning.is_none() {
@@ -1423,6 +1723,7 @@ mod tests {
             }
         }
 
+        view.remove_custom("minecraft:story/root");
         assert!(view.scan.docs.contains_key("minecraft:story/root"));
         view.create_child("minecraft:story/root", Language::Russian.text());
         let save_root = project.prism_game.as_ref().unwrap_or(&project.source);

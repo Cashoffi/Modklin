@@ -1,5 +1,5 @@
 use crate::{
-    design, gameplay,
+    design,
     item_picker::ItemPickerWidget,
     locale::Text,
     project::Project,
@@ -73,6 +73,9 @@ impl Default for TradeView {
 
 impl TradeView {
     pub fn invalidate(&mut self) {
+        if self.dirty {
+            return;
+        }
         self.loaded_root = None;
         self.loading = None;
     }
@@ -192,12 +195,13 @@ impl TradeView {
 
     pub fn show(
         &mut self,
-        ctx: &Context,
+        ui: &mut Ui,
         t: &Text,
         project: &Project,
         registry: Option<&Registry>,
         busy_registry: bool,
     ) -> Option<Action> {
+        let ctx = &ui.ctx().clone();
         let mut action = self.poll(ctx);
         if registry.is_none() && !busy_registry {
             action = action.or(Some(Action::EnsureRegistry));
@@ -225,176 +229,133 @@ impl TradeView {
             ),
         };
         let writable = project.prism_game.is_some() && cfg!(windows);
-        let has_mods = gameplay::has_mod(project, "kubejs") && gameplay::has_mod(project, "morejs");
+        let has_mods = crate::project::has_mod(project, "kubejs")
+            && crate::project::has_mod(project, "morejs");
 
-        let area = ctx.content_rect();
-        let width = (area.width() - 48.).min(2160.);
-        let height = (area.height() - 48.).min(1260.);
-        let frame = Frame::popup(&ctx.style())
-            .inner_margin(16)
-            .corner_radius(10);
-        let modal_id = Id::new("villager_trades_dialog");
-        let modal_area = Modal::default_area(modal_id).order(Order::Middle);
-
-        let response = Modal::new(modal_id)
-            .area(modal_area)
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(width - 32.);
-                ui.horizontal(|ui| {
-                    ui.strong(RichText::new(t.gp_villagers).size(16.));
-                    if self.loading.is_some() || self.saving.is_some() {
-                        ui.spinner();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(t.recipe_tools).clicked() {
-                            action = Some(Action::Close);
-                        }
+        let save_enabled = writable
+            && root.is_some()
+            && self.dirty
+            && self.saving.is_none()
+            && self.loading.is_none();
+        let dirty = self.dirty;
+        let (back, save) =
+            crate::config_editor::tool_header(ui, t, t.gp_villagers, dirty, save_enabled);
+        if back {
+            return Some(Action::Close);
+        }
+        let height = ui.available_height();
+        let body_height = (height - 116.).max(140.);
+        let mut visible_items = Vec::new();
+        ui.scope(|ui| {
+            ui.set_min_height(body_height);
+            ui.set_max_height(body_height);
+            let wide = ui.available_width() >= 820.;
+            if wide {
+                let avail = ui.available_width();
+                let left_w = (avail * 0.21).clamp(220., 360.);
+                let right_w = (avail * 0.25).clamp(250., 440.);
+                let center_w = (avail - left_w - right_w - 24.).max(320.);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(left_w);
+                            self.show_professions(ui, t, body_height);
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        vec2(center_w, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(center_w);
+                            self.show_editor(ui, t, registry, &mut visible_items, body_height);
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, body_height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right_w);
+                            self.show_item_picker(
+                                ui,
+                                t,
+                                project,
+                                registry,
+                                busy_registry,
+                                &mut visible_items,
+                                body_height,
+                            );
+                        },
+                    );
+                });
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("trades_dialog_narrow")
+                    .max_height(body_height)
+                    .show(ui, |ui| {
+                        self.show_professions(ui, t, 170.);
+                        ui.separator();
+                        self.show_editor(ui, t, registry, &mut visible_items, 280.);
+                        ui.separator();
+                        self.show_item_picker(
+                            ui,
+                            t,
+                            project,
+                            registry,
+                            busy_registry,
+                            &mut visible_items,
+                            220.,
+                        );
                     });
-                });
-                ui.separator();
+            }
+        });
 
-                let body_height = (height - 116.).max(140.);
-                let mut visible_items = Vec::new();
-                ui.scope(|ui| {
-                    ui.set_min_height(body_height);
-                    ui.set_max_height(body_height);
-                    let wide = ui.available_width() >= 820.;
-                    if wide {
-                        let avail = ui.available_width();
-                        let left_w = (avail * 0.21).clamp(220., 360.);
-                        let right_w = (avail * 0.25).clamp(250., 440.);
-                        let center_w = (avail - left_w - right_w - 24.).max(320.);
-                        ui.horizontal_top(|ui| {
-                            ui.allocate_ui_with_layout(
-                                vec2(left_w, body_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(left_w);
-                                    self.show_professions(ui, t, body_height);
-                                },
-                            );
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                vec2(center_w, body_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(center_w);
-                                    self.show_editor(
-                                        ui,
-                                        t,
-                                        registry,
-                                        &mut visible_items,
-                                        body_height,
-                                    );
-                                },
-                            );
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                vec2(right_w, body_height),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.set_width(right_w);
-                                    self.show_item_picker(
-                                        ui,
-                                        t,
-                                        project,
-                                        registry,
-                                        busy_registry,
-                                        &mut visible_items,
-                                        body_height,
-                                    );
-                                },
-                            );
-                        });
-                    } else {
-                        ScrollArea::vertical()
-                            .id_salt("trades_dialog_narrow")
-                            .max_height(body_height)
-                            .show(ui, |ui| {
-                                self.show_professions(ui, t, 170.);
-                                ui.separator();
-                                self.show_editor(ui, t, registry, &mut visible_items, 280.);
-                                ui.separator();
-                                self.show_item_picker(
-                                    ui,
-                                    t,
-                                    project,
-                                    registry,
-                                    busy_registry,
-                                    &mut visible_items,
-                                    220.,
-                                );
-                            });
-                    }
-                });
+        if let Some(registry) = registry {
+            let wants = visible_items
+                .iter()
+                .filter_map(|id| find_resource(registry, id))
+                .collect();
+            self.load_icons(ctx, &assets, wants);
+        }
 
-                if let Some(registry) = registry {
-                    let wants = visible_items
-                        .iter()
-                        .filter_map(|id| find_resource(registry, id))
-                        .collect();
-                    self.load_icons(ctx, &assets, wants);
-                }
-
-                ui.separator();
-                if let Some(error) = &self.error {
-                    let msg = if error.is_empty() {
-                        t.lt_load_error.to_owned()
-                    } else {
-                        error.clone()
-                    };
-                    ui.colored_label(ui.visuals().error_fg_color, msg);
-                } else if self.saved_notice {
-                    ui.weak(t.vt_saved);
-                }
-                if !has_mods {
-                    ui.colored_label(ui.visuals().warn_fg_color, t.vt_no_mods);
-                }
-                ui.add(
-                    Label::new(
-                        RichText::new(t.vt_original_note)
-                            .size(11.5)
-                            .color(ui.visuals().weak_text_color()),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(4.);
-                let save_enabled = writable
-                    && root.is_some()
-                    && self.dirty
-                    && self.saving.is_none()
-                    && self.loading.is_none();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save_btn = if save_enabled {
-                        Button::new(RichText::new(t.lt_save).color(Color32::from_gray(20)))
-                            .fill(design::ACCENT)
-                    } else {
-                        Button::new(t.lt_save)
-                    };
-                    if ui.add_enabled(save_enabled, save_btn).clicked()
-                        && let Some(root_path) = root.clone()
-                    {
-                        let entries = self.entries.clone();
-                        let ctx = ctx.clone();
-                        let (sender, receiver) = mpsc::channel();
-                        self.saving = Some(receiver);
-                        self.saved_notice = false;
-                        self.error = None;
-                        std::thread::spawn(move || {
-                            let res = trades::save(&root_path, &entries);
-                            let _ = sender.send(res);
-                            ctx.request_repaint();
-                        });
-                    }
-                    if ui.button(t.recipe_tools).clicked() {
-                        action = Some(Action::Close);
-                    }
-                });
+        ui.separator();
+        if let Some(error) = &self.error {
+            let msg = if error.is_empty() {
+                t.lt_load_error.to_owned()
+            } else {
+                error.clone()
+            };
+            ui.colored_label(ui.visuals().error_fg_color, msg);
+        } else if self.saved_notice {
+            ui.weak(t.vt_saved);
+        }
+        if !has_mods {
+            ui.colored_label(ui.visuals().warn_fg_color, t.vt_no_mods);
+        }
+        ui.add(
+            Label::new(
+                RichText::new(t.vt_original_note)
+                    .size(11.5)
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.);
+        if save && let Some(root_path) = root.clone() {
+            let entries = self.entries.clone();
+            let ctx = ctx.clone();
+            let (sender, receiver) = mpsc::channel();
+            self.saving = Some(receiver);
+            self.saved_notice = false;
+            self.error = None;
+            std::thread::spawn(move || {
+                let res = trades::save(&root_path, &entries);
+                let _ = sender.send(res);
+                ctx.request_repaint();
             });
-
-        if response.should_close() {
-            action = Some(Action::Close);
         }
         action
     }
@@ -1188,7 +1149,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn trade_modal_adds_picks_and_saves_in_both_languages() -> io::Result<()> {
+    fn trade_screen_adds_picks_and_saves_in_both_languages() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::write(root.join("mmc-pack.json"), br#"{"components":[]}"#)?;
@@ -1237,7 +1198,9 @@ mod tests {
                             ..Default::default()
                         },
                         |ctx| {
-                            let _ = view.show(ctx, text, &project, Some(&registry), false);
+                            CentralPanel::default().show(ctx, |ui| {
+                                let _ = view.show(ui, text, &project, Some(&registry), false);
+                            });
                         },
                     )
                 };

@@ -1,5 +1,4 @@
 use crate::{
-    design,
     locale::Text,
     loot_tables::{self, SaveMode},
     project::Project,
@@ -8,10 +7,7 @@ use crate::{
 use eframe::egui::*;
 use std::path::PathBuf;
 
-pub enum Action {
-    Close,
-    Saved,
-}
+use crate::config_editor::DialogAction as Action;
 
 #[derive(Default)]
 struct NumericBufs {
@@ -54,6 +50,9 @@ pub struct WorldRulesView {
 
 impl WorldRulesView {
     pub fn invalidate(&mut self) {
+        if self.dirty {
+            return;
+        }
         self.loaded_root = None;
         self.dirty = false;
         self.status = None;
@@ -80,7 +79,7 @@ impl WorldRulesView {
         self.dirty = false;
     }
 
-    pub fn show(&mut self, ctx: &Context, t: &Text, project: &Project) -> Option<Action> {
+    pub fn show(&mut self, ui: &mut Ui, t: &Text, project: &Project) -> Option<Action> {
         let root = project
             .prism_game
             .as_ref()
@@ -91,230 +90,199 @@ impl WorldRulesView {
         let mc_version = project.minecraft.as_deref().unwrap_or("1.21.1");
         let mut action = None;
 
-        let area = ctx.content_rect();
-        let width = (area.width() - 48.).min(2160.);
-        let height = (area.height() - 48.).min(1260.);
-        let frame = Frame::popup(&ctx.style())
-            .inner_margin(16)
-            .corner_radius(10);
-        let modal_id = Id::new("world_rules_modal");
-        let modal_area = Modal::default_area(modal_id).order(Order::Middle);
-
-        let response = Modal::new(modal_id)
-            .area(modal_area)
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width((width - 32.).max(320.));
-                ui.set_min_height((height - 32.).max(260.));
-
+        let dirty = self.dirty;
+        let (back, save) = crate::config_editor::tool_header(ui, t, t.wr_title, dirty, dirty);
+        if back {
+            return Some(Action::Close);
+        }
+        let height = ui.available_height();
+        // Mode toggle bar
+        let bar_w = ui.available_width();
+        Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .corner_radius(8)
+            .inner_margin(Margin::same(3))
+            .show(ui, |ui| {
+                ui.set_width(bar_w);
                 ui.horizontal(|ui| {
-                    ui.strong(RichText::new(t.wr_title).size(16.));
-                });
-                ui.add_space(8.);
-
-                // Mode toggle bar
-                let bar_w = ui.available_width();
-                Frame::new()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .corner_radius(8)
-                    .inner_margin(Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.set_width(bar_w);
-                        ui.horizontal(|ui| {
-                            if mode_tab(
-                                ui,
-                                t.wr_mode_once,
-                                self.config.apply_mode == ApplyMode::OnceNewWorld,
-                            ) {
-                                self.config.apply_mode = ApplyMode::OnceNewWorld;
-                                self.dirty = true;
-                            }
-                            if mode_tab(
-                                ui,
-                                t.wr_mode_every,
-                                self.config.apply_mode == ApplyMode::EveryLoad,
-                            ) {
-                                self.config.apply_mode = ApplyMode::EveryLoad;
-                                self.dirty = true;
-                            }
-                        });
-                    });
-                ui.add_space(6.);
-
-                let hint = match self.config.apply_mode {
-                    ApplyMode::OnceNewWorld => t.wr_hint_once,
-                    ApplyMode::EveryLoad => t.wr_hint_every,
-                };
-                ui.add(
-                    Label::new(
-                        RichText::new(hint)
-                            .size(12.)
-                            .color(ui.visuals().weak_text_color()),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(10.);
-
-                // Difficulty & World Border row
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.weak(RichText::new(t.wr_difficulty).size(11.5));
-                        ui.add_space(3.);
-                        let mut changed = false;
-                        ComboBox::from_id_salt("wr_difficulty_combo")
-                            .width(175.)
-                            .selected_text(diff_label(t, self.config.difficulty))
-                            .show_ui(ui, |ui| {
-                                for opt in DifficultyOpt::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.config.difficulty,
-                                            opt,
-                                            diff_label(t, opt),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        if changed {
-                            self.dirty = true;
-                        }
-                    });
-                    ui.add_space(16.);
-                    ui.vertical(|ui| {
-                        ui.weak(RichText::new(t.wr_world_border).size(11.5));
-                        ui.add_space(3.);
-                        if edit_opt_i64(
-                            ui,
-                            &mut self.bufs.world_border,
-                            &mut self.config.world_border,
-                            t.wr_no_border,
-                            175.,
-                            1,
-                            30_000_000,
-                        ) {
-                            self.dirty = true;
-                        }
-                    });
-                });
-
-                ui.add_space(10.);
-                ui.separator();
-                ui.add_space(8.);
-
-                let footer_reserve = if mode == SaveMode::Datapack {
-                    112.
-                } else {
-                    84.
-                };
-                let scroll_h = (height - 220. - footer_reserve).max(160.);
-                ScrollArea::vertical()
-                    .id_salt("wr_scroll")
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let avail = ui.available_width();
-                        if avail >= 1060. {
-                            let gap = 28.;
-                            let left_w = ((avail - gap) * 0.63).floor();
-                            let right_w = (avail - gap - left_w).max(260.);
-                            ui.horizontal_top(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, 0.),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        self.show_player_section(ui, t, true);
-                                        ui.add_space(18.);
-                                        self.show_mobs_section(ui, t, true);
-                                    },
-                                );
-                                ui.add_space(gap);
-                                ui.allocate_ui_with_layout(
-                                    vec2(right_w, 0.),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        self.show_world_section(ui, t);
-                                        ui.add_space(16.);
-                                        self.show_loot_section(ui, t);
-                                        ui.add_space(16.);
-                                        self.show_chat_section(ui, t);
-                                    },
-                                );
-                            });
-                        } else {
-                            self.show_player_section(ui, t, false);
-                            ui.add_space(14.);
-                            self.show_mobs_section(ui, t, false);
-                            ui.add_space(14.);
-                            self.show_world_section(ui, t);
-                            ui.add_space(14.);
-                            self.show_loot_section(ui, t);
-                            ui.add_space(14.);
-                            self.show_chat_section(ui, t);
-                        }
-                    });
-
-                ui.add_space(8.);
-                ui.separator();
-                ui.add_space(6.);
-
-                if mode == SaveMode::Datapack {
-                    ui.colored_label(ui.visuals().warn_fg_color, t.lt_no_datapack_mod);
-                    ui.add_space(4.);
-                }
-
-                let changed = self.config.changed_count();
-                let dir = world_rules::output_rel_dir(mode);
-                ui.add(
-                    Label::new(
-                        RichText::new(format!(
-                            "{}: {changed}. {} {dir}.",
-                            t.wr_changed_count, t.wr_footer_note
-                        ))
-                        .size(11.5)
-                        .color(ui.visuals().weak_text_color()),
-                    )
-                    .wrap(),
-                );
-                if let Some((msg, is_err)) = &self.status {
-                    ui.add_space(2.);
-                    if *is_err {
-                        ui.colored_label(ui.visuals().error_fg_color, msg);
-                    } else {
-                        ui.weak(msg);
+                    if mode_tab(
+                        ui,
+                        t.wr_mode_once,
+                        self.config.apply_mode == ApplyMode::OnceNewWorld,
+                    ) {
+                        self.config.apply_mode = ApplyMode::OnceNewWorld;
+                        self.dirty = true;
                     }
-                }
-                ui.add_space(6.);
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let save_btn = if self.dirty {
-                        Button::new(RichText::new(t.lt_save).color(Color32::from_gray(20)))
-                            .fill(design::ACCENT)
-                    } else {
-                        Button::new(t.lt_save)
-                    };
-                    if ui.add_enabled(self.dirty, save_btn).clicked() {
-                        match world_rules::save(&root, mode, mc_version, &self.config) {
-                            Ok(()) => {
-                                self.dirty = false;
-                                self.status = Some((t.wr_saved.to_string(), false));
-                                action = Some(Action::Saved);
-                            }
-                            Err(err) => {
-                                self.status = Some((err.to_string(), true));
-                            }
-                        }
-                    }
-                    if ui.button(t.config_close).clicked() {
-                        action = Some(Action::Close);
+                    if mode_tab(
+                        ui,
+                        t.wr_mode_every,
+                        self.config.apply_mode == ApplyMode::EveryLoad,
+                    ) {
+                        self.config.apply_mode = ApplyMode::EveryLoad;
+                        self.dirty = true;
                     }
                 });
             });
+        ui.add_space(6.);
 
-        if response.should_close() {
-            action = Some(Action::Close);
+        let hint = match self.config.apply_mode {
+            ApplyMode::OnceNewWorld => t.wr_hint_once,
+            ApplyMode::EveryLoad => t.wr_hint_every,
+        };
+        ui.add(
+            Label::new(
+                RichText::new(hint)
+                    .size(12.)
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.);
+
+        // Difficulty & World Border row
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.weak(RichText::new(t.wr_difficulty).size(11.5));
+                ui.add_space(3.);
+                let mut changed = false;
+                ComboBox::from_id_salt("wr_difficulty_combo")
+                    .width(175.)
+                    .selected_text(diff_label(t, self.config.difficulty))
+                    .show_ui(ui, |ui| {
+                        for opt in DifficultyOpt::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.difficulty,
+                                    opt,
+                                    diff_label(t, opt),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                if changed {
+                    self.dirty = true;
+                }
+            });
+            ui.add_space(16.);
+            ui.vertical(|ui| {
+                ui.weak(RichText::new(t.wr_world_border).size(11.5));
+                ui.add_space(3.);
+                if edit_opt_i64(
+                    ui,
+                    &mut self.bufs.world_border,
+                    &mut self.config.world_border,
+                    t.wr_no_border,
+                    175.,
+                    1,
+                    30_000_000,
+                ) {
+                    self.dirty = true;
+                }
+            });
+        });
+
+        ui.add_space(10.);
+        ui.separator();
+        ui.add_space(8.);
+
+        let footer_reserve = if mode == SaveMode::Datapack {
+            112.
+        } else {
+            84.
+        };
+        let scroll_h = (height - 220. - footer_reserve).max(160.);
+        ScrollArea::vertical()
+            .id_salt("wr_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail = ui.available_width();
+                if avail >= 1060. {
+                    let gap = 28.;
+                    let left_w = ((avail - gap) * 0.63).floor();
+                    let right_w = (avail - gap - left_w).max(260.);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, 0.),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                self.show_player_section(ui, t, true);
+                                ui.add_space(18.);
+                                self.show_mobs_section(ui, t, true);
+                            },
+                        );
+                        ui.add_space(gap);
+                        ui.allocate_ui_with_layout(
+                            vec2(right_w, 0.),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                self.show_world_section(ui, t);
+                                ui.add_space(16.);
+                                self.show_loot_section(ui, t);
+                                ui.add_space(16.);
+                                self.show_chat_section(ui, t);
+                            },
+                        );
+                    });
+                } else {
+                    self.show_player_section(ui, t, false);
+                    ui.add_space(14.);
+                    self.show_mobs_section(ui, t, false);
+                    ui.add_space(14.);
+                    self.show_world_section(ui, t);
+                    ui.add_space(14.);
+                    self.show_loot_section(ui, t);
+                    ui.add_space(14.);
+                    self.show_chat_section(ui, t);
+                }
+            });
+
+        ui.add_space(8.);
+        ui.separator();
+        ui.add_space(6.);
+
+        if mode == SaveMode::Datapack {
+            ui.colored_label(ui.visuals().warn_fg_color, t.lt_no_datapack_mod);
+            ui.add_space(4.);
+        }
+
+        let changed = self.config.changed_count();
+        let dir = world_rules::output_rel_dir(mode);
+        ui.add(
+            Label::new(
+                RichText::new(format!(
+                    "{}: {changed}. {} {dir}.",
+                    t.wr_changed_count, t.wr_footer_note
+                ))
+                .size(11.5)
+                .color(ui.visuals().weak_text_color()),
+            )
+            .wrap(),
+        );
+        if let Some((msg, is_err)) = &self.status {
+            ui.add_space(2.);
+            if *is_err {
+                ui.colored_label(ui.visuals().error_fg_color, msg);
+            } else {
+                ui.weak(msg);
+            }
+        }
+        ui.add_space(6.);
+
+        if save {
+            match world_rules::save(&root, mode, mc_version, &self.config) {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.status = Some((t.wr_saved.to_string(), false));
+                    action = Some(Action::Saved);
+                }
+                Err(err) => {
+                    self.status = Some((err.to_string(), true));
+                }
+            }
         }
         action
     }
@@ -1066,7 +1034,7 @@ mod tests {
     use std::io;
 
     #[test]
-    fn world_rules_modal_renders_and_saves_in_both_languages() -> io::Result<()> {
+    fn world_rules_screen_renders_and_saves_in_both_languages() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::write(root.join("mmc-pack.json"), br#"{"components":[]}"#)?;
@@ -1078,14 +1046,16 @@ mod tests {
             let t = language.text();
             for (size, light) in [(vec2(760., 460.), false), (vec2(1380., 840.), true)] {
                 let ctx = Context::default();
-                design::apply_theme(&ctx, light);
+                crate::design::apply_theme(&ctx, light);
                 let _ = ctx.run(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                         ..Default::default()
                     },
                     |ctx| {
-                        let _ = view.show(ctx, t, &project);
+                        CentralPanel::default().show(ctx, |ui| {
+                            let _ = view.show(ui, t, &project);
+                        });
                     },
                 );
             }

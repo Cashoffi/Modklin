@@ -1,5 +1,8 @@
 use crate::{
-    config_files::regular, gameplay::has_mod, project::Project, recipe_assets, recipes::valid_id,
+    config_files::regular,
+    project::{Project, has_mod},
+    recipe_assets,
+    recipes::valid_id,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

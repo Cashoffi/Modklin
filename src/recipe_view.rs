@@ -1879,15 +1879,15 @@ impl RecipeView {
             let breadcrumb = if self.browser.active && self.browser.creating() {
                 format!(
                     "{} > {} > {}",
-                    t.gameplay, t.recipe_builder, t.recipe_mode_new_crumb
+                    t.recipe_tools, t.recipe_builder, t.recipe_mode_new_crumb
                 )
             } else if self.browser.active && self.browser.editing {
                 format!(
                     "{} > {} > {}",
-                    t.gameplay, t.recipe_builder, t.recipe_mode_editing_crumb
+                    t.recipe_tools, t.recipe_builder, t.recipe_mode_editing_crumb
                 )
             } else {
-                format!("{} > {}", t.gameplay, t.recipe_builder)
+                format!("{} > {}", t.recipe_tools, t.recipe_builder)
             };
             ui.label(
                 RichText::new(breadcrumb)

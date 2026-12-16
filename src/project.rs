@@ -31,6 +31,13 @@ pub struct ProjectFile {
     pub catalog: Option<&'static str>,
 }
 
+pub fn has_mod(project: &Project, mod_id: &str) -> bool {
+    project
+        .files
+        .iter()
+        .any(|file| file.enabled == Some(true) && file.mods.iter().any(|entry| entry.id == mod_id))
+}
+
 impl ProjectFile {
     pub fn key(&self) -> &str {
         if self.enabled == Some(false) {

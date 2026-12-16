@@ -328,6 +328,8 @@ fn split_csv(s: &str) -> Vec<Value> {
 
 #[derive(Clone, Debug, Default)]
 pub struct AdvScan {
+    pub positions: HashMap<String, [f32; 2]>,
+    pub local_ids: HashSet<String>,
     pub docs: HashMap<String, AdvDoc>,
     pub originals: HashMap<String, AdvDoc>,
     pub tabs: Vec<String>,
@@ -389,7 +391,15 @@ pub fn scan_sources(
         ta.cmp(tb).then_with(|| a.cmp(b))
     });
 
+    let positions = load_positions(project_root).unwrap_or_default();
+    let local_ids = docs
+        .values()
+        .filter(|d| d.is_custom || d.is_override)
+        .map(|d| d.id.clone())
+        .collect();
     AdvScan {
+        positions,
+        local_ids,
         docs,
         originals,
         tabs,
@@ -524,6 +534,12 @@ fn walk_adv_fs(
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        if !p
+            .symlink_metadata()
+            .is_ok_and(|m| crate::config_files::regular(&m))
+        {
+            continue;
+        }
         if p.is_dir() {
             walk_adv_fs(root, &p, ns, originals, lang, out);
         } else if p.extension().and_then(|e| e.to_str()) == Some("json")
@@ -540,7 +556,7 @@ fn walk_adv_fs(
                 && let Ok(val) = serde_json::from_str::<Value>(&raw)
             {
                 let is_override = originals.contains_key(&id);
-                let is_custom = !is_override;
+                let is_custom = !is_override && ns == "modklin";
                 let source_label = originals
                     .get(&id)
                     .map(|d| d.source_label.clone())
@@ -720,18 +736,32 @@ fn adv_folder(minecraft: &str) -> &'static str {
     }
 }
 
-fn parse_namespaced_path(id: &str) -> Option<(String, String)> {
-    let (ns, path) = id.split_once(':')?;
-    if ns.is_empty()
-        || path.is_empty()
-        || ns.contains("..")
-        || path.contains("..")
-        || path.starts_with('/')
-        || path.contains('\\')
-    {
-        return None;
+const LAYOUT: &str = ".modklin/advancements_layout.json";
+
+pub fn load_positions(root: &Path) -> io::Result<HashMap<String, [f32; 2]>> {
+    let Some(path) = crate::tooltips::existing_safe_path(root, LAYOUT)? else {
+        return Ok(HashMap::new());
+    };
+    let file = File::open(path)?;
+    if file.metadata()?.len() > 4 * MAX_JSON {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    Some((ns.to_string(), path.to_string()))
+    Ok(serde_json::from_reader(file.take(4 * MAX_JSON))?)
+}
+
+pub fn save_positions(root: &Path, positions: &HashMap<String, [f32; 2]>) -> io::Result<()> {
+    crate::tooltips::existing_safe_path(root, LAYOUT)?;
+    let bytes = serde_json::to_vec_pretty(positions)?;
+    if bytes.len() as u64 > 4 * MAX_JSON {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    crate::loot_rules::write_file(&root.join(LAYOUT), &bytes)
+}
+
+fn parse_namespaced_path(id: &str) -> Option<(&str, &str)> {
+    crate::recipes::valid_id(id)
+        .then(|| id.split_once(':'))
+        .flatten()
 }
 
 pub fn save_changes(
@@ -745,6 +775,20 @@ pub fn save_changes(
     let is_1_21 = loot_tables::loot_folder(Some(minecraft)) == "loot_table";
     let folder = adv_folder(minecraft);
 
+    for id in removed_ids.iter().chain(modified.iter().map(|d| &d.id)) {
+        let (ns, path) = parse_namespaced_path(id).ok_or(io::ErrorKind::InvalidInput)?;
+        let target = pack
+            .join("data")
+            .join(ns)
+            .join(folder)
+            .join(format!("{path}.json"));
+        let rel = target
+            .strip_prefix(project_root)
+            .map_err(io::Error::other)?
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        crate::tooltips::existing_safe_path(project_root, &rel)?;
+    }
     if !modified.is_empty() && mode != SaveMode::KubeJs {
         fs::create_dir_all(&pack)?;
         let mcmeta = pack.join("pack.mcmeta");
@@ -756,21 +800,6 @@ pub fn save_changes(
                 }
             });
             fs::write(mcmeta, serde_json::to_string_pretty(&body).unwrap())?;
-        }
-    }
-
-    for id in removed_ids {
-        if let Some((ns, path)) = parse_namespaced_path(id) {
-            for f in ["advancement", "advancements"] {
-                let target = pack
-                    .join("data")
-                    .join(&ns)
-                    .join(f)
-                    .join(format!("{path}.json"));
-                if target.is_file() {
-                    let _ = fs::remove_file(target);
-                }
-            }
         }
     }
 
@@ -786,7 +815,19 @@ pub fn save_changes(
             }
             let body = serde_json::to_string_pretty(&doc.to_json(is_1_21))
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            fs::write(target, body)?;
+            crate::loot_rules::write_file(&target, body.as_bytes())?;
+        }
+    }
+    for id in removed_ids {
+        if let Some((ns, path)) = parse_namespaced_path(id) {
+            let target = pack
+                .join("data")
+                .join(ns)
+                .join(folder)
+                .join(format!("{path}.json"));
+            if target.try_exists()? {
+                fs::remove_file(target)?;
+            }
         }
     }
 
@@ -798,6 +839,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn rejects_invalid_removal_paths_before_writing() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for id in [
+            "../outside:root",
+            "modklin:../root",
+            "modklin:other:root",
+            "modklin:/root",
+        ] {
+            let removed = HashSet::from([id.to_string()]);
+            assert!(save_changes(tmp.path(), SaveMode::Datapack, "1.21.1", &[], &removed).is_err());
+        }
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn scans_jar_saves_override_and_reverts() -> io::Result<()> {

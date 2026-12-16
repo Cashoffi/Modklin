@@ -55,6 +55,9 @@ pub struct PatchouliView {
 
 impl PatchouliView {
     pub fn invalidate(&mut self) {
+        if self.dirty {
+            return;
+        }
         self.loaded_root = None;
         self.dirty = false;
         self.status = None;
@@ -133,12 +136,13 @@ impl PatchouliView {
 
     pub fn show(
         &mut self,
-        ctx: &Context,
+        ui: &mut Ui,
         t: &Text,
         project: &Project,
         registry: Option<&Registry>,
         busy_registry: bool,
     ) -> Option<Action> {
+        let ctx = &ui.ctx().clone();
         self.poll_icons(ctx);
         let root = project
             .prism_game
@@ -168,165 +172,132 @@ impl PatchouliView {
         let mode = loot_tables::save_mode(project);
         let mc_version = project.minecraft.as_deref().unwrap_or("1.21.1");
 
-        let area = ctx.content_rect();
-        let width = (area.width() - 48.).min(2160.);
-        let height = (area.height() - 48.).min(1260.);
-        let frame = Frame::popup(&ctx.style())
-            .inner_margin(16)
-            .corner_radius(10);
-        let modal_id = Id::new("patchouli_modal");
-        let modal_area = Modal::default_area(modal_id).order(Order::Middle);
-
-        let mut visible_items = Vec::new();
-        let response = Modal::new(modal_id)
-            .area(modal_area)
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width((width - 32.).max(320.));
-
-                ui.horizontal(|ui| {
-                    ui.strong(RichText::new(t.pb_title).size(16.));
-                });
-                ui.separator();
-
-                if self.books.is_empty() {
-                    self.show_empty_state(ui, t);
-                } else {
-                    let footer_reserve = 56.;
-                    let body_height = (height - footer_reserve - 44.).max(200.);
-                    ui.scope(|ui| {
-                        ui.set_min_height(body_height);
-                        ui.set_max_height(body_height);
-                        let wide = ui.available_width() >= 860.;
-                        if wide {
-                            let avail = ui.available_width();
-                            let left_w = (avail * 0.21).clamp(220., 330.);
-                            let right_w = (avail * 0.24).clamp(240., 400.);
-                            let center_w = (avail - left_w - right_w - 24.).max(300.);
-                            ui.horizontal_top(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    vec2(left_w, body_height),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(left_w);
-                                        self.show_left_tree(ui, t, &mut visible_items, body_height);
-                                    },
-                                );
-                                ui.separator();
-                                ui.allocate_ui_with_layout(
-                                    vec2(center_w, body_height),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(center_w);
-                                        self.show_center_editor(
-                                            ui,
-                                            t,
-                                            &root,
-                                            mode,
-                                            mc_version,
-                                            registry,
-                                            &mut visible_items,
-                                            body_height,
-                                        );
-                                    },
-                                );
-                                ui.separator();
-                                ui.allocate_ui_with_layout(
-                                    vec2(right_w, body_height),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(right_w);
-                                        self.show_item_picker(
-                                            ui,
-                                            t,
-                                            project,
-                                            registry,
-                                            busy_registry,
-                                            &mut visible_items,
-                                            body_height,
-                                        );
-                                    },
-                                );
-                            });
-                        } else {
-                            ScrollArea::vertical()
-                                .id_salt("pb_narrow_scroll")
-                                .max_height(body_height)
-                                .show(ui, |ui| {
-                                    self.show_left_tree(ui, t, &mut visible_items, 200.);
-                                    ui.add_space(8.);
-                                    ui.separator();
-                                    ui.add_space(6.);
-                                    self.show_center_editor(
-                                        ui,
-                                        t,
-                                        &root,
-                                        mode,
-                                        mc_version,
-                                        registry,
-                                        &mut visible_items,
-                                        320.,
-                                    );
-                                    ui.add_space(8.);
-                                    ui.separator();
-                                    ui.add_space(6.);
-                                    self.show_item_picker(
-                                        ui,
-                                        t,
-                                        project,
-                                        registry,
-                                        busy_registry,
-                                        &mut visible_items,
-                                        240.,
-                                    );
-                                });
-                        }
-                    });
-                }
-
-                ui.add_space(8.);
-                ui.separator();
-                ui.add_space(6.);
-
-                ui.horizontal(|ui| {
-                    if let Some((msg, is_err)) = &self.status {
-                        if *is_err {
-                            ui.colored_label(ui.visuals().error_fg_color, msg);
-                        } else {
-                            ui.weak(msg);
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let save_btn = if self.dirty {
-                            Button::new(RichText::new(t.lt_save).color(Color32::from_gray(20)))
-                                .fill(design::ACCENT)
-                        } else {
-                            Button::new(t.lt_save)
-                        };
-                        if ui.add_enabled(self.dirty, save_btn).clicked() {
-                            match patchouli::save_all(&root, &self.books) {
-                                Ok(()) => {
-                                    self.dirty = false;
-                                    self.status = Some((t.pb_saved.to_string(), false));
-                                    action = Some(Action::Saved);
-                                }
-                                Err(err) => {
-                                    self.status = Some((err.to_string(), true));
-                                }
-                            }
-                        }
-                        if ui.button(t.recipe_tools).clicked() {
-                            action = Some(Action::Close);
-                        }
-                    });
-                });
-            });
-
-        self.load_icons(ctx, &assets, visible_items);
-
-        if response.should_close() {
-            action = Some(Action::Close);
+        let dirty = self.dirty;
+        let (back, save) = crate::config_editor::tool_header(ui, t, t.pb_title, dirty, dirty);
+        if back {
+            return Some(Action::Close);
         }
+        let height = ui.available_height();
+        let mut visible_items = Vec::new();
+        if self.books.is_empty() {
+            self.show_empty_state(ui, t);
+        } else {
+            let footer_reserve = 56.;
+            let body_height = (height - footer_reserve - 44.).max(200.);
+            ui.scope(|ui| {
+                ui.set_min_height(body_height);
+                ui.set_max_height(body_height);
+                let wide = ui.available_width() >= 860.;
+                if wide {
+                    let avail = ui.available_width();
+                    let left_w = (avail * 0.21).clamp(220., 330.);
+                    let right_w = (avail * 0.24).clamp(240., 400.);
+                    let center_w = (avail - left_w - right_w - 24.).max(300.);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, body_height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(left_w);
+                                self.show_left_tree(ui, t, &mut visible_items, body_height);
+                            },
+                        );
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            vec2(center_w, body_height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(center_w);
+                                self.show_center_editor(
+                                    ui,
+                                    t,
+                                    &root,
+                                    mode,
+                                    mc_version,
+                                    registry,
+                                    &mut visible_items,
+                                    body_height,
+                                );
+                            },
+                        );
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            vec2(right_w, body_height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(right_w);
+                                self.show_item_picker(
+                                    ui,
+                                    t,
+                                    project,
+                                    registry,
+                                    busy_registry,
+                                    &mut visible_items,
+                                    body_height,
+                                );
+                            },
+                        );
+                    });
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("pb_narrow_scroll")
+                        .max_height(body_height)
+                        .show(ui, |ui| {
+                            self.show_left_tree(ui, t, &mut visible_items, 200.);
+                            ui.add_space(8.);
+                            ui.separator();
+                            ui.add_space(6.);
+                            self.show_center_editor(
+                                ui,
+                                t,
+                                &root,
+                                mode,
+                                mc_version,
+                                registry,
+                                &mut visible_items,
+                                320.,
+                            );
+                            ui.add_space(8.);
+                            ui.separator();
+                            ui.add_space(6.);
+                            self.show_item_picker(
+                                ui,
+                                t,
+                                project,
+                                registry,
+                                busy_registry,
+                                &mut visible_items,
+                                240.,
+                            );
+                        });
+                }
+            });
+        }
+
+        ui.add_space(8.);
+        ui.separator();
+        ui.add_space(6.);
+
+        if let Some((msg, is_err)) = &self.status {
+            if *is_err {
+                ui.colored_label(ui.visuals().error_fg_color, msg);
+            } else {
+                ui.weak(msg);
+            }
+        }
+        if save {
+            match patchouli::save_all(&root, &self.books) {
+                Ok(()) => {
+                    self.dirty = false;
+                    self.status = Some((t.pb_saved.to_string(), false));
+                    action = Some(Action::Saved);
+                }
+                Err(err) => {
+                    self.status = Some((err.to_string(), true));
+                }
+            }
+        }
+        self.load_icons(ctx, &assets, visible_items);
         action
     }
 
@@ -1314,7 +1285,8 @@ mod tests {
     use std::io;
 
     #[test]
-    fn patchouli_modal_creates_book_category_entry_and_saves_in_both_languages() -> io::Result<()> {
+    fn patchouli_screen_creates_book_category_entry_and_saves_in_both_languages() -> io::Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         fs::write(root.join("mmc-pack.json"), br#"{"components":[]}"#)?;
@@ -1333,7 +1305,9 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        let _ = view.show(ctx, t, &project, None, false);
+                        CentralPanel::default().show(ctx, |ui| {
+                            let _ = view.show(ui, t, &project, None, false);
+                        });
                     },
                 );
             }

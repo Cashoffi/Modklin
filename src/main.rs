@@ -17,8 +17,6 @@ mod fabric;
 mod folder_snapshot;
 #[allow(dead_code)]
 mod ftb_quests;
-mod gameplay;
-mod gameplay_view;
 mod home;
 mod item_names;
 mod item_picker;
@@ -29,6 +27,7 @@ mod launch_view;
 mod locale;
 mod loot_export;
 mod loot_rules;
+#[cfg(test)]
 mod loot_table_view;
 mod loot_tables;
 mod maven;
@@ -67,9 +66,11 @@ mod viewer_tooltips;
 mod workspace;
 mod world_rules;
 mod world_rules_view;
+#[cfg(test)]
 mod worldgen;
 mod worldgen_export;
 mod worldgen_rules;
+#[cfg(test)]
 mod worldgen_view;
 
 use std::io;
@@ -135,7 +136,6 @@ struct Modklin {
     project: Option<Project>,
     workspace: workspace::Workspace,
     configs: config_editor::ConfigEditor,
-    gameplay: gameplay_view::GameplayView,
     pending: Option<Pending>,
     next_watch: Instant,
     error: Option<OpenError>,
@@ -154,7 +154,6 @@ enum Page {
     Files,
     Configs,
     Tools,
-    Gameplay,
     Diagnostics,
     Settings,
 }
@@ -163,7 +162,7 @@ impl Page {
     fn is_workspace(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Configs | Self::Tools | Self::Gameplay | Self::Diagnostics
+            Self::Files | Self::Configs | Self::Tools | Self::Diagnostics
         )
     }
 }
@@ -208,7 +207,6 @@ impl Modklin {
             project: None,
             workspace: workspace::Workspace::default(),
             configs: config_editor::ConfigEditor::default(),
-            gameplay: gameplay_view::GameplayView::default(),
             pending: None,
             next_watch: Instant::now(),
             error: None,
@@ -303,11 +301,9 @@ impl Modklin {
                 if changed_project {
                     self.workspace = workspace::Workspace::default();
                     self.configs = config_editor::ConfigEditor::default();
-                    self.gameplay = gameplay_view::GameplayView::default();
                 } else {
                     self.workspace.refresh(&project, !watch);
-                    self.gameplay.invalidate();
-                    self.configs.invalidate_dialogs();
+                    self.configs.invalidate_screens();
                 }
                 if changed_project || !watch {
                     self.configs.load_dump(project.source.clone());
@@ -761,45 +757,7 @@ impl Modklin {
                 ui.add_space(20.0);
                 design::group(ui, text.navigation);
                 design::navigation(ui, &mut self.page, Page::Projects, text.projects);
-                if let Some(project) = &self.project {
-                    ui.add_space(14.0);
-                    design::group(ui, text.current_project);
-                    ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&project.name).strong())
-                                .truncate(),
-                        )
-                        .on_hover_text(project.source.display().to_string());
-                    });
-                    ui.add_space(5.0);
-                    design::navigation(ui, &mut self.page, Page::Files, text.files);
-                    design::navigation(ui, &mut self.page, Page::Configs, text.configs);
-                    design::navigation(ui, &mut self.page, Page::Tools, text.recipe_tools);
-                    design::navigation(ui, &mut self.page, Page::Gameplay, text.gameplay);
-                    let issues = project
-                        .diagnostics
-                        .as_ref()
-                        .map_or(0, |report| report.count());
-                    let diagnostics = if issues > 0 {
-                        format!("{} · {issues}", text.diagnostics)
-                    } else {
-                        text.diagnostics.to_owned()
-                    };
-                    design::navigation(ui, &mut self.page, Page::Diagnostics, &diagnostics);
-                } else {
-                    ui.add_space(6.0);
-                    design::navigation_locked(ui, Page::Files, text.files, text.nav_no_pack);
-                    design::navigation_locked(ui, Page::Configs, text.configs, text.nav_no_pack);
-                    design::navigation_locked(ui, Page::Tools, text.recipe_tools, text.nav_no_pack);
-                    design::navigation_locked(ui, Page::Gameplay, text.gameplay, text.nav_no_pack);
-                    design::navigation_locked(
-                        ui,
-                        Page::Diagnostics,
-                        text.diagnostics,
-                        text.nav_no_pack,
-                    );
-                }
+                project_navigation(ui, &mut self.page, text, self.project.as_ref());
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     design::navigation(ui, &mut self.page, Page::Settings, text.settings);
                 });
@@ -902,27 +860,6 @@ impl eframe::App for Modklin {
                             self.configs.show_tools(ui, text, project);
                         }
                     }
-                    Page::Gameplay => {
-                        if let Some(project) = &self.project
-                            && let Some(action) = self.gameplay.show(
-                                ui,
-                                text,
-                                project,
-                                self.configs.registry(),
-                                self.configs.busy(),
-                            )
-                        {
-                            match action {
-                                gameplay_view::Action::OpenConfig(path) => {
-                                    self.configs.open_file(context, project, path);
-                                    self.page = Page::Configs;
-                                }
-                                gameplay_view::Action::EnsureRegistry => {
-                                    self.configs.ensure_registry(context, project);
-                                }
-                            }
-                        }
-                    }
                     Page::Files | Page::Diagnostics => {
                         if let Some(project) = &self.project
                             && let Some(edit) = self.workspace.show(
@@ -947,5 +884,42 @@ impl eframe::App for Modklin {
                 }
             });
         self.watch_folder(context);
+    }
+}
+
+fn project_navigation(
+    ui: &mut egui::Ui,
+    page: &mut Page,
+    text: &Text,
+    project: Option<&project::Project>,
+) {
+    if let Some(project) = project {
+        ui.add_space(14.0);
+        design::group(ui, text.current_project);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(egui::RichText::new(&project.name).strong()).truncate())
+                .on_hover_text(project.source.display().to_string());
+        });
+        ui.add_space(5.0);
+        design::navigation(ui, page, Page::Files, text.files);
+        design::navigation(ui, page, Page::Configs, text.configs);
+        design::navigation(ui, page, Page::Tools, text.recipe_tools);
+        let issues = project
+            .diagnostics
+            .as_ref()
+            .map_or(0, |report| report.count());
+        let diagnostics = if issues > 0 {
+            format!("{} · {issues}", text.diagnostics)
+        } else {
+            text.diagnostics.to_owned()
+        };
+        design::navigation(ui, page, Page::Diagnostics, &diagnostics);
+    } else {
+        ui.add_space(6.0);
+        design::navigation_locked(ui, Page::Files, text.files, text.nav_no_pack);
+        design::navigation_locked(ui, Page::Configs, text.configs, text.nav_no_pack);
+        design::navigation_locked(ui, Page::Tools, text.recipe_tools, text.nav_no_pack);
+        design::navigation_locked(ui, Page::Diagnostics, text.diagnostics, text.nav_no_pack);
     }
 }
