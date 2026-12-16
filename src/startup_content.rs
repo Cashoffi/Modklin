@@ -41,9 +41,262 @@ impl ItemKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Content {
+    pub item_modifications: Vec<ItemModifyRule>,
+    pub block_modifications: Vec<BlockModifyRule>,
     pub items: Vec<CustomItemDef>,
     pub blocks: Vec<CustomBlockDef>,
     pub tab: CustomCreativeTabDef,
+}
+
+pub const MODIFY: &str = "kubejs/startup_scripts/modklin-modify.js";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemRarity {
+    Common,
+    Uncommon,
+    Rare,
+    Epic,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemFoodModify {
+    pub nutrition: u32,
+    pub saturation: f32,
+    pub always_edible: bool,
+    pub fast_to_eat: bool,
+    pub make_consumable_26: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemModifyRule {
+    pub enabled: bool,
+    pub note: String,
+    pub targets: Vec<String>,
+    pub max_stack_size: Option<u32>,
+    pub max_damage: Option<u32>,
+    pub make_damageable: bool,
+    pub burn_time: Option<u32>,
+    pub rarity: Option<ItemRarity>,
+    pub fire_resistant: Option<bool>,
+    pub attack_damage: Option<f64>,
+    pub attack_speed: Option<f64>,
+    pub dig_speed: Option<f32>,
+    pub food: Option<ItemFoodModify>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BlockModifyRule {
+    pub enabled: bool,
+    pub note: String,
+    pub targets: Vec<String>,
+    pub destroy_speed: Option<f32>,
+    pub explosion_resistance: Option<f32>,
+    pub light_emission: Option<u8>,
+    pub requires_tool: Option<bool>,
+    pub has_collision: Option<bool>,
+    pub friction: Option<f32>,
+    pub speed_factor: Option<f32>,
+    pub jump_factor: Option<f32>,
+}
+
+fn targets_ok(list: &[String], blocks: bool) -> bool {
+    !list.is_empty()
+        && list.iter().all(|id| {
+            resource(id)
+                || !blocks
+                    && id
+                        .strip_prefix('@')
+                        .is_some_and(|ns| valid(ns) && !ns.contains('/'))
+        })
+}
+fn js_targets(ids: &[String]) -> String {
+    if let [id] = ids {
+        format!("'{id}'")
+    } else {
+        array(ids)
+    }
+}
+fn setter(js: &mut String, obj: &str, method: &str, value: Option<impl std::fmt::Display>) {
+    if let Some(v) = value {
+        *js += &format!("      {obj}.set{method}({v});\n");
+    }
+}
+impl Content {
+    pub fn validate_modifications(&self) -> io::Result<()> {
+        for (idx, r) in self
+            .item_modifications
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.enabled)
+        {
+            check(
+                targets_ok(&r.targets, false),
+                &format!("Item #{} · namespace:id / @namespace", idx + 1),
+            )?;
+            check(
+                stack(r.max_stack_size)
+                    && r.max_damage != Some(0)
+                    && r.burn_time != Some(0)
+                    && !(r.max_damage.is_some() && r.max_stack_size.unwrap_or(1) > 1),
+                &format!(
+                    "Item #{} · max_stack_size / max_damage / burn_time",
+                    idx + 1
+                ),
+            )?;
+            check(
+                r.attack_damage.is_none_or(f64::is_finite)
+                    && r.attack_speed.is_none_or(f64::is_finite)
+                    && r.dig_speed.is_none_or(|v| v.is_finite() && v >= 0.)
+                    && r.food
+                        .as_ref()
+                        .is_none_or(|f| f.saturation.is_finite() && f.saturation >= 0.),
+                "attack / dig_speed / saturation",
+            )?;
+        }
+        for (idx, r) in self
+            .block_modifications
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.enabled)
+        {
+            check(
+                targets_ok(&r.targets, true),
+                &format!("Block #{} · namespace:id", idx + 1),
+            )?;
+            check(
+                r.light_emission.is_none_or(|v| v <= 15),
+                "light_emission (0..15)",
+            )?;
+            check(
+                [
+                    r.destroy_speed,
+                    r.explosion_resistance,
+                    r.friction,
+                    r.speed_factor,
+                    r.jump_factor,
+                ]
+                .into_iter()
+                .flatten()
+                .all(f32::is_finite),
+                "Block · f32",
+            )?;
+        }
+        Ok(())
+    }
+    pub fn generate_modify(&self, p: VersionProfile) -> io::Result<String> {
+        self.validate_modifications()?;
+        let old = p.kube == Some(6);
+        let modern = p.version >= McVersion(26, 1, 0);
+        let mut js = String::new();
+        if self.item_modifications.iter().any(|r| r.enabled) {
+            js += "  ItemEvents.modification(event => {\n";
+            for r in self.item_modifications.iter().filter(|r| r.enabled) {
+                js += &format!("    event.modify({}, item => {{\n", js_targets(&r.targets));
+                let damageable = !old && r.make_damageable && r.max_damage.is_some();
+                let mut set = |method: &str, v: Option<u32>| setter(&mut js, "item", method, v);
+                set(
+                    "MaxStackSize",
+                    if damageable {
+                        Some(1)
+                    } else {
+                        r.max_stack_size
+                    },
+                );
+                set("MaxDamage", r.max_damage);
+                if damageable {
+                    set("Damage", Some(0));
+                }
+                set("BurnTime", r.burn_time);
+                setter(
+                    &mut js,
+                    "item",
+                    "Rarity",
+                    r.rarity.map(|v| format!("'{v:?}'").to_lowercase()),
+                );
+                setter(&mut js, "item", "AttackDamage", r.attack_damage);
+                setter(&mut js, "item", "AttackSpeed", r.attack_speed);
+                if let Some(on) = r.fire_resistant {
+                    js += match (old, modern, on) {
+                        (true, _, true) => "      item.setFireResistant(true);\n",
+                        (true, _, false) => "      item.setFireResistant(false);\n",
+                        (_, true, true) => {
+                            "      item.set('minecraft:damage_resistant', { types: '#minecraft:is_fire' });\n"
+                        }
+                        (_, true, false) => "      item.clearDamageResistance();\n",
+                        (_, _, true) => "      item.setFireResistant();\n",
+                        (_, _, false) => "      item.remove('minecraft:fire_resistant');\n",
+                    };
+                }
+                if let Some(v) = r.dig_speed {
+                    if old {
+                        setter(&mut js, "item", "DigSpeed", Some(v));
+                    } else if modern {
+                        js += "      // Skipped dig speed: 26.1.2 requires the minecraft:tool component.\n";
+                    } else {
+                        js += &format!("      item.setTier(t => t.setSpeed({v}));\n");
+                    }
+                }
+                if let Some(f) = &r.food {
+                    let (n, s) = (f.nutrition, f.saturation);
+                    if modern {
+                        js += &format!("      item.setFood({n}, {s});\n");
+                        if f.make_consumable_26 {
+                            let seconds = if f.fast_to_eat { "0.8" } else { "1.6" };
+                            js += &format!(
+                                "      item.set('minecraft:consumable', {{ consume_seconds: {seconds}, animation: 'eat' }});\n"
+                            );
+                        }
+                    } else {
+                        let (method, nutrition) = if old {
+                            ("setFoodProperties", "hunger")
+                        } else {
+                            ("modifyFood", "nutrition")
+                        };
+                        js += &format!(
+                            "      item.{method}(food => food.{nutrition}({n}).saturation({s})"
+                        );
+                        if f.always_edible {
+                            js += ".alwaysEdible()";
+                        }
+                        if f.fast_to_eat {
+                            js += ".fastToEat()";
+                        }
+                        js += ");\n";
+                    }
+                }
+                js += "    });\n";
+            }
+            js += "  });\n";
+        }
+        if self.block_modifications.iter().any(|r| r.enabled) {
+            js += "  BlockEvents.modification(event => {\n";
+            for r in self.block_modifications.iter().filter(|r| r.enabled) {
+                js += &format!("    event.modify({}, block => {{\n", js_targets(&r.targets));
+                setter(&mut js, "block", "DestroySpeed", r.destroy_speed);
+                setter(
+                    &mut js,
+                    "block",
+                    "ExplosionResistance",
+                    r.explosion_resistance,
+                );
+                setter(&mut js, "block", "LightEmission", r.light_emission);
+                setter(&mut js, "block", "RequiresTool", r.requires_tool);
+                setter(&mut js, "block", "HasCollision", r.has_collision);
+                setter(&mut js, "block", "Friction", r.friction);
+                setter(&mut js, "block", "SpeedFactor", r.speed_factor);
+                setter(&mut js, "block", "JumpFactor", r.jump_factor);
+                js += "    });\n";
+            }
+            js += "  });\n";
+        }
+        if js.is_empty() {
+            Ok(js)
+        } else {
+            Ok(format!("(() => {{\n{js}}})();\n"))
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -197,7 +450,7 @@ fn valid(s: &str) -> bool {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
     })
 }
-fn resource(s: &str) -> bool {
+pub fn resource(s: &str) -> bool {
     s.split_once(':')
         .is_some_and(|(ns, p)| valid(ns) && !ns.contains('/') && valid(p))
 }
@@ -237,6 +490,10 @@ impl Content {
         e
     }
     pub fn validate(&self) -> io::Result<()> {
+        self.validate_new()?;
+        self.validate_modifications()
+    }
+    pub fn validate_new(&self) -> io::Result<()> {
         let mut ids = BTreeSet::new();
         let mut paths = BTreeSet::new();
         for (id, tab) in self
@@ -311,7 +568,12 @@ impl Content {
         settings: &Settings,
     ) -> io::Result<()> {
         let js = self.generate(profile)?;
+        let modify = self.generate_modify(profile)?;
         let mut changes = vec![];
+        let previous = pack_lang::read(root, MODIFY)?;
+        if !modify.is_empty() || previous.is_some() {
+            changes.push((root.join(MODIFY), modify.into_bytes(), previous));
+        }
         let mut next = self.clone();
         let mut relocate = |slot: &mut Option<String>, target: String| -> io::Result<()> {
             let Some(source) = slot else { return Ok(()) };
@@ -438,7 +700,7 @@ fn create(id: &str, kind: &str) -> String {
 }
 impl Content {
     pub fn generate(&self, p: VersionProfile) -> io::Result<String> {
-        self.validate()?;
+        self.validate_new()?;
         let old = p.kube == Some(6);
         let modern = p.version >= McVersion(26, 1, 0);
         let mut js = String::from("(() => {\n");
@@ -644,6 +906,184 @@ impl Content {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn modifications() -> Content {
+        Content {
+            item_modifications: vec![
+                ItemModifyRule {
+                    enabled: true,
+                    note: "Iron's\nblade".into(),
+                    targets: vec!["minecraft:iron_sword".into(), "demo:blade".into()],
+                    max_damage: Some(300),
+                    make_damageable: true,
+                    burn_time: Some(200),
+                    rarity: Some(ItemRarity::Epic),
+                    fire_resistant: Some(true),
+                    attack_damage: Some(7.),
+                    attack_speed: Some(-2.2),
+                    dig_speed: Some(6.5),
+                    food: Some(ItemFoodModify {
+                        nutrition: 5,
+                        saturation: 0.6,
+                        always_edible: true,
+                        fast_to_eat: true,
+                        make_consumable_26: true,
+                    }),
+                    ..Default::default()
+                },
+                ItemModifyRule {
+                    enabled: true,
+                    targets: vec!["@example".into()],
+                    max_stack_size: Some(32),
+                    fire_resistant: Some(false),
+                    ..Default::default()
+                },
+            ],
+            block_modifications: vec![BlockModifyRule {
+                enabled: true,
+                note: "Light".into(),
+                targets: vec!["minecraft:stone".into()],
+                destroy_speed: Some(3.),
+                explosion_resistance: Some(5.),
+                light_emission: Some(9),
+                requires_tool: Some(true),
+                has_collision: Some(false),
+                friction: Some(0.7),
+                speed_factor: Some(1.2),
+                jump_factor: Some(1.1),
+            }],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn modify_2101() {
+        let js = modifications().generate_modify(Default::default()).unwrap();
+        assert!(js.starts_with("(() => {") && js.ends_with("})();\n") && !js.contains("Iron's"));
+        for s in [
+            "ItemEvents.modification",
+            "event.modify(['minecraft:iron_sword', 'demo:blade'], item",
+            "event.modify('@example', item",
+            "setMaxStackSize(1)",
+            "setMaxDamage(300)",
+            "setDamage(0)",
+            "setMaxStackSize(32)",
+            "setBurnTime(200)",
+            "setRarity('epic')",
+            "setAttackDamage(7)",
+            "setAttackSpeed(-2.2)",
+            "setFireResistant()",
+            "remove('minecraft:fire_resistant')",
+            "modifyFood(food => food.nutrition(5).saturation(0.6).alwaysEdible().fastToEat())",
+            "setTier(t => t.setSpeed(6.5))",
+            "BlockEvents.modification",
+            "event.modify('minecraft:stone', block",
+            "setLightEmission(9)",
+            "setDestroySpeed(3)",
+            "setExplosionResistance(5)",
+            "setRequiresTool(true)",
+            "setHasCollision(false)",
+            "setFriction(0.7)",
+            "setSpeedFactor(1.2)",
+            "setJumpFactor(1.1)",
+        ] {
+            assert!(js.contains(s), "{s}");
+        }
+        assert!(!js.contains("setFireResistant(true)"));
+    }
+    #[test]
+    fn modify_2001() {
+        for loader in ["Forge", "Fabric"] {
+            let js = modifications()
+                .generate_modify(VersionProfile::detect(Some("1.20.1"), Some(loader)))
+                .unwrap();
+            for s in [
+                "setFireResistant(true)",
+                "setFireResistant(false)",
+                "setFoodProperties(food => food.hunger(5)",
+                "setDigSpeed(6.5)",
+                "setLightEmission(9)",
+            ] {
+                assert!(js.contains(s), "{s}");
+            }
+            assert!(!js.contains("setDamage(0)") && !js.contains("setTier("));
+        }
+    }
+    #[test]
+    fn modify_26() {
+        let js = modifications()
+            .generate_modify(VersionProfile::detect(Some("26.1.2"), None))
+            .unwrap();
+        for s in [
+            "set('minecraft:damage_resistant', { types: '#minecraft:is_fire' })",
+            "clearDamageResistance()",
+            "setFood(5, 0.6)",
+            "set('minecraft:consumable', { consume_seconds: 0.8, animation: 'eat' })",
+            "minecraft:tool",
+            "setDamage(0)",
+            "setLightEmission(9)",
+        ] {
+            assert!(js.contains(s), "{s}");
+        }
+        for s in ["setDigSpeed", "setTier(", "setFireResistant", "modifyFood"] {
+            assert!(!js.contains(s));
+        }
+    }
+    #[test]
+    fn modify_validate() {
+        let mut d = modifications();
+        for id in ["#minecraft:logs", "@test", "minecraft:stone'", ""] {
+            d.block_modifications[0].targets = vec![id.into()];
+            assert!(d.validate_modifications().is_err());
+        }
+        d.block_modifications[0].targets = vec!["minecraft:stone".into()];
+        d.block_modifications[0].light_emission = Some(16);
+        assert!(d.validate_modifications().is_err());
+        d.block_modifications.clear();
+        for id in ["#minecraft:logs", "@", "@a/b", "minecraft:"] {
+            d.item_modifications[0].targets = vec![id.into()];
+            assert!(d.validate_modifications().is_err());
+        }
+        d.item_modifications[0].targets.clear();
+        assert!(d.validate_modifications().is_err());
+        d.item_modifications[0].enabled = false;
+        d.item_modifications[1].burn_time = Some(0);
+        assert!(d.validate_modifications().is_err());
+    }
+    #[test]
+    fn modify_storage() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        crate::loot_rules::write_file(
+            &root.join(CONFIG),
+            br#"{"items":[{"id":"test"}],"blocks":[]}"#,
+        )?;
+        let mut d = Content::load(root)?;
+        assert_eq!(d.items[0].id, "test");
+        assert!(d.item_modifications.is_empty() && d.block_modifications.is_empty());
+        let profile = VersionProfile::default();
+        let settings = Settings::default();
+        d.save(root, profile, &settings)?;
+        assert!(!root.join(MODIFY).exists());
+        let rules = modifications();
+        d.item_modifications = rules.item_modifications;
+        d.block_modifications = rules.block_modifications;
+        d.save(root, profile, &settings)?;
+        assert_eq!(d, Content::load(root)?);
+        assert_eq!(
+            std::fs::read_to_string(root.join(MODIFY))?,
+            d.generate_modify(profile)?
+        );
+        for rule in &mut d.item_modifications {
+            rule.enabled = false;
+        }
+        d.block_modifications.clear();
+        d.save(root, profile, &settings)?;
+        assert!(!root.join(MODIFY).exists());
+        assert!(std::fs::read_to_string(root.join(SCRIPT))?.contains("modklin:test"));
+        assert_eq!(d, Content::load(root)?);
+        Ok(())
+    }
+
     fn sample() -> Content {
         let mut name = LocalizedText::default();
         name.set("ru_ru", "Медь".into());
@@ -690,6 +1130,7 @@ mod tests {
                 title: name,
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
     #[test]

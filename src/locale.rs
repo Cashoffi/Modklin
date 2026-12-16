@@ -33,6 +33,43 @@ impl Text {
     pub fn startup(&self) -> StartupText {
         let pick = |ru, en| if self.russian { ru } else { en };
         StartupText {
+            edit_items: pick("Правка предметов", "Modify items"),
+            edit_blocks: pick("Правка блоков", "Modify blocks"),
+            targets: pick("Цели", "Targets"),
+            note: pick("Заметка", "Note"),
+            item_hint: pick(
+                "Укажите ID предмета или @namespace. Теги датапака ещё не загружены в startup_scripts.",
+                "Use an item ID or @namespace. Datapack tags are unavailable during startup_scripts.",
+            ),
+            block_hint: pick(
+                "Укажите ID блока. @mod не поддерживается, теги датапака ещё не загружены в startup_scripts.",
+                "Use a block ID. @mod is unsupported and datapack tags are unavailable during startup_scripts.",
+            ),
+            damageable: pick("Сделать изнашиваемым", "Make damageable"),
+            attack: pick("Урон атаки", "Attack damage"),
+            attack_speed: pick("Скорость атаки", "Attack speed"),
+            attack_hint: pick(
+                "Урон прибавляется к базе 1. Скорость прибавляется к базе 4, например −2.2 даёт 1.8 атаки/с.",
+                "Damage adds to base 1. Speed adds to base 4, e.g. −2.2 gives 1.8 attacks/s.",
+            ),
+            tool_warning: pick(
+                "В 26.1.2 скорость добычи пропущена. Нужен компонент minecraft:tool.",
+                "Dig speed skipped in 26.1.2. The minecraft:tool component is required.",
+            ),
+            consumable: pick(
+                "Добавить minecraft:consumable для несъедобного предмета",
+                "Add minecraft:consumable for a non-food item",
+            ),
+            has_collision: pick("Коллизия", "Collision"),
+            friction: pick("Трение", "Friction"),
+            movement: pick("Множитель скорости", "Speed factor"),
+            jump: pick("Множитель прыжка", "Jump factor"),
+            empty_script: pick(
+                "Нет активных правил. При сохранении файл будет удалён.",
+                "No active rules. Saving will remove the file.",
+            ),
+            on: pick("Да", "Yes"),
+            off: pick("Нет", "No"),
             itemkind: if self.russian {
                 &[
                     "Обычный",
@@ -148,6 +185,25 @@ impl Text {
     }
 }
 pub struct StartupText {
+    pub edit_items: &'static str,
+    pub edit_blocks: &'static str,
+    pub targets: &'static str,
+    pub note: &'static str,
+    pub item_hint: &'static str,
+    pub block_hint: &'static str,
+    pub damageable: &'static str,
+    pub attack: &'static str,
+    pub attack_hint: &'static str,
+    pub attack_speed: &'static str,
+    pub tool_warning: &'static str,
+    pub consumable: &'static str,
+    pub has_collision: &'static str,
+    pub friction: &'static str,
+    pub movement: &'static str,
+    pub jump: &'static str,
+    pub empty_script: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
     pub itemkind: &'static [&'static str],
     pub rarities: &'static [&'static str],
     pub blockkind: &'static [&'static str],

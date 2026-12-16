@@ -1,6 +1,7 @@
+use super::{ItemPickerWidget, ProjectFile, RecipeView, Registry, ResourceKind, Source};
 use crate::{
     locale::{StartupText, Text},
-    mc_version_profile::VersionProfile,
+    mc_version_profile::{McVersion, VersionProfile},
     pack_lang::{self, Panel},
     startup_content::*,
 };
@@ -18,6 +19,8 @@ pub struct View {
     saved: Content,
     lang: Panel,
     page: usize,
+    modify_preview: bool,
+    rule_selection: [usize; 2],
     selected: [usize; 2],
     images: Images,
     error: String,
@@ -356,16 +359,271 @@ fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, v: &mut T, list: &[T], 
         });
 }
 
+fn switch(ui: &mut Ui, l: &StartupText, label: &str, value: &mut Option<bool>) {
+    ui.horizontal(|ui| {
+        let mut active = value.is_some();
+        if ui.checkbox(&mut active, label).changed() {
+            *value = active.then_some(true);
+        }
+        if let Some(v) = value {
+            ui.selectable_value(v, true, l.on);
+            ui.selectable_value(v, false, l.off);
+        }
+    });
+}
+
+fn item_properties(ui: &mut Ui, l: &StartupText, r: &mut ItemModifyRule, p: VersionProfile) {
+    optional(ui, l.stack, &mut r.max_stack_size, 64, 1..=99);
+    optional(ui, l.damage, &mut r.max_damage, 250, 1..=i32::MAX as u32);
+    let modern = p.version >= McVersion(26, 1, 0);
+    if r.max_damage.is_some() && p.kube != Some(6) {
+        ui.checkbox(&mut r.make_damageable, l.damageable);
+    }
+    optional(ui, l.burn, &mut r.burn_time, 200, 1..=i32::MAX as u32);
+    ui.horizontal(|ui| {
+        let mut on = r.rarity.is_some();
+        if ui.checkbox(&mut on, l.rarity).changed() {
+            r.rarity = on.then_some(ItemRarity::Common);
+        }
+        if let Some(v) = &mut r.rarity {
+            choice(
+                ui,
+                "",
+                v,
+                &[
+                    ItemRarity::Common,
+                    ItemRarity::Uncommon,
+                    ItemRarity::Rare,
+                    ItemRarity::Epic,
+                ],
+                l.rarities,
+            );
+        }
+    });
+    switch(ui, l, l.fire, &mut r.fire_resistant);
+    optional(ui, l.attack, &mut r.attack_damage, 6., -10000.0..=10000.);
+    optional(
+        ui,
+        l.attack_speed,
+        &mut r.attack_speed,
+        -2.2,
+        -10000.0..=10000.,
+    );
+    ui.weak(l.attack_hint);
+    optional(ui, l.mining, &mut r.dig_speed, 6., 0.0..=10000.);
+    if modern && r.dig_speed.is_some() {
+        ui.colored_label(Color32::GOLD, l.tool_warning);
+    }
+    let mut food = r.food.is_some();
+    if ui.checkbox(&mut food, l.food).changed() {
+        r.food = food.then(ItemFoodModify::default);
+    }
+    if let Some(f) = &mut r.food {
+        num(ui, l.nutrition, &mut f.nutrition);
+        num(ui, l.saturation, &mut f.saturation);
+        if modern {
+            ui.checkbox(&mut f.make_consumable_26, l.consumable);
+        } else {
+            ui.checkbox(&mut f.always_edible, l.always);
+        }
+        if !modern || f.make_consumable_26 {
+            ui.checkbox(&mut f.fast_to_eat, l.fast);
+        }
+    }
+}
+
+fn block_properties(ui: &mut Ui, l: &StartupText, r: &mut BlockModifyRule) {
+    optional(ui, l.hard, &mut r.destroy_speed, 1.5, -1.0..=1e9);
+    optional(ui, l.resist, &mut r.explosion_resistance, 6., 0.0..=1e9);
+    optional(ui, l.light, &mut r.light_emission, 9, 0..=15);
+    switch(ui, l, l.requires, &mut r.requires_tool);
+    switch(ui, l, l.has_collision, &mut r.has_collision);
+    optional(ui, l.friction, &mut r.friction, 0.6, 0.0..=10000.);
+    optional(ui, l.movement, &mut r.speed_factor, 1., 0.0..=10000.);
+    optional(ui, l.jump, &mut r.jump_factor, 1., 0.0..=10000.);
+}
+
+struct RuleEditor<'a> {
+    view: &'a mut RecipeView,
+    assets: &'a Source,
+    files: &'a [ProjectFile],
+    registry: Option<&'a Registry>,
+    t: &'a Text,
+    l: &'a StartupText,
+    blocks: bool,
+    selected: &'a mut usize,
+}
+impl RuleEditor<'_> {
+    fn show<R: Default>(
+        &mut self,
+        ui: &mut Ui,
+        rules: &mut Vec<R>,
+        fields: impl Fn(&mut R) -> (&mut bool, &mut String, &mut Vec<String>),
+        properties: impl Fn(&mut Ui, &mut R),
+    ) {
+        let l = self.l;
+        let mut icons = vec![];
+        self.view.poll(ui.ctx());
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(236.);
+                ui.horizontal(|ui| {
+                    if ui.button(l.add).clicked() {
+                        let mut rule = R::default();
+                        *fields(&mut rule).0 = true;
+                        *self.selected = rules.len();
+                        rules.push(rule);
+                    }
+                    if ui
+                        .add_enabled(*self.selected < rules.len(), Button::new(l.remove))
+                        .clicked()
+                    {
+                        rules.remove(*self.selected);
+                        *self.selected = self.selected.saturating_sub(1);
+                    }
+                });
+                ScrollArea::vertical().id_salt("rules").show(ui, |ui| {
+                    for (idx, rule) in rules.iter_mut().enumerate() {
+                        let (enabled, note, targets) = fields(rule);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(enabled, "");
+                            let id = targets.first().map(String::as_str).unwrap_or("");
+                            if let Some(Some(handle)) = self.view.textures.get(id) {
+                                ui.image((handle.id(), Vec2::splat(26.)));
+                            } else {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
+                                if ui.is_rect_visible(rect)
+                                    && self.registry.is_some()
+                                    && resource(id)
+                                    && !self.view.textures.contains_key(id)
+                                {
+                                    icons.push((id.to_owned(), String::new()));
+                                }
+                            }
+                            let label = if !note.is_empty() {
+                                note.clone()
+                            } else if !id.is_empty() {
+                                id.to_owned()
+                            } else {
+                                format!("{} {}", l.targets, idx + 1)
+                            };
+                            if ui
+                                .add(Button::selectable(*self.selected == idx, label).truncate())
+                                .clicked()
+                            {
+                                *self.selected = idx;
+                            }
+                        });
+                    }
+                });
+            });
+            ui.separator();
+            let Some(rule) = rules.get_mut(*self.selected) else {
+                return;
+            };
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt(("properties", *self.selected))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let (_, note, targets) = fields(rule);
+                        field(ui, l.note, note);
+                        ui.strong(l.targets);
+                        ui.weak(if self.blocks {
+                            l.block_hint
+                        } else {
+                            l.item_hint
+                        });
+                        targets.retain_mut(|id| {
+                            ui.horizontal(|ui| {
+                                ui.text_edit_singleline(id);
+                                !ui.button(l.remove).clicked()
+                            })
+                            .inner
+                        });
+                        if ui.button(l.add).clicked() {
+                            targets.push(String::new());
+                        }
+                        if let Some(registry) = self.registry {
+                            let selected = targets.last().cloned();
+                            let result = ItemPickerWidget {
+                                id: if self.blocks {
+                                    "startup_blocks"
+                                } else {
+                                    "startup_items"
+                                },
+                                registry,
+                                files: self.files,
+                                textures: &self.view.textures,
+                                height: 230.,
+                                tags: false,
+                                enabled: true,
+                                selected: selected.as_deref(),
+                            }
+                            .show(ui, self.t);
+                            if result.page_changed {
+                                self.view.icons = None;
+                            }
+                            if let Some(entry) = result.picked
+                                && !targets.contains(&entry.id)
+                            {
+                                if let Some(blank) = targets.iter_mut().find(|s| s.is_empty()) {
+                                    *blank = entry.id.clone();
+                                } else {
+                                    targets.push(entry.id.clone());
+                                }
+                            }
+                            icons.extend(
+                                result
+                                    .visible
+                                    .iter()
+                                    .map(|e| (e.id.clone(), e.source.to_string())),
+                            );
+                        }
+                        ui.separator();
+                        properties(ui, rule);
+                    });
+            });
+        });
+        if let Some(reg) = self.registry {
+            let mut missing: std::collections::HashMap<_, _> = icons
+                .iter_mut()
+                .filter(|(_, source)| source.is_empty())
+                .map(|(id, source)| (id.as_str(), source))
+                .collect();
+            for e in &reg.entries {
+                if missing.is_empty() {
+                    break;
+                }
+                if matches!(e.kind, ResourceKind::Item | ResourceKind::Block)
+                    && let Some(source) = missing.remove(e.id.as_str())
+                {
+                    *source = e.source.to_string();
+                }
+            }
+        }
+        self.view.load_icons(ui.ctx(), self.assets, icons);
+    }
+}
 impl View {
+    pub fn needs_registry(&self) -> bool {
+        matches!(self.page, 3 | 4)
+    }
     pub fn show(
         &mut self,
         ui: &mut Ui,
         t: &Text,
-        root: &Path,
-        p: VersionProfile,
+        view: &mut RecipeView,
+        assets: &Source,
+        registry: Option<&Registry>,
+        files: &[ProjectFile],
         writable: bool,
     ) -> bool {
-        if self.root != root {
+        let root = &assets.game;
+        let p = view.profile;
+        if self.root != *root {
             *self = Self {
                 root: root.into(),
                 open: true,
@@ -414,7 +672,10 @@ impl View {
             return back;
         };
         ui.horizontal_wrapped(|ui| {
-            for (idx, name) in [l.items, l.blocks, l.tab, l.js].into_iter().enumerate() {
+            for (idx, name) in [l.items, l.blocks, l.tab, l.edit_items, l.edit_blocks, l.js]
+                .into_iter()
+                .enumerate()
+            {
                 ui.selectable_value(&mut self.page, idx, name);
             }
             if ui
@@ -442,8 +703,49 @@ impl View {
         }
         ui.separator();
         ui.push_id(self.page, |ui| {
-            if self.page == 3 {
-                ScrollArea::both().show(ui, |ui| match self.data.generate(p) {
+            if self.page == 3 || self.page == 4 {
+                let blocks = self.page == 4;
+                let mut editor = RuleEditor {
+                    view,
+                    assets,
+                    registry,
+                    files,
+                    t,
+                    l: &l,
+                    blocks,
+                    selected: &mut self.rule_selection[usize::from(blocks)],
+                };
+                if blocks {
+                    editor.show(
+                        ui,
+                        &mut self.data.block_modifications,
+                        |r| (&mut r.enabled, &mut r.note, &mut r.targets),
+                        |ui, r| block_properties(ui, &l, r),
+                    );
+                } else {
+                    editor.show(
+                        ui,
+                        &mut self.data.item_modifications,
+                        |r| (&mut r.enabled, &mut r.note, &mut r.targets),
+                        |ui, r| item_properties(ui, &l, r, p),
+                    );
+                }
+                return;
+            }
+            if self.page == 5 {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.modify_preview, false, "modklin-content.js");
+                    ui.selectable_value(&mut self.modify_preview, true, "modklin-modify.js");
+                });
+                let script = if self.modify_preview {
+                    self.data.generate_modify(p)
+                } else {
+                    self.data.generate(p)
+                };
+                ScrollArea::both().show(ui, |ui| match script {
+                    Ok(js) if js.is_empty() => {
+                        ui.weak(l.empty_script);
+                    }
                     Ok(js) => {
                         ui.add(
                             Label::new(RichText::new(js).monospace())
@@ -560,7 +862,7 @@ impl View {
                                         root,
                                         images: &mut self.images,
                                         l: &l,
-                                        can_import: writable && d.validate().is_ok(),
+                                        can_import: writable && d.validate_new().is_ok(),
                                         error: &mut self.error,
                                     };
                                     if block {
@@ -582,12 +884,46 @@ fn startup_layout() {
     let dir = tempfile::tempdir().unwrap();
     for lang in [Language::Russian, Language::English] {
         for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
-            for page in 0..4 {
+            for page in 0..7 {
+                let assets = Source {
+                    game: dir.path().into(),
+                    client: None,
+                    asset_sources: Default::default(),
+                };
+                let mut recipe = RecipeView::default();
+                let mut registry = Registry::default();
+                for (id, kind) in [
+                    ("minecraft:stone", ResourceKind::Block),
+                    ("minecraft:iron_sword", ResourceKind::Item),
+                ] {
+                    registry.entries.push(crate::registry::Entry {
+                        id: id.into(),
+                        kind,
+                        source: "minecraft".into(),
+                        tag_registry: None,
+                        names: Default::default(),
+                    });
+                    recipe.textures.insert(id.into(), None);
+                }
+                registry.picker_order = std::array::from_fn(|_| vec![0, 1]);
                 let mut view = View {
                     root: dir.path().into(),
-                    page,
+                    page: page.min(5),
+                    modify_preview: page == 6,
                     ..Default::default()
                 };
+                view.data.item_modifications.push(ItemModifyRule {
+                    enabled: true,
+                    targets: vec!["@minecraft".into()],
+                    food: Some(Default::default()),
+                    ..Default::default()
+                });
+                view.data.block_modifications.push(BlockModifyRule {
+                    enabled: true,
+                    targets: vec!["minecraft:stone".into()],
+                    light_emission: Some(9),
+                    ..Default::default()
+                });
                 view.data.items.push(CustomItemDef {
                     id: "copper".into(),
                     ..Default::default()
@@ -598,8 +934,8 @@ fn startup_layout() {
                     ..Default::default()
                 });
                 let ctx = Context::default();
-                for _ in 0..2 {
-                    let _ = ctx.run(
+                for frame in 0..2 {
+                    let output = ctx.run(
                         RawInput {
                             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
                             ..Default::default()
@@ -608,7 +944,15 @@ fn startup_layout() {
                             SidePanel::left("nav").exact_width(206.).show(ctx, |_| {});
                             CentralPanel::default().show(ctx, |ui| {
                                 let bounds = ui.available_rect_before_wrap();
-                                view.show(ui, lang.text(), dir.path(), Default::default(), true);
+                                view.show(
+                                    ui,
+                                    lang.text(),
+                                    &mut recipe,
+                                    &assets,
+                                    Some(&registry),
+                                    &[],
+                                    true,
+                                );
                                 assert!(
                                     bounds.expand(1.).contains_rect(ui.min_rect()),
                                     "{page}: {bounds:?} {:?}",
@@ -618,6 +962,9 @@ fn startup_layout() {
                             });
                         },
                     );
+                    if page == 6 && frame == 1 {
+                        assert!(output.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains("setLightEmission(9)"))));
+                    }
                 }
             }
         }

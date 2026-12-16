@@ -60,7 +60,6 @@ mod snbt;
 mod starter_kit;
 mod starter_kit_view;
 mod startup_content;
-mod startup_content_view;
 mod station_layouts;
 mod tags;
 mod tooltip_view;

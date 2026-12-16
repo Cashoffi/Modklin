@@ -78,7 +78,10 @@ impl<'a> ItemPickerWidget<'a> {
     ) -> Selection<'a> {
         let state_id = ui.make_persistent_id(self.id);
         let favorites_id = Id::new("recipe_item_favorites");
-        let blocks = matches!(self.id, "worldgen_blocks" | "stage_blocks");
+        let blocks = matches!(
+            self.id,
+            "worldgen_blocks" | "stage_blocks" | "startup_blocks"
+        );
         let mut state = ui.data_mut(|data| {
             data.get_temp::<PickerState>(state_id)
                 .unwrap_or_else(|| PickerState {

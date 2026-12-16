@@ -211,7 +211,7 @@ pub struct ConfigEditor {
     pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
     pub stages: recipe_view::astages_view::StageView,
     unifier: recipe_view::unifier_view::UnifierView,
-    startup: crate::startup_content_view::View,
+    startup: recipe_view::startup_content_view::View,
     viewer: recipe_view::viewer_tooltips_view::ViewerView,
     pub quests: recipe_view::ftb_quests_view::QuestView,
     recipe_visible: bool,
@@ -1032,20 +1032,11 @@ impl ConfigEditor {
                 *ui.visuals_mut() = crate::design::visuals(false);
                 crate::design::surface(ui);
             }
-            if self.startup.open {
-                let profile = crate::mc_version_profile::VersionProfile::detect(
-                    project.minecraft.as_deref(),
-                    project.loader.as_deref(),
-                );
-                if self
-                    .startup
-                    .show(ui, t, root, profile, writable && !self.busy())
-                {
-                    self.startup.open = false;
-                }
-                return;
-            }
-            if self.registry.index.is_none() && !self.busy() && !self.recipe_registry_requested {
+            if (!self.startup.open || self.startup.needs_registry())
+                && self.registry.index.is_none()
+                && !self.busy()
+                && !self.recipe_registry_requested
+            {
                 self.recipe_registry_requested = true;
                 self.build_registry(ui.ctx(), project, root);
             }
@@ -1081,6 +1072,21 @@ impl ConfigEditor {
                 writable,
                 busy,
             };
+            if self.startup.open {
+                if self.startup.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    &assets,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    writable && !busy,
+                ) {
+                    self.startup.open = false;
+                    self.recipe_registry_requested = false;
+                }
+                return;
+            }
             if self.viewer.open {
                 if self.viewer.show(
                     ui,

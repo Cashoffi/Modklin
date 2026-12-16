@@ -28,6 +28,8 @@ mod browser;
 pub mod ftb_quests_view;
 #[path = "loot_rules_view.rs"]
 pub mod loot_rules_view;
+#[path = "startup_content_view.rs"]
+pub mod startup_content_view;
 #[path = "tag_view.rs"]
 pub mod tag_view;
 #[path = "unifier_view.rs"]
