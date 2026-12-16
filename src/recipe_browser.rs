@@ -5,6 +5,20 @@ use std::sync::Arc;
 
 type PageKey = (usize, usize);
 
+fn slot_summary(slot: &Slot, display: &crate::recipe_ir::OutputDisplay) -> String {
+    if !slot.fluid() {
+        return display.summary.clone();
+    }
+    let mut volume = format!("{} mB", display.count);
+    if slot.output()
+        && slot.chance != 1.
+        && let Some(chance) = &display.badge
+    {
+        volume.push_str(&format!(" · {chance}"));
+    }
+    volume
+}
+
 // Keep display coordinates separate from the slot order and JSON patch targets.
 fn card_positions(slots: &[Slot], width: i32) -> Vec<(i32, i32)> {
     let mut placed: Vec<(i32, i32)> = Vec::with_capacity(slots.len());
@@ -1445,7 +1459,7 @@ impl RecipeView {
                                 }
                                 let display =
                                     crate::recipe_ir::OutputDisplay::new(s.count, s.chance);
-                                if display.count > 1 || s.chance > 1. {
+                                if !s.fluid() && (display.count > 1 || s.chance > 1.) {
                                     let slot_side = rect.width().min(rect.height());
                                     let count_size = (slot_side * 0.33).clamp(14., 18.5);
                                     let inset = if s.width > 20 || s.height > 20 {
@@ -1462,6 +1476,7 @@ impl RecipeView {
                                     )
                                 }
                                 if s.output()
+                                    && (!s.fluid() || s.chance != 1.)
                                     && let Some(percent) = &display.badge
                                 {
                                     badge(
@@ -1476,7 +1491,7 @@ impl RecipeView {
                                     )
                                 }
                                 resp.on_hover_ui(|ui| {
-                                    ui.strong(format!("{} {}", id, display.summary));
+                                    ui.strong(format!("{} {}", id, slot_summary(s, &display)));
                                     if let Some(e) = registry.and_then(|reg| resource(reg, icon))
                                         && let Some(name) = e.names.display(t.russian)
                                     {
@@ -1748,6 +1763,18 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::fs;
+
+    #[test]
+    fn fluid_tooltips_show_millibuckets() {
+        for count in [100, 1000] {
+            let slot: Slot = serde_json::from_value(serde_json::json!({
+                "kind":"fluid","role":"input","x":0,"y":0,"width":18,"height":18,"count":count
+            }))
+            .unwrap();
+            let display = crate::recipe_ir::OutputDisplay::new(slot.count, slot.chance);
+            assert_eq!(slot_summary(&slot, &display), format!("{count} mB"));
+        }
+    }
 
     fn bridge_catalog(recipes: serde_json::Value, categories: serde_json::Value) -> Dump {
         crate::bridge_v1::Snapshot {

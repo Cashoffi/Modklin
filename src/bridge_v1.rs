@@ -14,6 +14,36 @@ const SECTIONS: [&str; 8] = [
     "icons",
     "categories",
 ];
+// Create Fabric's older JEI slots report visual tank fill. The raw pack
+// retains droplets, including in dumps whose slot counts are already fixed.
+fn create_fluid_counts(raw: &Value, slots: &mut [recipe_dump::Slot]) {
+    for (field, output) in [("ingredients", false), ("results", true)] {
+        let Some(values) = raw[field].as_array() else {
+            continue;
+        };
+        let mut fluids: Vec<_> = slots
+            .iter_mut()
+            .filter(|s| s.fluid() && s.output() == output)
+            .collect();
+        if fluids.is_empty() {
+            continue;
+        }
+        for key in ["fluid", "fluidTag"] {
+            for v in values {
+                let (Some(id), Some(amount)) = (v[key].as_str(), v["amount"].as_u64()) else {
+                    continue;
+                };
+                if let Some(i) = fluids
+                    .iter()
+                    .position(|s| key == "fluidTag" || s.entries.iter().any(|e| e == id))
+                {
+                    fluids.remove(i).count = (amount.saturating_add(40) / 81).max(1);
+                }
+            }
+        }
+    }
+}
+
 pub struct Snapshot {
     pub manifest: Value,
     pub sections: BTreeMap<&'static str, Value>,
@@ -521,6 +551,13 @@ impl Snapshot {
                     notes.push(format!("{id}: slots"));
                 }
             }
+            if self.manifest["loader"]["id"] == "fabric"
+                && self.manifest["mc_version"] == "1.19.2"
+                && ir.recipe_type.starts_with("create:")
+                && row["source"] == "recipe_manager"
+            {
+                create_fluid_counts(&row["raw_json"], &mut r.slots);
+            }
             // Positioned JEI slots may report 100% even for a fractional extra roll.
             for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
                 let matches = |id: &str| slot.entries.iter().any(|e| e == id);
@@ -673,6 +710,38 @@ fn synthetic_furnace_requires_matching_stacks() {
     assert!(furnace_filter(recipe).is_none());
     recipe.slots[0].entries.remove(0);
     assert!(furnace_filter(recipe).is_none());
+}
+
+#[test]
+fn fabric_create_volumes_override_visual_fill() {
+    for (ty, fluid, droplets, visual, mb) in [
+        ("create:mixing", "minecraft:water", 81000, 753, 1000),
+        ("create:compacting", "minecraft:lava", 8100, 78, 100),
+    ] {
+        for (loader, amount, count) in [
+            ("fabric", droplets, visual),
+            ("fabric", droplets, mb),
+            ("forge", mb, mb),
+        ] {
+            let rows = json!([{"id":"create:test","source":"recipe_manager","recipe_type":ty,
+                "raw_json":{"type":ty,"ingredients":[{"item":"a:b"},{"fluid":fluid,"amount":amount}],
+                    "results":[{"item":"a:c"}]},
+                "slots":[{"kind":"fluid","role":"input","x":44,"y":50,"width":18,"height":18,
+                    "entries":[fluid],"count":count}]}]);
+            let dump = Snapshot {
+                manifest: json!({"mods":[],"loader":{"id":loader},"mc_version":"1.19.2"}),
+                sections: [("recipes", rows)].into(),
+            }
+            .dump(Path::new("."))
+            .unwrap();
+            let recipe = &dump.categories[0].recipes[0];
+            assert_eq!(recipe.slots[0].count, mb);
+            assert_eq!(
+                recipe.raw_json.as_ref().unwrap()["ingredients"][1]["amount"],
+                amount
+            );
+        }
+    }
 }
 
 #[test]
