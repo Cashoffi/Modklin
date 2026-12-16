@@ -6,6 +6,12 @@ use std::{
     path::Path,
 };
 const SETTINGS: &str = ".modklin/project.json";
+pub fn loader_label(label: Option<String>, profile: VersionProfile) -> Option<String> {
+    match label {
+        Some(s) if ModLoader::parse(&s) != profile.loader => Some(format!("{:?}", profile.loader)),
+        other => other,
+    }
+}
 fn small(p: &Path) -> io::Result<String> {
     let mut s = String::new();
     fs::File::open(p)?.take(4_194_305).read_to_string(&mut s)?;
@@ -174,13 +180,6 @@ pub fn detect(
             .map(|m| {
                 match m.loader {
                     crate::jar::Loader::Fabric => "Fabric",
-                    _ if mc
-                        .as_deref()
-                        .and_then(parse_version)
-                        .is_some_and(|v| v < McVersion(1, 20, 2)) =>
-                    {
-                        "Forge"
-                    }
                     _ => "NeoForge",
                 }
                 .to_owned()
@@ -214,7 +213,7 @@ pub fn detect(
     });
     (
         mc,
-        loader,
+        loader_label(loader, base),
         VersionProfile::new(base.version, base.loader, Some(choice)),
     )
 }
@@ -239,6 +238,33 @@ pub fn save(game: &Path, mc: &str, p: VersionProfile) -> io::Result<()> {
     drop(file);
     fs::rename(tmp, path)
 }
+#[test]
+fn legacy_neoforge_profile_is_migrated_only_on_save() -> io::Result<()> {
+    let d = tempfile::tempdir()?;
+    let game = d.path();
+    let path = game.join(SETTINGS);
+    fs::create_dir(game.join(".modklin"))?;
+    let saved = r#"{"mc_version":"1.20.1","loader":"NeoForge","script_backend":"CraftTweaker","extra":true}"#;
+    fs::write(&path, saved)?;
+    let (_, label, profile) = detect(game, game, None, None, &[]);
+    assert_eq!(label.as_deref(), Some("Forge"));
+    assert_eq!(profile.loader, ModLoader::Forge);
+    assert_eq!(profile.script_backend, ScriptBackend::CraftTweaker);
+    assert_eq!(small(&path)?, saved);
+    save(game, "1.20.1", profile)?;
+    let json: Value = serde_json::from_str(&small(&path)?)?;
+    assert_eq!(json["loader"], "Forge");
+    assert_eq!(json["extra"], true);
+    let archive_profile = archive(
+        Some("1.20.1"),
+        Some("neoforge-47"),
+        ["kubejs/test.js"].into_iter(),
+    );
+    assert_eq!(archive_profile.loader, ModLoader::Forge);
+    assert_eq!(archive_profile.script_backend, ScriptBackend::KubeJS);
+    Ok(())
+}
+
 #[test]
 fn detect_and_migrate() -> io::Result<()> {
     let d = tempfile::tempdir()?;

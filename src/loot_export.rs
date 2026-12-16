@@ -1002,9 +1002,10 @@ mod tests {
         for v in [
             "1.12.2", "1.16.5", "1.18.2", "1.19.2", "1.20.1", "1.21.1", "26.1.2",
         ] {
-            for l in [Forge, Fabric, NeoForge] {
+            let version = parse_version(v).unwrap();
+            for &l in version.loaders() {
                 for backend in [KubeJS, CraftTweaker, DatapackOnly] {
-                    let p = VersionProfile::new(parse_version(v).unwrap(), l, Some(backend));
+                    let p = VersionProfile::new(version, l, Some(backend));
                     if p.script_backend != backend {
                         continue;
                     }

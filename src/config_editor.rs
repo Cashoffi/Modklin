@@ -1044,20 +1044,19 @@ impl ConfigEditor {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(labels[1]);
                     ui.add(TextEdit::singleline(v).desired_width(80.));
+                    let version = parse_version(v);
+                    let loaders = version.unwrap_or(McVersion(0, 0, 0)).loaders();
+                    if version.is_some() && !loaders.contains(l) {
+                        *l = ModLoader::Forge;
+                    }
                     ui.label(labels[2]);
                     ComboBox::from_id_salt("loader")
                         .selected_text(format!("{l:?}"))
                         .show_ui(ui, |ui| {
-                            for x in [
-                                ModLoader::Forge,
-                                ModLoader::NeoForge,
-                                ModLoader::Fabric,
-                                ModLoader::Unknown,
-                            ] {
+                            for &x in loaders {
                                 ui.selectable_value(l, x, format!("{x:?}"));
                             }
                         });
-                    let version = parse_version(v);
                     let candidate =
                         VersionProfile::new(version.unwrap_or(McVersion(0, 0, 0)), *l, Some(*b));
                     let c = candidate.capabilities;
@@ -1558,6 +1557,12 @@ mod tests {
                 let ctx = Context::default();
                 ctx.style_mut(|s| s.animation_time = 0.);
                 let mut ed = ConfigEditor::default();
+                // Simulate editing the version while NeoForge is still selected.
+                ed.profile_edit = Some((
+                    "1.20.1".into(),
+                    crate::mc_version_profile::ModLoader::NeoForge,
+                    project.profile.script_backend,
+                ));
                 ed.registry.index = Some(Default::default());
                 let frame = |ed: &mut ConfigEditor, p: &mut Project, events| {
                     ctx.run(
@@ -1606,6 +1611,7 @@ mod tests {
                         );
                     }
                 }
+                assert_eq!(project.loader.as_deref(), Some("Forge"));
                 assert_eq!(
                     project.profile.script_backend,
                     crate::mc_version_profile::ScriptBackend::CraftTweaker

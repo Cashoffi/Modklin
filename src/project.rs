@@ -356,7 +356,7 @@ fn open_archive(source: PathBuf) -> io::Result<Project> {
         name,
         source,
         minecraft,
-        loader,
+        loader: crate::project_profile::loader_label(loader, profile),
         files,
         diagnostics: None,
         prism_game: None,

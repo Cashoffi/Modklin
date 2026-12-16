@@ -1,5 +1,17 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct McVersion(pub u32, pub u32, pub u32);
+impl McVersion {
+    pub fn loaders(self) -> &'static [ModLoader] {
+        use ModLoader::*;
+        if self == McVersion(1, 20, 1) {
+            &[Forge, Fabric]
+        } else if self < McVersion(1, 21, 1) {
+            &[Forge, Fabric, Unknown]
+        } else {
+            &[Forge, NeoForge, Fabric, Unknown]
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ModLoader {
     Forge,
@@ -59,6 +71,15 @@ impl VersionProfile {
         use KubeJsDialect as K;
         use ModLoader::*;
         use ScriptBackend::*;
+        // Keep missing metadata unknown, but migrate legacy NeoForge profiles.
+        let loader = if loader == NeoForge
+            && version != McVersion(0, 0, 0)
+            && !version.loaders().contains(&loader)
+        {
+            Forge
+        } else {
+            loader
+        };
         let (kubejs, crafttweaker) = match (version, loader) {
             (McVersion(1, 12, 2), Forge) => (K::None, C::Ct4Legacy),
             (McVersion(1, 16, 5), Forge) => (K::Legacy16, C::Ct7_16),
@@ -259,6 +280,30 @@ impl ModLoader {
         }
     }
 }
+#[test]
+fn profile_loader_choices() {
+    use ModLoader::*;
+    assert_eq!(McVersion(1, 20, 1).loaders(), &[Forge, Fabric]);
+    for version in [
+        McVersion(1, 19, 2),
+        McVersion(1, 20, 1),
+        McVersion(1, 21, 0),
+    ] {
+        assert!(!version.loaders().contains(&NeoForge));
+        assert_eq!(
+            VersionProfile::new(version, NeoForge, None),
+            VersionProfile::new(version, Forge, None)
+        );
+    }
+    for version in [McVersion(1, 21, 1), McVersion(26, 1, 2)] {
+        assert!(version.loaders().contains(&NeoForge));
+        assert_eq!(
+            VersionProfile::new(version, NeoForge, None).loader,
+            NeoForge
+        );
+    }
+}
+
 #[test]
 fn matrix() {
     use ModLoader::*;
