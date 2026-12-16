@@ -348,7 +348,33 @@ pub fn background(game: &Path, name: &str) -> Option<crate::recipe_assets::Icon>
     if !file.ends_with(".png") || file.contains(['/', '\\', ':']) {
         return None;
     }
-    png(&game.join(".modklin/dump/backgrounds").join(file), 4096)
+    let mut icon = png(&game.join(".modklin/dump/backgrounds").join(file), 4096)?;
+    // Some Fabric Bridge captures retain the wheel colors but lose their alpha.
+    // Only recover a fully invisible wheel area on the known 177 x 100 layout.
+    if (file == "create_crushing.png" || file.ends_with("_create_crushing.png"))
+        && icon.width.is_multiple_of(177)
+        && icon.height.is_multiple_of(100)
+        && icon.width / 177 == icon.height / 100
+    {
+        let scale = icon.width / 177;
+        let stride = icon.width * 4;
+        let wheels = &mut icon.rgba[22 * scale * stride..75 * scale * stride];
+        let columns = 40 * scale * 4..138 * scale * 4;
+        if wheels.chunks_exact(stride).all(|row| {
+            row[columns.clone()]
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 0)
+        }) {
+            for row in wheels.chunks_exact_mut(stride) {
+                for pixel in row[columns.clone()].chunks_exact_mut(4) {
+                    if pixel[..3] != [0; 3] {
+                        pixel[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    Some(icon)
 }
 fn png(file: &Path, max: u32) -> Option<crate::recipe_assets::Icon> {
     let bytes = read(file, &mut (8 * 1024 * 1024)).ok()?;
@@ -678,6 +704,36 @@ mod tests {
         crate::recipe_patch::patch_original(raw, a, b, mode, &Tags::new())
     }
     use serde_json::Value;
+    #[test]
+    fn crushing_recovers_only_missing_wheel_alpha() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join(".modklin/dump/backgrounds");
+        fs::create_dir_all(&root)?;
+        for scale in [1, 2] {
+            let mut image = image::RgbaImage::new(177 * scale, 100 * scale);
+            image.put_pixel(66 * scale, 45 * scale, image::Rgba([89, 67, 36, 0]));
+            image.put_pixel(78 * scale, 10 * scale, image::Rgba([245, 245, 245, 255]));
+            for (file, alpha, expected) in [
+                ("15_create_crushing.png", 0, 255),
+                ("15_create_milling.png", 0, 0),
+                ("29_create_crushing.png", 128, 0),
+            ] {
+                image.put_pixel(90 * scale, 55 * scale, image::Rgba([120, 120, 120, alpha]));
+                image.save(root.join(file)).unwrap();
+                let icon = background(dir.path(), &format!("backgrounds/{file}")).unwrap();
+                let opacity =
+                    |x: usize, y: usize| icon.rgba[(y * icon.width + x) * scale as usize * 4 + 3];
+                assert_eq!(opacity(66, 45), expected);
+                assert_eq!(opacity(78, 10), 255);
+                assert_eq!(opacity(46, 23), 0);
+                if alpha != 0 {
+                    assert_eq!(icon.rgba, image.as_raw().as_slice());
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn bridge_icon_patterns_and_fallback() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
