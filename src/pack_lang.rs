@@ -191,6 +191,7 @@ fn commit(changes: Changes) -> io::Result<()> {
 
 #[derive(Default)]
 pub struct Export {
+    pub content: Option<Entries>,
     pub viewer: Option<Entries>,
     pub stages: Option<Entries>,
     pub extra: Entries,
@@ -202,6 +203,10 @@ pub struct Export {
 // Commit languages alongside the module files so any failed write rolls back both.
 pub fn sync_modklin_lang_files(root: &Path, settings: &Settings, export: Export) -> io::Result<()> {
     let mut entries = export.extra;
+    entries.extend(match export.content {
+        Some(entries) => entries,
+        None => crate::startup_content::Content::load(root)?.entries(),
+    });
     let keep_ftb = export.ftb.is_none();
     entries.extend(export.ftb.unwrap_or_default());
     entries.extend(match export.viewer {
@@ -259,7 +264,9 @@ pub fn sync_modklin_lang_files(root: &Path, settings: &Settings, export: Export)
                     .insert(key, hash);
                 continue;
             }
-            if key.starts_with("modklin.")
+            if (key.starts_with("modklin.")
+                || key.starts_with("item.modklin.")
+                || key.starts_with("block.modklin."))
                 && lang
                     .get(&key)
                     .and_then(|v| v.as_str())

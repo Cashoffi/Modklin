@@ -30,6 +30,187 @@ pub struct ViewerText {
     pub conflict: &'static str,
 }
 impl Text {
+    pub fn startup(&self) -> StartupText {
+        let pick = |ru, en| if self.russian { ru } else { en };
+        StartupText {
+            itemkind: if self.russian {
+                &[
+                    "Обычный",
+                    "Меч",
+                    "Кирка",
+                    "Топор",
+                    "Лопата",
+                    "Мотыга",
+                    "Ножницы",
+                ]
+            } else {
+                &[
+                    "Basic", "Sword", "Pickaxe", "Axe", "Shovel", "Hoe", "Shears",
+                ]
+            },
+            rarities: if self.russian {
+                &["Обычный", "Необычный", "Редкий", "Эпический"]
+            } else {
+                &["Common", "Uncommon", "Rare", "Epic"]
+            },
+            blockkind: if self.russian {
+                &[
+                    "Обычный",
+                    "Плита",
+                    "Ступени",
+                    "Ограда",
+                    "Забор",
+                    "Падающий",
+                    "По сторонам света",
+                    "Колонна",
+                ]
+            } else {
+                &[
+                    "Basic", "Slab", "Stairs", "Wall", "Fence", "Falling", "Cardinal", "Pillar",
+                ]
+            },
+            texturemode: if self.russian {
+                &["Одна на все стороны", "Верх, низ и бок"]
+            } else {
+                &["All faces", "Top, bottom and side"]
+            },
+            rendertype: if self.russian {
+                &["Сплошной", "Вырез", "Полупрозрачный"]
+            } else {
+                &["Solid", "Cutout", "Translucent"]
+            },
+            title: pick("Контент (startup_scripts)", "Content (startup_scripts)"),
+            items: pick("Новые предметы", "New items"),
+            blocks: pick("Новые блоки", "New blocks"),
+            tab: pick("Вкладка креатива", "Creative tab"),
+            js: pick("Предпросмотр JS", "JS preview"),
+            restart: pick(
+                "После правок startup_scripts нужен полный перезапуск игры",
+                "Restart the game completely after editing startup_scripts",
+            ),
+            pick: pick("Выбрать PNG…", "Choose PNG…"),
+            replace: pick("Заменить PNG?", "Replace PNG?"),
+            warn: pick(
+                "Используйте квадрат со стороной, кратной 16",
+                "Use a square with sides divisible by 16",
+            ),
+            add: pick("+ Добавить", "+ Add"),
+            remove: pick("Удалить", "Remove"),
+            kind: pick("Тип", "Type"),
+            stack: pick("Размер стака", "Stack size"),
+            damage: pick("Прочность", "Durability"),
+            rarity: pick("Редкость", "Rarity"),
+            glow: pick("Сияние", "Glow"),
+            fire: pick("Огнестойкость", "Fire resistant"),
+            burn: pick(
+                "Топливо (тики, 200 на предмет)",
+                "Fuel (ticks, 200 per item)",
+            ),
+            tags: pick("Теги", "Tags"),
+            food: pick("Еда", "Food"),
+            enable: pick("Включить", "Enable"),
+            nutrition: pick("Питательность", "Nutrition"),
+            saturation: pick("Насыщение", "Saturation"),
+            always: pick("Можно есть при сытости", "Always edible"),
+            fast: pick("Быстрое употребление", "Fast to eat"),
+            effect: pick("Эффект", "Effect"),
+            duration: pick("Длительность (тики)", "Duration (ticks)"),
+            amp: pick("Усилитель", "Amplifier"),
+            chance: pick("Вероятность", "Probability"),
+            tool: pick("Инструмент / оружие", "Tool / weapon"),
+            tier: pick("Материал", "Tier"),
+            uses: pick("Число использований", "Uses"),
+            mining: pick("Скорость добычи", "Mining speed"),
+            base: pick("Базовый урон", "Base damage"),
+            bonus: pick("Бонус урона", "Damage bonus"),
+            speed: pick("Базовая скорость атаки", "Base attack speed"),
+            sound: pick("Звук", "Sound"),
+            hard: pick("Твёрдость", "Hardness"),
+            resist: pick("Взрывостойкость", "Blast resistance"),
+            light: pick("Свет", "Light"),
+            requires: pick("Требуется инструмент", "Requires tool"),
+            render: pick("Отрисовка", "Rendering"),
+            solid: pick("Несплошной", "Not solid"),
+            collision: pick("Без коллизии", "No collision"),
+            color: pick("Цвет на карте", "Map color"),
+            texture: pick("Текстуры", "Textures"),
+            block_tags: pick("Теги блока", "Block tags"),
+            item_tags: pick("Теги предмета", "Item tags"),
+            icon: pick("Предмет для иконки", "Icon item"),
+            name: pick("Название", "Name"),
+            all: pick("Все стороны", "All faces"),
+            top: pick("Верх", "Top"),
+            bottom: pick("Низ", "Bottom"),
+            side: pick("Бок", "Side"),
+            invalid: pick("Проверьте значение", "Check value"),
+            copy: pick("PNG копируется сразу", "PNG is copied immediately"),
+        }
+    }
+}
+pub struct StartupText {
+    pub itemkind: &'static [&'static str],
+    pub rarities: &'static [&'static str],
+    pub blockkind: &'static [&'static str],
+    pub texturemode: &'static [&'static str],
+    pub rendertype: &'static [&'static str],
+    pub title: &'static str,
+    pub items: &'static str,
+    pub blocks: &'static str,
+    pub tab: &'static str,
+    pub js: &'static str,
+    pub restart: &'static str,
+    pub pick: &'static str,
+    pub replace: &'static str,
+    pub warn: &'static str,
+    pub add: &'static str,
+    pub remove: &'static str,
+    pub kind: &'static str,
+    pub stack: &'static str,
+    pub damage: &'static str,
+    pub rarity: &'static str,
+    pub glow: &'static str,
+    pub fire: &'static str,
+    pub burn: &'static str,
+    pub tags: &'static str,
+    pub food: &'static str,
+    pub enable: &'static str,
+    pub nutrition: &'static str,
+    pub saturation: &'static str,
+    pub always: &'static str,
+    pub fast: &'static str,
+    pub effect: &'static str,
+    pub duration: &'static str,
+    pub amp: &'static str,
+    pub chance: &'static str,
+    pub tool: &'static str,
+    pub tier: &'static str,
+    pub uses: &'static str,
+    pub mining: &'static str,
+    pub base: &'static str,
+    pub bonus: &'static str,
+    pub speed: &'static str,
+    pub sound: &'static str,
+    pub hard: &'static str,
+    pub resist: &'static str,
+    pub light: &'static str,
+    pub requires: &'static str,
+    pub render: &'static str,
+    pub solid: &'static str,
+    pub collision: &'static str,
+    pub color: &'static str,
+    pub texture: &'static str,
+    pub block_tags: &'static str,
+    pub item_tags: &'static str,
+    pub icon: &'static str,
+    pub name: &'static str,
+    pub all: &'static str,
+    pub top: &'static str,
+    pub bottom: &'static str,
+    pub side: &'static str,
+    pub invalid: &'static str,
+    pub copy: &'static str,
+}
+impl Text {
     pub fn viewer(&self) -> ViewerText {
         if self.russian {
             ViewerText {

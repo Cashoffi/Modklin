@@ -211,6 +211,7 @@ pub struct ConfigEditor {
     pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
     pub stages: recipe_view::astages_view::StageView,
     unifier: recipe_view::unifier_view::UnifierView,
+    startup: crate::startup_content_view::View,
     viewer: recipe_view::viewer_tooltips_view::ViewerView,
     pub quests: recipe_view::ftb_quests_view::QuestView,
     recipe_visible: bool,
@@ -955,6 +956,7 @@ impl ConfigEditor {
             && !self.quests.open
             && !self.stages.open
             && !self.unifier.open
+            && !self.startup.open
             && !self.viewer.open
         {
             ui.heading(RichText::new(t.recipe_tools).size(27.));
@@ -1003,6 +1005,12 @@ impl ConfigEditor {
                 self.unifier.open = true;
             }
             if ui
+                .add(Button::new(t.startup().title).min_size(vec2(180., 38.)))
+                .clicked()
+            {
+                self.startup.open = true;
+            }
+            if ui
                 .add(Button::new(t.viewer().title).min_size(vec2(180., 38.)))
                 .clicked()
             {
@@ -1017,11 +1025,25 @@ impl ConfigEditor {
             || self.quests.open
             || self.stages.open
             || self.unifier.open
+            || self.startup.open
             || self.viewer.open
         {
             if !ui.visuals().dark_mode {
                 *ui.visuals_mut() = crate::design::visuals(false);
                 crate::design::surface(ui);
+            }
+            if self.startup.open {
+                let profile = crate::mc_version_profile::VersionProfile::detect(
+                    project.minecraft.as_deref(),
+                    project.loader.as_deref(),
+                );
+                if self
+                    .startup
+                    .show(ui, t, root, profile, writable && !self.busy())
+                {
+                    self.startup.open = false;
+                }
+                return;
             }
             if self.registry.index.is_none() && !self.busy() && !self.recipe_registry_requested {
                 self.recipe_registry_requested = true;
