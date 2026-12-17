@@ -1,0 +1,411 @@
+use eframe::egui::*;
+
+pub const ACCENT: Color32 = Color32::from_rgb(82, 165, 53);
+pub const GOLD: Color32 = Color32::from_rgb(217, 180, 58);
+pub const BG_DEEP: Color32 = Color32::from_rgb(18, 20, 23);
+pub const BG_PANEL: Color32 = Color32::from_rgb(42, 44, 50);
+pub const BG_CARD: Color32 = Color32::from_rgb(52, 55, 61);
+pub const BORDER_DARK: Color32 = Color32::from_rgb(20, 21, 24);
+const LOW: Color32 = Color32::from_rgb(10, 11, 13);
+const HIGH: Color32 = Color32::from_rgb(45, 49, 57);
+pub const EDGE: Color32 = Color32::from_rgb(93, 98, 106);
+pub const GRAY: Color32 = Color32::from_rgb(60, 63, 69);
+const GREEN: Color32 = Color32::from_rgb(60, 133, 39);
+const RED: Color32 = Color32::from_rgb(184, 59, 59);
+
+pub fn visuals(light: bool) -> Visuals {
+    let mut v = if light {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
+    v.window_corner_radius = CornerRadius::ZERO;
+    v.menu_corner_radius = CornerRadius::ZERO;
+    v.popup_shadow = Shadow::NONE;
+    v.window_shadow = Shadow::NONE;
+    if !light {
+        v.panel_fill = BG_PANEL;
+        v.window_fill = BG_PANEL;
+        v.window_stroke = Stroke::new(1_f32, BORDER_DARK);
+        v.extreme_bg_color = BG_DEEP;
+        v.faint_bg_color = BG_CARD;
+        v.weak_text_color = Some(Color32::from_gray(183));
+    }
+    v.selection.bg_fill = GREEN;
+    v.selection.stroke.color = Color32::WHITE;
+    for (w, fill) in [
+        (&mut v.widgets.noninteractive, BG_PANEL),
+        (&mut v.widgets.inactive, GRAY),
+        (&mut v.widgets.hovered, EDGE),
+        (&mut v.widgets.active, HIGH),
+        (&mut v.widgets.open, GREEN),
+    ] {
+        w.corner_radius = CornerRadius::ZERO;
+        w.expansion = 0.;
+        if !light {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.bg_stroke = Stroke::new(1_f32, BORDER_DARK);
+            w.fg_stroke.color = Color32::WHITE;
+        }
+    }
+    v
+}
+
+fn pixel() -> FontFamily {
+    FontFamily::Name("Modklin Pixel".into())
+}
+fn fonts(all: bool) -> FontDefinitions {
+    let mut f = FontDefinitions::default();
+    for (name, data) in [
+        (
+            "Modklin Pixel",
+            include_bytes!("../../assets/ModklinPixel.ttf").as_slice(),
+        ),
+        ("Onest", include_bytes!("../../assets/Onest.ttf").as_slice()),
+    ] {
+        f.font_data
+            .insert(name.into(), FontData::from_static(data).into());
+    }
+    let mut names = f.families[&FontFamily::Proportional].clone();
+    names.insert(0, "Onest".into());
+    names.insert(0, "Modklin Pixel".into());
+    f.families.insert(pixel(), names.clone());
+    if !all {
+        names.remove(0);
+    }
+    f.families.insert(FontFamily::Proportional, names);
+    if all {
+        f.families
+            .get_mut(&FontFamily::Monospace)
+            .unwrap()
+            .insert(0, "Modklin Pixel".into());
+    }
+    f
+}
+
+pub fn apply(ctx: &Context, light: bool, all: bool) {
+    ctx.set_fonts(fonts(all));
+    ctx.set_visuals(visuals(light));
+    ctx.style_mut(|s| {
+        s.text_styles
+            .insert(TextStyle::Body, FontId::proportional(14.));
+        for (style, size) in [(TextStyle::Button, 15.), (TextStyle::Heading, 20.)] {
+            s.text_styles.insert(style, FontId::new(size, pixel()));
+        }
+        s.spacing.item_spacing = vec2(8., 5.);
+        s.spacing.button_padding = vec2(10., 5.);
+    });
+}
+
+pub fn slate(ui: &Ui, r: Rect) {
+    if !ui.visuals().dark_mode {
+        ui.painter().rect_filled(r, 0, Color32::WHITE);
+        return;
+    }
+    let texture = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<TextureHandle>(Id::new("deepslate")));
+    let texture = texture.unwrap_or_else(|| {
+        let mut tile = ColorImage::filled([64, 64], BG_DEEP);
+        let mut seed = 73u32;
+        for y in 0..64 {
+            let mut band = 0;
+            for x in 0..64 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if x % 4 == 0 {
+                    band = ((seed >> 24) % 6) as u8;
+                }
+                let n = 20 + band + ((seed >> 16) % 4) as u8;
+                tile[(x, y)] = Color32::from_rgb(n, n + 2, n + 6);
+            }
+        }
+        let t = ui
+            .ctx()
+            .load_texture("deepslate", tile, TextureOptions::NEAREST_REPEAT);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("deepslate"), t.clone()));
+        t
+    });
+    ui.painter().image(
+        texture.id(),
+        r,
+        Rect::from_min_size(Pos2::ZERO, r.size() / 192.),
+        Color32::WHITE,
+    );
+}
+
+pub fn mc_panel_frame(ui: &Ui) -> Frame {
+    Frame::group(ui.style()).fill(ui.visuals().panel_fill)
+}
+
+fn edges(r: Rect, a: Color32, b: Color32) -> [Shape; 4] {
+    let x = vec2(2., r.height());
+    let y = vec2(r.width(), 2.);
+    [
+        (r.min, x, a),
+        (r.min, y, a),
+        (r.right_top() - vec2(2., 0.), x, b),
+        (r.left_bottom() - vec2(0., 2.), y, b),
+    ]
+    .map(|(pos, size, c)| Shape::rect_filled(Rect::from_min_size(pos, size), 0, c))
+}
+pub fn bevel(p: &Painter, r: Rect, a: Color32, b: Color32) {
+    p.extend(edges(r, a, b));
+}
+pub fn mc_slot(p: &Painter, r: Rect, hover: bool, selected: bool) {
+    p.rect_filled(r, 0, if hover { HIGH } else { BG_DEEP });
+    bevel(p, r, LOW, HIGH);
+    if selected || hover {
+        p.rect_stroke(
+            r,
+            0,
+            Stroke::new(2_f32, if selected { GOLD } else { ACCENT }),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+pub fn button_face(p: &Painter, r: Rect, response: &Response, color: Color32, selected: bool) {
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if !response.enabled() {
+        HIGH
+    } else if pressed {
+        if color == GREEN {
+            Color32::from_rgb(46, 106, 30)
+        } else {
+            color.gamma_multiply(0.78)
+        }
+    } else if response.hovered() {
+        if color == GREEN {
+            Color32::from_rgb(77, 158, 52)
+        } else {
+            color.lerp_to_gamma(Color32::WHITE, 0.12)
+        }
+    } else {
+        color
+    };
+    p.rect(
+        r,
+        0,
+        fill,
+        Stroke::new(
+            1_f32,
+            if selected || response.has_focus() {
+                GOLD
+            } else {
+                LOW
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let light = fill.lerp_to_gamma(Color32::WHITE, 0.24);
+    let dark = fill.gamma_multiply(0.52);
+    let (a, b) = if pressed {
+        (dark, light)
+    } else {
+        (light, dark)
+    };
+    bevel(p, r.shrink(1.), a, b);
+}
+pub struct McButton<'a> {
+    label: &'a str,
+    color: Color32,
+    min: Vec2,
+    selected: bool,
+}
+pub fn mc_button(label: &str) -> McButton<'_> {
+    McButton {
+        label,
+        color: GRAY,
+        min: Vec2::ZERO,
+        selected: false,
+    }
+}
+impl McButton<'_> {
+    pub fn emerald(mut self) -> Self {
+        self.color = GREEN;
+        self
+    }
+    pub fn red(mut self) -> Self {
+        self.color = RED;
+        self
+    }
+    pub fn selected(mut self, value: bool) -> Self {
+        self.selected = value;
+        if value {
+            self.color = GREEN;
+        }
+        self
+    }
+    pub fn min_size(mut self, min: Vec2) -> Self {
+        self.min = min;
+        self
+    }
+}
+impl Widget for McButton<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let padding = ui.spacing().button_padding;
+        let width = if ui.wrap_mode() == TextWrapMode::Wrap {
+            (ui.available_width() - 2. * padding.x).max(1.)
+        } else {
+            f32::INFINITY
+        };
+        let text = ui.painter().layout(
+            self.label.into(),
+            TextStyle::Button.resolve(ui.style()),
+            Color32::WHITE,
+            width,
+        );
+        let (r, response) =
+            ui.allocate_at_least((text.size() + padding * 2.).max(self.min), Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
+        });
+        if ui.is_rect_visible(r) {
+            let p = ui.painter();
+            button_face(p, r, &response, self.color, self.selected);
+            let pos = r.center() - text.size() / 2.
+                + Vec2::splat(if response.is_pointer_button_down_on() {
+                    1.
+                } else {
+                    0.
+                });
+            p.galley_with_override_text_color(pos + Vec2::splat(1.), text.clone(), LOW);
+            p.galley(pos, text, Color32::WHITE);
+        }
+        response
+    }
+}
+pub fn choice<T: PartialEq>(ui: &mut Ui, value: &mut T, target: T, label: &str) {
+    let mut response = ui.add(mc_button(label).selected(*value == target));
+    if response.clicked() && *value != target {
+        *value = target;
+        response.mark_changed();
+    }
+}
+
+// egui paints built-in popups and text edits itself. Decorate their backgrounds
+// in place so the original clipping, text order and hit boxes stay intact.
+fn mc_tooltip(r: Rect) -> Shape {
+    Shape::Vec(vec![
+        Shape::rect_filled(r, 0, Color32::from_rgb(16, 0, 16)),
+        Shape::rect_stroke(
+            r,
+            0,
+            Stroke::new(1_f32, Color32::from_rgb(22, 2, 43)),
+            StrokeKind::Inside,
+        ),
+        Shape::rect_stroke(
+            r.shrink(1.),
+            0,
+            Stroke::new(1_f32, Color32::from_rgb(46, 5, 99)),
+            StrokeKind::Inside,
+        ),
+    ])
+}
+fn decorate(shape: &mut Shape, tooltip: bool) {
+    match shape {
+        Shape::Vec(shapes) => {
+            for child in shapes {
+                decorate(child, tooltip)
+            }
+        }
+        Shape::Rect(rect)
+            if rect.rect.width() >= 10. && rect.rect.height() >= 10. && rect.brush.is_none() =>
+        {
+            rect.corner_radius = CornerRadius::ZERO;
+            if tooltip && rect.fill == BG_PANEL {
+                *shape = mc_tooltip(rect.rect);
+            } else if rect.fill == BG_DEEP && rect.stroke.width > 0. {
+                let r = rect.rect;
+                let mut shapes = vec![std::mem::replace(shape, Shape::Noop)];
+                shapes.extend(edges(r, LOW, HIGH));
+                *shape = Shape::Vec(shapes);
+            }
+        }
+        _ => {}
+    }
+}
+pub fn install(ctx: &Context) {
+    ctx.on_end_pass(
+        "mc_frames",
+        std::sync::Arc::new(|ctx| {
+            let layers = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
+            ctx.graphics_mut(|g| {
+                for id in layers {
+                    if let Some(list) = g.get_mut(id) {
+                        for i in 0..list.next_idx().0 {
+                            list.mutate_shape(layers::ShapeIdx(i), |s| {
+                                decorate(&mut s.shape, id.order == Order::Tooltip)
+                            });
+                        }
+                    }
+                }
+            });
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn palette() {
+        let v = visuals(false);
+        assert_eq!(v.panel_fill, Color32::from_rgb(42, 44, 50));
+        assert_eq!(v.text_edit_bg_color(), Color32::from_rgb(18, 20, 23));
+        assert_eq!(v.widgets.inactive.bg_fill, Color32::from_rgb(60, 63, 69));
+        for v in [v, visuals(true)] {
+            assert_eq!(v.window_corner_radius, CornerRadius::ZERO);
+            assert_eq!(v.menu_corner_radius, CornerRadius::ZERO);
+            for w in [
+                v.widgets.noninteractive,
+                v.widgets.inactive,
+                v.widgets.hovered,
+                v.widgets.active,
+                v.widgets.open,
+            ] {
+                assert_eq!(w.corner_radius, CornerRadius::ZERO);
+            }
+        }
+    }
+    #[test]
+    fn embedded_latin_and_cyrillic() {
+        for name in ["Modklin Pixel", "Onest"] {
+            let mut f = fonts(false);
+            f.families
+                .insert(FontFamily::Proportional, vec![name.into()]);
+            let ctx = Context::default();
+            ctx.set_fonts(f);
+            let _ = ctx.run(Default::default(), |ctx| {
+                let alphabet = concat!(
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+                    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
+                    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+                );
+                let id = FontId::proportional(16.);
+                assert!(ctx.fonts_mut(|f| f.has_glyphs(&id, alphabet)), "{name}");
+            });
+        }
+    }
+    #[test]
+    fn switch_modes() {
+        let ctx = Context::default();
+        for all in [false, true, false] {
+            apply(&ctx, false, all);
+            let _ = ctx.run(Default::default(), |ctx| {
+                let style = ctx.style();
+                assert_eq!(TextStyle::Button.resolve(&style).family, pixel());
+                assert_eq!(TextStyle::Heading.resolve(&style).family, pixel());
+                ctx.fonts_mut(|f| {
+                    let width = |f: &mut epaint::text::FontsView<'_>, family| {
+                        f.glyph_width(&FontId::new(32., family), 'Ж')
+                    };
+                    let p = width(f, pixel());
+                    assert_eq!(width(f, FontFamily::Proportional) == p, all);
+                });
+            });
+        }
+    }
+}

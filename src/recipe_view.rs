@@ -154,9 +154,9 @@ fn category_item<'a>(kind: Kind) -> &'a str {
     }
 }
 
-const EMI_SURFACE: Color32 = Color32::from_gray(0xC6);
-const EMI_INK: Color32 = Color32::from_gray(0x3F);
-const EMI_SHADOW: Color32 = Color32::from_gray(0x55);
+const EMI_SURFACE: Color32 = mc::BG_PANEL;
+const EMI_INK: Color32 = Color32::WHITE;
+const EMI_SHADOW: Color32 = mc::BORDER_DARK;
 const EMI_SLOT: Color32 = Color32::from_gray(0x8B);
 
 fn resource<'a>(registry: &'a Registry, id: &str) -> Option<&'a Entry> {
@@ -171,26 +171,7 @@ fn resource<'a>(registry: &'a Registry, id: &str) -> Option<&'a Entry> {
         })
 }
 
-fn draw_jei_bevel(painter: &Painter, rect: Rect, top_left: Color32, bottom_right: Color32) {
-    let pixel = 2.;
-    for (min, size, color) in [
-        (rect.min, vec2(pixel, rect.height()), top_left),
-        (rect.min, vec2(rect.width(), pixel), top_left),
-        (
-            rect.right_top() - vec2(pixel, 0.),
-            vec2(pixel, rect.height()),
-            bottom_right,
-        ),
-        (
-            rect.left_bottom() - vec2(0., pixel),
-            vec2(rect.width(), pixel),
-            bottom_right,
-        ),
-    ] {
-        painter.rect_filled(Rect::from_min_size(min, size), CornerRadius::ZERO, color);
-    }
-}
-
+use crate::ui::mc_theme::{self as mc, bevel as draw_jei_bevel, mc_button};
 fn draw_jei_panel(ui: &Ui, rect: Rect) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::ZERO, EMI_SURFACE);
@@ -200,7 +181,7 @@ fn draw_jei_panel(ui: &Ui, rect: Rect) {
         Stroke::new(2_f32, Color32::BLACK),
         StrokeKind::Inside,
     );
-    draw_jei_bevel(painter, rect.shrink(2.), Color32::WHITE, EMI_SHADOW);
+    draw_jei_bevel(painter, rect.shrink(2.), mc::EDGE, EMI_SHADOW);
 }
 
 fn join_station_tab(painter: &Painter, tab: Rect, panel: Rect) {
@@ -216,15 +197,7 @@ fn join_station_tab(painter: &Painter, tab: Rect, panel: Rect) {
 
 fn draw_jei_slot(ui: &Ui, rect: Rect, is_hovered: bool, is_output: bool) {
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::ZERO, EMI_SLOT);
-    draw_jei_bevel(painter, rect, Color32::from_gray(0x37), Color32::WHITE);
-    if is_hovered {
-        painter.rect_filled(
-            rect.shrink(2.),
-            CornerRadius::ZERO,
-            Color32::from_white_alpha(31),
-        );
-    }
+    mc::mc_slot(painter, rect, is_hovered, false);
     if is_output {
         painter.rect_stroke(
             rect.expand(3.),
@@ -330,7 +303,7 @@ fn texture_slot(
         painter.rect_stroke(
             rect,
             CornerRadius::ZERO,
-            Stroke::new(1_f32, crate::design::ACCENT),
+            Stroke::new(2_f32, mc::GOLD),
             StrokeKind::Inside,
         );
     }
@@ -888,7 +861,6 @@ impl RecipeView {
         Frame::new()
             .fill(ui.visuals().extreme_bg_color)
             .stroke(Stroke::new(1.0_f32, stroke))
-            .corner_radius(6)
             .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -945,7 +917,7 @@ impl RecipeView {
         let Some(registry) = registry else {
             ui.weak(t.registry_hint);
             let build = ui
-                .add_enabled(!busy, Button::new(t.registry_build))
+                .add_enabled(!busy, mc_button(t.registry_build).emerald())
                 .clicked();
             return (build, Vec::new());
         };
@@ -1029,7 +1001,7 @@ impl RecipeView {
             if ui
                 .add_enabled(
                     recipes::valid_id(id.strip_prefix('#').unwrap_or(id)),
-                    Button::new(t.recipe_use_id).min_size(vec2(button_width, 32.)),
+                    mc_button(t.recipe_use_id).min_size(vec2(button_width, 32.)),
                 )
                 .clicked()
             {
@@ -1103,84 +1075,79 @@ impl RecipeView {
         busy: bool,
     ) -> bool {
         let mut build = false;
-        Frame::group(ui.style())
-            .inner_margin(10)
-            .corner_radius(8)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(Label::new(RichText::new(t.recipe_machine_hint).weak()).wrap());
-                let Some(_) = registry else {
-                    if busy {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.weak(t.recipe_machine_loading);
-                        });
-                    } else {
-                        build = ui.button(t.registry_build).clicked();
-                    }
-                    return;
-                };
-                let Some(machines) = &self.machines else {
-                    if self.machine_scan.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.weak(t.recipe_machine_loading);
-                        });
-                    }
-                    return;
-                };
-                if machines.limited {
-                    ui.weak(t.config_limited);
-                }
-                ui.add(
-                    TextEdit::singleline(&mut self.machine_query)
-                        .hint_text(t.recipe_machine_filter)
-                        .desired_width(ui.available_width()),
-                );
-                let query = self.machine_query.trim().to_ascii_lowercase();
-                let rows: Vec<_> = machines
-                    .entries
-                    .iter()
-                    .filter(|machine| {
-                        let mod_name = source_label(files, &machine.example.source);
-                        machine.kind.contains(&query)
-                            || mod_name.to_ascii_lowercase().contains(&query)
-                            || machine.example.source.to_ascii_lowercase().contains(&query)
-                    })
-                    .collect();
-                if rows.is_empty() {
-                    ui.weak(t.no_matches);
-                }
-                let mut selected = None;
-                ScrollArea::vertical()
-                    .id_salt(("machine_kinds", &query))
-                    .max_height(ui.available_height().max(80.))
-                    .show_rows(ui, 44., rows.len(), |ui, range| {
-                        for index in range {
-                            let machine = rows[index];
-                            let mod_name = source_label(files, &machine.example.source);
-                            let subtitle = format!(
-                                "{mod_name}, {}: {}",
-                                t.recipe_machine_count, machine.count
-                            );
-                            if machine_row(
-                                ui,
-                                &machine.kind,
-                                &subtitle,
-                                &machine.example.id,
-                                &machine.example.source,
-                                self.importing.is_none(),
-                            )
-                            .clicked()
-                            {
-                                selected = Some(machine.example.clone());
-                            }
-                        }
+        mc::mc_panel_frame(ui).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(Label::new(RichText::new(t.recipe_machine_hint).weak()).wrap());
+            let Some(_) = registry else {
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak(t.recipe_machine_loading);
                     });
-                if let Some(example) = selected {
-                    self.import_recipe(ui.ctx(), assets, example, false);
+                } else {
+                    build = ui.add(mc_button(t.registry_build).emerald()).clicked();
                 }
-            });
+                return;
+            };
+            let Some(machines) = &self.machines else {
+                if self.machine_scan.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak(t.recipe_machine_loading);
+                    });
+                }
+                return;
+            };
+            if machines.limited {
+                ui.weak(t.config_limited);
+            }
+            ui.add(
+                TextEdit::singleline(&mut self.machine_query)
+                    .hint_text(t.recipe_machine_filter)
+                    .desired_width(ui.available_width()),
+            );
+            let query = self.machine_query.trim().to_ascii_lowercase();
+            let rows: Vec<_> = machines
+                .entries
+                .iter()
+                .filter(|machine| {
+                    let mod_name = source_label(files, &machine.example.source);
+                    machine.kind.contains(&query)
+                        || mod_name.to_ascii_lowercase().contains(&query)
+                        || machine.example.source.to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+            if rows.is_empty() {
+                ui.weak(t.no_matches);
+            }
+            let mut selected = None;
+            ScrollArea::vertical()
+                .id_salt(("machine_kinds", &query))
+                .max_height(ui.available_height().max(80.))
+                .show_rows(ui, 44., rows.len(), |ui, range| {
+                    for index in range {
+                        let machine = rows[index];
+                        let mod_name = source_label(files, &machine.example.source);
+                        let subtitle =
+                            format!("{mod_name}, {}: {}", t.recipe_machine_count, machine.count);
+                        if machine_row(
+                            ui,
+                            &machine.kind,
+                            &subtitle,
+                            &machine.example.id,
+                            &machine.example.source,
+                            self.importing.is_none(),
+                        )
+                        .clicked()
+                        {
+                            selected = Some(machine.example.clone());
+                        }
+                    }
+                });
+            if let Some(example) = selected {
+                self.import_recipe(ui.ctx(), assets, example, false);
+            }
+        });
         build
     }
 
@@ -1218,7 +1185,6 @@ impl RecipeView {
         Frame::new()
             .fill(ui.visuals().extreme_bg_color)
             .stroke(Stroke::new(1.0_f32, stroke))
-            .corner_radius(6)
             .inner_margin(8)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1321,7 +1287,7 @@ impl RecipeView {
 
                     if let (Some(arr), Some(index)) = (&slot.array_pointer, slot.array_index) {
                         let remove = ui
-                            .add(Button::new("×").min_size(vec2(24., 24.)))
+                            .add(mc_button("×").min_size(vec2(24., 24.)))
                             .on_hover_text(t.recipe_remove);
                         if remove.clicked() {
                             changed |= recipes::remove_machine_entry(recipe, arr, index);
@@ -1588,7 +1554,7 @@ impl RecipeView {
                     }
                     if let Some(arr) = &template.ingredients_array
                         && ui
-                            .add_sized(vec2(ui.available_width(), 28.), Button::new(t.recipe_add))
+                            .add_sized(vec2(ui.available_width(), 28.), mc_button(t.recipe_add))
                             .clicked()
                     {
                         changed |=
@@ -1652,7 +1618,7 @@ impl RecipeView {
                     }
                     if let Some(arr) = &template.results_array
                         && ui
-                            .add_sized(vec2(ui.available_width(), 28.), Button::new(t.recipe_add))
+                            .add_sized(vec2(ui.available_width(), 28.), mc_button(t.recipe_add))
                             .clicked()
                     {
                         changed |= recipes::append_machine_entry(
@@ -1690,45 +1656,40 @@ impl RecipeView {
         let machine_title = template
             .as_ref()
             .map_or_else(|| t.recipe_machine.to_owned(), |tpl| tpl.kind_id.clone());
-        Frame::group(ui.style())
-            .inner_margin(10)
-            .corner_radius(8)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let heading = ui.add(
-                        Label::new(RichText::new(machine_title).monospace().strong()).truncate(),
-                    );
-                    if let Some(origin) = &self.template_origin {
-                        heading.on_hover_text(format!("{} · {origin}", t.recipe_template_from));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.toggle_value(&mut self.show_json, t.recipe_json);
-                    });
+        mc::mc_panel_frame(ui).inner_margin(10).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let heading = ui
+                    .add(Label::new(RichText::new(machine_title).monospace().strong()).truncate());
+                if let Some(origin) = &self.template_origin {
+                    heading.on_hover_text(format!("{} · {origin}", t.recipe_template_from));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.toggle_value(&mut self.show_json, t.recipe_json);
                 });
-                if self.show_json || template.is_none() {
-                    ScrollArea::both()
-                        .id_salt("recipe_json")
-                        .max_height(ui.available_height().max(80.))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add(
-                                TextEdit::multiline(&mut self.draft.custom)
-                                    .code_editor()
-                                    .desired_rows(11)
-                                    .desired_width(ui.available_width()),
-                            );
-                        });
-                    return;
-                }
-                let mut recipe = parsed.unwrap();
-                let template = template.unwrap();
-                let changed =
-                    self.machine_body(ui, t, registry, &template, &mut recipe, &mut visible);
-                if changed && let Ok(json) = serde_json::to_string_pretty(&recipe) {
-                    self.draft.custom = json;
-                }
             });
+            if self.show_json || template.is_none() {
+                ScrollArea::both()
+                    .id_salt("recipe_json")
+                    .max_height(ui.available_height().max(80.))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(&mut self.draft.custom)
+                                .code_editor()
+                                .desired_rows(11)
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                return;
+            }
+            let mut recipe = parsed.unwrap();
+            let template = template.unwrap();
+            let changed = self.machine_body(ui, t, registry, &template, &mut recipe, &mut visible);
+            if changed && let Ok(json) = serde_json::to_string_pretty(&recipe) {
+                self.draft.custom = json;
+            }
+        });
         (false, visible)
     }
 
@@ -1799,7 +1760,7 @@ impl RecipeView {
                 painter.rect_stroke(
                     rect.shrink(4.),
                     CornerRadius::ZERO,
-                    Stroke::new(1_f32, EMI_INK),
+                    Stroke::new(2_f32, mc::GOLD),
                     StrokeKind::Inside,
                 );
             }
@@ -1963,7 +1924,7 @@ impl RecipeView {
                     });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button(t.config_close).clicked() {
+                if ui.add(mc_button(t.config_close)).clicked() {
                     close = true;
                     self.importing = None;
                     self.browser.resume();
@@ -1979,7 +1940,7 @@ impl RecipeView {
         {
             ui.add_space(6.);
             ui.horizontal(|ui| {
-                if ui.button(t.recipe_back).clicked() {
+                if ui.add(mc_button(t.recipe_back)).clicked() {
                     self.importing = None;
                     self.browser.resume();
                     self.browser.apply_status_filter(&self.my_recipes, registry);
@@ -2001,7 +1962,7 @@ impl RecipeView {
                 if self.draft.kind == Kind::Custom
                     && !self.draft.replaces
                     && !self.browser.active
-                    && ui.button(t.recipe_machine_choose).clicked()
+                    && ui.add(mc_button(t.recipe_machine_choose)).clicked()
                 {
                     self.choose_machine = !self.choose_machine;
                     self.show_json = false;
@@ -2009,7 +1970,7 @@ impl RecipeView {
                 }
                 if self.browser.active && self.browser.creating() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(t.recipe_classic).clicked() {
+                        if ui.add(mc_button(t.recipe_classic)).clicked() {
                             self.browser.resume();
                             self.draft = Draft::default();
                             self.editing_entry_id = None;
@@ -2044,7 +2005,7 @@ impl RecipeView {
         {
             if registry.is_none() && !availability.busy {
                 return ui
-                    .button(t.registry_build)
+                    .add(mc_button(t.registry_build).emerald())
                     .clicked()
                     .then_some(Action::Build);
             }
@@ -2108,7 +2069,7 @@ impl RecipeView {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.set_height((body_height - 28.).max(140.));
-                                *ui.visuals_mut() = crate::design::visuals(true);
+                                *ui.visuals_mut() = crate::design::visuals(false);
                                 ui.spacing_mut().item_spacing.y = 5.;
                                 if this.draft.custom.trim().is_empty() {
                                     ui.weak(t.recipe_pick_machine_or_existing);
@@ -2125,7 +2086,7 @@ impl RecipeView {
                         draw_jei_bevel(
                             ui.painter(),
                             response.response.rect.shrink(2.),
-                            Color32::WHITE,
+                            mc::EDGE,
                             EMI_SHADOW,
                         );
                         join_station_tab(ui.painter(), active_tab, response.response.rect);
@@ -2151,7 +2112,7 @@ impl RecipeView {
                         .or_else(|| this.removal_filter(None).map(|f| f.summary()));
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(edit_key.is_some(), Button::new(t.recipe_edit_exact))
+                            .add_enabled(edit_key.is_some(), mc_button(t.recipe_edit_exact))
                             .clicked()
                             && let Some(id) = edit_key
                         {
@@ -2162,7 +2123,7 @@ impl RecipeView {
                                 this.removal_filter(target.clone()).is_some()
                                     && availability.writable
                                     && !availability.busy,
-                                Button::new(t.recipe_remove_from_game),
+                                mc_button(t.recipe_remove_from_game).red(),
                             )
                             .clicked()
                             && let Some(filter) = this.removal_filter(target)
@@ -2173,7 +2134,7 @@ impl RecipeView {
                         if ui
                             .add_enabled(
                                 this.browser.can_create(),
-                                Button::new(t.recipe_create_new),
+                                mc_button(t.recipe_create_new).emerald(),
                             )
                             .clicked()
                         {
@@ -2221,10 +2182,9 @@ impl RecipeView {
             }
         };
         let right = |this: &mut Self, ui: &mut Ui| {
-            Frame::group(ui.style())
-                .fill(Color32::from_rgb(28, 28, 31))
+            mc::mc_panel_frame(ui)
+                .fill(mc::BG_PANEL)
                 .inner_margin(16)
-                .corner_radius(10)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     this.picker(ui, t, registry, files, availability.busy, height - 34.)
@@ -2345,10 +2305,9 @@ impl RecipeView {
     ) -> Option<Action> {
         let mut script = Err(Error::Unsupported);
         let mut action = None;
-        Frame::group(ui.style())
-            .fill(Color32::from_gray(20))
+        mc::mc_panel_frame(ui)
+            .fill(mc::BG_DEEP)
             .inner_margin(10)
-            .corner_radius(8)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -2436,7 +2395,7 @@ impl RecipeView {
             let controls = |ui: &mut Ui| {
                 if !self.draft.replaces
                     && ui
-                        .add(Button::new(t.recipe_clear).min_size(vec2(0., 34.)))
+                        .add(mc_button(t.recipe_clear).min_size(vec2(0., 34.)))
                         .clicked()
                 {
                     if self.browser.creating() {
@@ -2458,7 +2417,7 @@ impl RecipeView {
                 let mut buttons = |ui: &mut Ui| {
                     let export_button = ui.add_enabled(
                         !mode.busy && export.is_some(),
-                        Button::new(t.recipe_export_json).min_size(vec2(0., 34.)),
+                        mc_button(t.recipe_export_json).min_size(vec2(0., 34.)),
                     );
                     if export.is_none() {
                         export_button
@@ -2480,7 +2439,7 @@ impl RecipeView {
                     if ui
                         .add_enabled(
                             script.is_ok(),
-                            Button::new(t.recipe_copy).min_size(vec2(0., 34.)),
+                            mc_button(t.recipe_copy).min_size(vec2(0., 34.)),
                         )
                         .clicked()
                         && let Ok(code) = &script
@@ -2488,12 +2447,7 @@ impl RecipeView {
                         ui.ctx().copy_text(code.clone());
                         self.copied = true;
                     }
-                    let save = Button::new(
-                        RichText::new(t.recipe_save)
-                            .strong()
-                            .color(Color32::from_gray(20)),
-                    )
-                    .fill(crate::design::ACCENT);
+                    let save = mc_button(t.recipe_save).emerald();
                     let disabled_alpha = ui.visuals().disabled_alpha;
                     ui.visuals_mut().disabled_alpha = 0.45;
                     let save_response = ui.add_enabled(enabled, save.min_size(vec2(0., 34.)));
@@ -2795,7 +2749,7 @@ impl RecipeView {
                         && !availability.busy
                         && installed
                         && !self.my_recipes.is_empty(),
-                    Button::new(t.recipe_sync),
+                    mc_button(t.recipe_sync).emerald(),
                 )
                 .clicked()
             {
@@ -2856,7 +2810,6 @@ impl RecipeView {
                     }
                     Frame::new()
                         .fill(ui.visuals().faint_bg_color)
-                        .corner_radius(6)
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2928,7 +2881,6 @@ impl RecipeView {
                                         };
                                         Frame::new()
                                             .fill(badge_bg)
-                                            .corner_radius(4)
                                             .inner_margin(Margin::symmetric(6, 1))
                                             .show(ui, |ui| {
                                                 ui.label(
@@ -2968,7 +2920,7 @@ impl RecipeView {
                                         delete_idx = Some(idx);
                                     }
                                     if entry.payload.is_some()
-                                        && ui.button(t.recipe_edit_btn).clicked()
+                                        && ui.add(mc_button(t.recipe_edit_btn)).clicked()
                                     {
                                         edit_idx = Some(idx);
                                     }
@@ -3093,7 +3045,6 @@ impl RecipeView {
         Frame::new()
             .fill(panel_bg)
             .stroke(border)
-            .corner_radius(10)
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3174,7 +3125,7 @@ impl RecipeView {
                             let active = self.browser.category == idx;
                             let row_bg = if active {
                                 if dark {
-                                    crate::design::BG_CARD
+                                    ui.visuals().selection.bg_fill
                                 } else {
                                     Color32::from_gray(225)
                                 }
@@ -3182,14 +3133,13 @@ impl RecipeView {
                                 Color32::TRANSPARENT
                             };
                             let row_stroke = if active {
-                                Stroke::new(1.0_f32, crate::design::ACCENT)
+                                Stroke::new(2.0_f32, mc::GOLD)
                             } else {
                                 Stroke::NONE
                             };
                             let row_frame = Frame::new()
                                 .fill(row_bg)
                                 .stroke(row_stroke)
-                                .corner_radius(6)
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -3248,7 +3198,6 @@ impl RecipeView {
                                                         } else {
                                                             Color32::from_gray(215)
                                                         })
-                                                        .corner_radius(8)
                                                         .inner_margin(Margin::symmetric(6, 1))
                                                         .show(ui, |ui| {
                                                             ui.label(
@@ -3324,7 +3273,6 @@ impl RecipeView {
         Frame::new()
             .fill(bg)
             .stroke(border)
-            .corner_radius(8)
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3462,7 +3410,6 @@ impl RecipeView {
         Frame::new()
             .fill(card_bg)
             .stroke(card_border)
-            .corner_radius(10)
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3519,7 +3466,7 @@ impl RecipeView {
                                 .size(12.5)
                                 .color(ui.visuals().text_color()),
                         );
-                        if ui.add(Button::new("−").min_size(vec2(24., 24.))).clicked() {
+                        if ui.add(mc_button("−").min_size(vec2(24., 24.))).clicked() {
                             self.draft.count = self.draft.count.saturating_sub(1).max(1);
                         }
                         ui.add(
@@ -3527,7 +3474,7 @@ impl RecipeView {
                                 .range(1..=64)
                                 .speed(0.2),
                         );
-                        if ui.add(Button::new("+").min_size(vec2(24., 24.))).clicked() {
+                        if ui.add(mc_button("+").min_size(vec2(24., 24.))).clicked() {
                             self.draft.count = self.draft.count.saturating_add(1).min(64);
                         }
                         if self.draft.kind.cooking() {
@@ -3631,7 +3578,6 @@ impl RecipeView {
         Frame::new()
             .fill(panel_bg)
             .stroke(panel_border)
-            .corner_radius(10)
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3676,12 +3622,12 @@ impl RecipeView {
                 });
                 ui.add_space(6.);
                 Frame::new()
+                    .stroke(Stroke::new(1_f32, mc::BORDER_DARK))
                     .fill(if dark {
                         crate::design::BG_DEEP
                     } else {
                         Color32::from_gray(242)
                     })
-                    .corner_radius(6)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -3746,14 +3692,14 @@ impl RecipeView {
         ui.horizontal_wrapped(|ui| {
             if !self.draft.replaces
                 && ui
-                    .add(Button::new(t.recipe_clear).min_size(vec2(0., 34.)))
+                    .add(mc_button(t.recipe_clear).min_size(vec2(0., 34.)))
                     .clicked()
             {
                 self.clear_create_grid();
             }
             let export_button = ui.add_enabled(
                 !mode.busy && export.is_some(),
-                Button::new(t.recipe_export_json).min_size(vec2(0., 34.)),
+                mc_button(t.recipe_export_json).min_size(vec2(0., 34.)),
             );
             if export.is_none() {
                 export_button
@@ -3775,7 +3721,7 @@ impl RecipeView {
             if ui
                 .add_enabled(
                     script.is_ok(),
-                    Button::new(t.recipe_copy).min_size(vec2(0., 34.)),
+                    mc_button(t.recipe_copy).min_size(vec2(0., 34.)),
                 )
                 .clicked()
                 && let Ok(code) = &script
@@ -3784,8 +3730,7 @@ impl RecipeView {
                 self.copied = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let save = Button::new(RichText::new(t.recipe_save).strong().color(Color32::WHITE))
-                    .fill(crate::design::ACCENT);
+                let save = mc_button(t.recipe_save).emerald();
                 let disabled_alpha = ui.visuals().disabled_alpha;
                 ui.visuals_mut().disabled_alpha = 0.45;
                 let save_response = ui.add_enabled(enabled, save.min_size(vec2(0., 34.)));
@@ -3912,7 +3857,6 @@ impl RecipeView {
                         } else {
                             Stroke::new(1.0_f32, Color32::from_gray(210))
                         })
-                        .corner_radius(6)
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.set_width(search_w);
@@ -4121,7 +4065,7 @@ impl RecipeView {
                     if ui
                         .add_enabled(
                             edit_key.is_some(),
-                            Button::new(t.recipe_edit_exact).min_size(vec2(0., 32.)),
+                            mc_button(t.recipe_edit_exact).min_size(vec2(0., 32.)),
                         )
                         .clicked()
                         && let Some(id) = edit_key
@@ -4152,7 +4096,9 @@ impl RecipeView {
                             this.removal_filter(target.clone()).is_some()
                                 && availability.writable
                                 && !availability.busy,
-                            Button::new(t.recipe_remove_from_game).min_size(vec2(0., 32.)),
+                            mc_button(t.recipe_remove_from_game)
+                                .red()
+                                .min_size(vec2(0., 32.)),
                         )
                         .clicked()
                         && let Some(filter) = this.removal_filter(target)
@@ -4165,7 +4111,9 @@ impl RecipeView {
                     if ui
                         .add_enabled(
                             this.browser.can_create(),
-                            Button::new(t.recipe_create_new).min_size(vec2(0., 32.)),
+                            mc_button(t.recipe_create_new)
+                                .emerald()
+                                .min_size(vec2(0., 32.)),
                         )
                         .clicked()
                     {
@@ -4197,7 +4145,6 @@ impl RecipeView {
                 Frame::new()
                     .fill(panel_bg)
                     .stroke(panel_border)
-                    .corner_radius(10)
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -4238,12 +4185,12 @@ impl RecipeView {
                         };
                         if let Some(code) = code {
                             Frame::new()
+                                .stroke(panel_border)
                                 .fill(if dark {
                                     crate::design::BG_DEEP
                                 } else {
                                     Color32::from_gray(242)
                                 })
-                                .corner_radius(6)
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -4270,7 +4217,6 @@ impl RecipeView {
             Frame::new()
                 .fill(panel_bg)
                 .stroke(border)
-                .corner_radius(10)
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());

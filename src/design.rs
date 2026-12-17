@@ -1,78 +1,20 @@
 use crate::Page;
 use eframe::egui::*;
 
-pub const ACCENT: Color32 = Color32::from_rgb(124, 93, 250);
-pub const BG_DEEP: Color32 = Color32::from_rgb(17, 19, 23);
-pub const BG_PANEL: Color32 = Color32::from_rgb(23, 26, 33);
-pub const BG_CARD: Color32 = Color32::from_rgb(27, 30, 38);
-pub const BORDER_DARK: Color32 = Color32::from_rgb(44, 51, 62);
-
-pub fn visuals(light: bool) -> Visuals {
-    let mut v = if light {
-        Visuals::light()
-    } else {
-        Visuals::dark()
-    };
-    if light {
-        v.panel_fill = Color32::WHITE;
-        v.extreme_bg_color = Color32::from_gray(245);
-        v.faint_bg_color = Color32::from_gray(236);
-    } else {
-        v.panel_fill = BG_PANEL;
-        v.extreme_bg_color = BG_DEEP;
-        v.faint_bg_color = BG_CARD;
-        v.weak_text_color = Some(Color32::from_rgb(142, 148, 160));
-        v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(229, 231, 235);
-        v.widgets.inactive.fg_stroke.color = Color32::from_rgb(229, 231, 235);
-        v.widgets.inactive.bg_fill = BG_CARD;
-        v.widgets.inactive.weak_bg_fill = BG_CARD;
-        v.widgets.hovered.bg_fill = Color32::from_rgb(34, 38, 48);
-        v.widgets.active.bg_fill = Color32::from_rgb(41, 46, 58);
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_DARK);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_DARK);
-    }
-    v.selection.bg_fill = ACCENT;
-    v.selection.stroke.color = Color32::WHITE;
-    for w in [
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.corner_radius = 6.into();
-        w.expansion = 0.;
-    }
-    v
-}
-
+use crate::ui::mc_theme as mc;
+pub use crate::ui::mc_theme::{ACCENT, BG_CARD, BG_DEEP, BG_PANEL, BORDER_DARK, visuals};
+#[cfg(test)]
 pub fn apply_theme(context: &Context, light: bool) {
-    context.set_visuals(visuals(light));
-    context.style_mut(|style| {
-        for key in [TextStyle::Body, TextStyle::Button] {
-            style.text_styles.insert(key, FontId::proportional(14.));
-        }
-        style.spacing.item_spacing = vec2(8., 5.);
-        style.spacing.button_padding = vec2(10., 5.);
-    });
+    mc::apply(context, light, false);
 }
-
 pub fn surface(ui: &Ui) {
     let r = ui.max_rect().expand(20.);
-    let radius = CornerRadius {
-        nw: 10,
-        ..Default::default()
-    };
-    let edge = if ui.visuals().dark_mode {
-        Color32::from_white_alpha(20)
-    } else {
-        Color32::from_black_alpha(20)
-    };
-    ui.painter().rect_filled(r, radius, ui.visuals().panel_fill);
-    // Clip the bottom and right strokes beyond the viewport.
-    ui.painter().rect_stroke(
-        Rect::from_min_max(r.min, r.max + vec2(2., 2.)),
-        radius,
-        Stroke::new(1.0_f32, edge),
+    mc::slate(ui, r);
+    ui.painter().rect(
+        r.shrink(8.),
+        0,
+        ui.visuals().panel_fill,
+        Stroke::new(1_f32, BORDER_DARK),
         StrokeKind::Inside,
     );
 }
@@ -83,7 +25,7 @@ pub fn group(ui: &mut Ui, label: &str) {
         ui.label(
             RichText::new(label)
                 .size(11.)
-                .color(Color32::from_rgb(92, 92, 96)),
+                .color(ui.visuals().weak_text_color()),
         );
     });
 }
@@ -93,19 +35,19 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, label));
     let v = ui.visuals();
-    if active {
-        ui.painter().rect_filled(r, 7, v.faint_bg_color);
-        let bar = Rect::from_min_size(r.min + vec2(0., 6.), vec2(3., r.height() - 12.));
-        ui.painter().rect_filled(bar, 2, ACCENT);
-    } else if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(r, 7, v.faint_bg_color);
-    }
-    let color = if active {
-        v.strong_text_color()
-    } else {
-        v.text_color()
-    };
-    let icon_color = if active { ACCENT } else { v.weak_text_color() };
+    mc::button_face(
+        ui.painter(),
+        r,
+        &response,
+        if active {
+            v.selection.bg_fill
+        } else {
+            mc::GRAY
+        },
+        active,
+    );
+    let color = Color32::WHITE;
+    let icon_color = if active { mc::GOLD } else { color };
     icon(
         ui.painter(),
         target,
@@ -116,7 +58,7 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
         r.left_center() + vec2(38., 0.),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(14.),
+        TextStyle::Button.resolve(ui.style()),
         color,
     );
     if response.clicked() {
@@ -126,8 +68,16 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
 
 pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str) {
     let (r, _response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
-    let muted = Color32::from_rgb(100, 106, 118);
-    let sub_color = Color32::from_rgb(78, 84, 96);
+    let muted = Color32::from_gray(174);
+    let sub_color = Color32::from_gray(149);
+    ui.painter().rect(
+        r,
+        0,
+        BG_PANEL,
+        Stroke::new(1_f32, BORDER_DARK),
+        StrokeKind::Inside,
+    );
+    mc::bevel(ui.painter(), r.shrink(1.), BG_CARD, BORDER_DARK);
     icon(
         ui.painter(),
         target,
@@ -138,7 +88,7 @@ pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str)
         pos2(r.left() + 38., r.top() + 13.),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.5),
+        TextStyle::Button.resolve(ui.style()),
         muted,
     );
     ui.painter().text(

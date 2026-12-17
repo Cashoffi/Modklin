@@ -889,7 +889,6 @@ impl RecipeView {
         Frame::new()
             .fill(card_bg)
             .stroke(card_border)
-            .corner_radius(10)
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width((width - 26.).max(160.));
@@ -943,7 +942,6 @@ impl RecipeView {
                     if let Some((label, bg, fg)) = badge {
                         Frame::new()
                             .fill(bg)
-                            .corner_radius(4)
                             .inner_margin(Margin::symmetric(7, 2))
                             .show(ui, |ui| {
                                 ui.label(RichText::new(label).size(10.5).strong().color(fg));
@@ -1155,10 +1153,9 @@ impl RecipeView {
                 let inner_frame = Frame::new()
                     .fill(EMI_SURFACE)
                     .stroke(Stroke::new(1.5_f32, Color32::from_gray(24)))
-                    .corner_radius(6)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        *ui.visuals_mut() = crate::design::visuals(true);
+                        *ui.visuals_mut() = crate::design::visuals(false);
                         ui.set_width(ui.available_width());
                         let mut size = if let Some(g) = b.grid {
                             vec2((g.width * 18 + 44) as f32, (g.height * 18) as f32)
@@ -1373,7 +1370,7 @@ impl RecipeView {
                                 ui.painter().rect_stroke(
                                     rect,
                                     0.,
-                                    Stroke::new(2_f32, crate::design::ACCENT),
+                                    Stroke::new(2_f32, mc::GOLD),
                                     StrokeKind::Inside,
                                 );
                             }
@@ -1563,7 +1560,6 @@ impl RecipeView {
                 Frame::new()
                     .fill(strip_bg)
                     .stroke(strip_border)
-                    .corner_radius(6)
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());

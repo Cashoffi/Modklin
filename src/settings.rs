@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::{choice, mc_button, mc_panel_frame};
 use crate::{
     github::{self, Error, Event, vault},
     locale::{Language, SettingsText, Text},
@@ -23,7 +24,7 @@ pub struct Settings {
     pub language: Language,
     pub light: bool,
     pub scale: f32,
-    pixel_everywhere: bool,
+    pub pixel_everywhere: bool,
     folder: PathBuf,
     pub reopen: bool,
     pub name: String,
@@ -258,7 +259,7 @@ impl Panel {
             ui.label(l.hint);
             ui.horizontal_wrapped(|ui| {
                 ui.heading(code);
-                if ui.button(l.copy).clicked() {
+                if ui.add(mc_button(l.copy)).clicked() {
                     ui.ctx().copy_text(code.clone());
                 }
                 ui.hyperlink_to(l.verify, url);
@@ -270,14 +271,14 @@ impl Panel {
             }
             if self.job.is_some() {
                 ui.spinner();
-                if self.cancel.is_some() && ui.button(t.cancel).clicked() {
+                if self.cancel.is_some() && ui.add(mc_button(t.cancel)).clicked() {
                     self.stop();
                 }
             } else {
-                if self.account.is_none() && ui.button(l.login).clicked() {
+                if self.account.is_none() && ui.add(mc_button(l.login)).clicked() {
                     self.login(ui.ctx());
                 }
-                if self.stored && self.job.is_none() && ui.button(l.logout).clicked() {
+                if self.stored && self.job.is_none() && ui.add(mc_button(l.logout)).clicked() {
                     self.run(ui.ctx(), || {
                         vault::remove()?;
                         Ok(None)
@@ -309,8 +310,8 @@ impl Panel {
         }
         ui.label(l.visibility);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut s.public, false, l.private);
-            ui.selectable_value(&mut s.public, true, l.public);
+            choice(ui, &mut s.public, false, l.private);
+            choice(ui, &mut s.public, true, l.public);
         });
         ui.checkbox(&mut s.ignore, l.ignore);
         ui.label(l.path);
@@ -336,91 +337,80 @@ impl Panel {
                 .into_iter()
                 .enumerate()
             {
-                ui.selectable_value(&mut self.tab, idx, label);
+                choice(ui, &mut self.tab, idx, label);
             }
         });
         ui.add_space(8.);
         egui::ScrollArea::vertical()
             .id_salt(self.tab)
             .show(ui, |ui| {
-                egui::Frame::group(ui.style())
-                    .inner_margin(14)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 8.;
-                        match self.tab {
-                            0 => {
-                                ui.strong(t.interface_language);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.selectable_value(
-                                        &mut s.language,
-                                        Language::English,
-                                        l.english,
-                                    );
-                                    ui.selectable_value(
-                                        &mut s.language,
-                                        Language::Russian,
-                                        l.russian,
-                                    );
+                mc_panel_frame(ui).inner_margin(14).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.;
+                    match self.tab {
+                        0 => {
+                            ui.strong(t.interface_language);
+                            ui.horizontal_wrapped(|ui| {
+                                choice(ui, &mut s.language, Language::English, l.english);
+                                choice(ui, &mut s.language, Language::Russian, l.russian);
+                            });
+                            ui.strong(t.theme);
+                            ui.horizontal(|ui| {
+                                choice(ui, &mut s.light, false, t.dark);
+                                choice(ui, &mut s.light, true, t.light);
+                            });
+                            ui.label(l.scale);
+                            egui::ComboBox::from_id_salt("interface_scale")
+                                .selected_text(format!("{:.0}%", s.scale * 100.0))
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for percent in (85..=150).step_by(5) {
+                                        ui.selectable_value(
+                                            &mut s.scale,
+                                            percent as f32 / 100.0,
+                                            format!("{percent}%"),
+                                        );
+                                    }
                                 });
-                                ui.strong(t.theme);
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(&mut s.light, false, t.dark);
-                                    ui.selectable_value(&mut s.light, true, t.light);
-                                });
-                                ui.label(l.scale);
-                                egui::ComboBox::from_id_salt("interface_scale")
-                                    .selected_text(format!("{:.0}%", s.scale * 100.0))
-                                    .width(120.0)
-                                    .show_ui(ui, |ui| {
-                                        for percent in (85..=150).step_by(5) {
-                                            ui.selectable_value(
-                                                &mut s.scale,
-                                                percent as f32 / 100.0,
-                                                format!("{percent}%"),
-                                            );
-                                        }
-                                    });
-                                ui.label(l.font);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.selectable_value(&mut s.pixel_everywhere, true, l.all);
-                                    ui.selectable_value(&mut s.pixel_everywhere, false, l.titles);
-                                });
-                                ui.separator();
-                                ui.label(l.folder);
-                                path_edit(ui, &mut s.folder, "", l.pick, true);
-                                ui.checkbox(&mut s.reopen, l.last);
-                            }
-                            1 => self.github(ui, t, &l, s),
-                            2 => {
-                                ui.strong(l.editor);
-                                path_edit(ui, &mut s.editor, l.system, l.pick, false);
-                                if ui.checkbox(&mut s.remember, l.filters).changed() && !s.remember
-                                {
-                                    s.filters = Filters::default();
-                                }
-                            }
-                            _ => {
-                                ui.heading(format!("Modklin {}", env!("CARGO_PKG_VERSION")));
-                                ui.hyperlink("https://github.com/Cashoffi/Modklin");
-                                ui.separator();
-                                if ui.button(l.open).clicked() {
-                                    self.folder_error = eframe::storage_dir("Modklin")
-                                        .and_then(|p| {
-                                            std::fs::create_dir_all(&p).ok()?;
-                                            Command::new("explorer.exe").arg(p).spawn().ok()
-                                        })
-                                        .is_none();
-                                }
-                                if self.folder_error {
-                                    ui.label(l.failed);
-                                }
-                                if ui.button(l.reset).clicked() {
-                                    s.reset();
-                                }
+                            ui.label(l.font);
+                            ui.horizontal_wrapped(|ui| {
+                                choice(ui, &mut s.pixel_everywhere, true, l.all);
+                                choice(ui, &mut s.pixel_everywhere, false, l.titles);
+                            });
+                            ui.separator();
+                            ui.label(l.folder);
+                            path_edit(ui, &mut s.folder, "", l.pick, true);
+                            ui.checkbox(&mut s.reopen, l.last);
+                        }
+                        1 => self.github(ui, t, &l, s),
+                        2 => {
+                            ui.strong(l.editor);
+                            path_edit(ui, &mut s.editor, l.system, l.pick, false);
+                            if ui.checkbox(&mut s.remember, l.filters).changed() && !s.remember {
+                                s.filters = Filters::default();
                             }
                         }
-                    });
+                        _ => {
+                            ui.heading(format!("Modklin {}", env!("CARGO_PKG_VERSION")));
+                            ui.hyperlink("https://github.com/Cashoffi/Modklin");
+                            ui.separator();
+                            if ui.add(mc_button(l.open)).clicked() {
+                                self.folder_error = eframe::storage_dir("Modklin")
+                                    .and_then(|p| {
+                                        std::fs::create_dir_all(&p).ok()?;
+                                        Command::new("explorer.exe").arg(p).spawn().ok()
+                                    })
+                                    .is_none();
+                            }
+                            if self.folder_error {
+                                ui.label(l.failed);
+                            }
+                            if ui.add(mc_button(l.reset)).clicked() {
+                                s.reset();
+                            }
+                        }
+                    }
+                });
             });
     }
 }
@@ -478,6 +468,8 @@ mod tests {
     fn settings_tabs_both_languages() {
         for language in [Language::Russian, Language::English] {
             let ctx = Context::default();
+            crate::ui::mc_theme::install(&ctx);
+            crate::design::apply_theme(&ctx, false);
             let mut panel = Panel {
                 started: true,
                 ..Default::default()
@@ -532,7 +524,7 @@ fn path_edit(ui: &mut Ui, path: &mut PathBuf, hint: &str, pick: &str, folder: bo
         {
             *path = value.into();
         }
-        if ui.button(pick).clicked() {
+        if ui.add(mc_button(pick)).clicked() {
             let d = rfd::FileDialog::new();
             if let Some(p) = if folder {
                 d.pick_folder()

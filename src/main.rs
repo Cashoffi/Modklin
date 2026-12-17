@@ -12,6 +12,9 @@ mod crafttweaker_gen;
 mod crash_analyzer;
 mod crash_view;
 mod design;
+mod ui {
+    pub mod mc_theme;
+}
 mod diagnostics;
 #[allow(dead_code)]
 mod dump_registries;
@@ -204,7 +207,8 @@ impl Modklin {
             light_theme,
         );
         context.egui_ctx.set_zoom_factor(settings.scale);
-        design::apply_theme(&context.egui_ctx, settings.light);
+        ui::mc_theme::install(&context.egui_ctx);
+        ui::mc_theme::apply(&context.egui_ctx, settings.light, settings.pixel_everywhere);
         let logo_texture = load_logo_texture(&context.egui_ctx);
         let recent = context
             .storage
@@ -465,7 +469,6 @@ impl Modklin {
         egui::Frame::new()
             .fill(card_bg)
             .stroke(border)
-            .corner_radius(10)
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -503,7 +506,6 @@ impl Modklin {
                         let resp = egui::Frame::new()
                             .fill(inner_card_bg)
                             .stroke(border)
-                            .corner_radius(8)
                             .inner_margin(egui::Margin::symmetric(16, 14))
                             .show(ui, |ui| {
                                 ui.set_width((w - 34.0).max(120.0));
@@ -514,7 +516,6 @@ impl Modklin {
                                         } else {
                                             egui::Color32::from_gray(235)
                                         })
-                                        .corner_radius(8)
                                         .inner_margin(egui::Margin::same(10))
                                         .show(ui, |ui| {
                                             let (icon_rect, _) = ui.allocate_exact_size(
@@ -708,7 +709,6 @@ impl Modklin {
         egui::Frame::new()
             .fill(card_bg)
             .stroke(border)
-            .corner_radius(8)
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -726,11 +726,15 @@ impl Modklin {
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui, text: &Text) {
-        let light = self.settings.light;
+        let old_theme = (self.settings.light, self.settings.pixel_everywhere);
         let scale = self.settings.scale;
         self.preferences.show(ui, text, &mut self.settings);
-        if light != self.settings.light {
-            design::apply_theme(ui.ctx(), self.settings.light);
+        if old_theme != (self.settings.light, self.settings.pixel_everywhere) {
+            ui::mc_theme::apply(
+                ui.ctx(),
+                self.settings.light,
+                self.settings.pixel_everywhere,
+            );
         }
         if scale != self.settings.scale {
             ui.ctx().set_zoom_factor(self.settings.scale);
@@ -748,6 +752,7 @@ impl Modklin {
                     .inner_margin(egui::Margin::symmetric(12, 16)),
             )
             .show(context, |ui| {
+                ui::mc_theme::slate(ui, ui.max_rect().expand(16.));
                 ui.set_width(216.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.horizontal(|ui| {
