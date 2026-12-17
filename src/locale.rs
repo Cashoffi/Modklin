@@ -936,6 +936,9 @@ impl Text {
 }
 
 pub struct SettingsText {
+    pub original_author: &'static str,
+    pub version_source: &'static str,
+    pub license_text: &'static str,
     pub open_cache: &'static str,
     pub releases: &'static str,
     pub later: &'static str,
@@ -989,6 +992,9 @@ impl Language {
     pub fn preferences(self) -> SettingsText {
         match self {
             Self::English => SettingsText {
+                original_author: "Original Modklin author",
+                version_source: "Source code for this version",
+                license_text: "Modklin License 1.0 (Russian)",
                 releases: "GitHub Releases",
                 later: "Later",
                 update_failed: "Installation failed. Check folder permissions or download manually.",
@@ -1039,6 +1045,9 @@ impl Language {
                 hint: "Enter this code on GitHub. Requested permissions include private repositories.",
             },
             Self::Russian => SettingsText {
+                original_author: "Автор оригинального проекта Modklin",
+                version_source: "Исходный код этой версии",
+                license_text: "Лицензия Modklin 1.0",
                 releases: "Релизы на GitHub",
                 later: "Позже",
                 update_failed: "Установка не удалась. Проверьте права на папку или скачайте вручную.",

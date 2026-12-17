@@ -41,4 +41,13 @@ jobs:
           $setup = "$out/Modklin-Setup-$version-x64.exe"
           $portable = "$out/Modklin-Portable-$version-x64.zip"
           $asset = "$out/Modklin-windows-x86_64.exe"
-          gh release create $tag $setup $portable $asset --target $env:GITHUB_SHA --title "Modklin $version" --notes "Windows x64. Run Setup to install, or extract Portable to a writable folder. The standalone EXE is used by the built-in updater."
+          $notes = @(
+            'Windows x64. Run Setup to install, or extract Portable to a writable folder. The standalone EXE is used by the built-in updater.'
+            ''
+            'Original Modklin author — **Cashoffi**'
+            ''
+            '[Original project](https://github.com/Cashoffi/Modklin)'
+            ''
+            "[Source code for this version]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA)"
+          ) -join "`n"
+          gh release create $tag $setup $portable $asset "$out/LICENSE" "$out/NOTICE.txt" --target $env:GITHUB_SHA --title "Modklin $version" --notes $notes

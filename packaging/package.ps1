@@ -36,11 +36,22 @@ $stage = (New-Item -ItemType Directory -Path "target/portable-$([guid]::NewGuid(
 New-Item -ItemType Directory -Path "$stage/assets" | Out-Null
 Copy-Item -LiteralPath $exe -Destination "$stage/Modklin.exe"
 Copy-Item -LiteralPath LICENSE -Destination $stage
+$sourceRepo = $metadata.packages[0].repository
+if ($env:GITHUB_ACTIONS -eq 'true') { $sourceRepo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" }
+$notice = @(
+    'Original Modklin author - Cashoffi'
+    'Original project - https://github.com/Cashoffi/Modklin'
+    "Source code for this version - $sourceRepo/tree/v$version"
+    'Modklin License 1.0 - see LICENSE'
+)
+$notice | Set-Content -LiteralPath "$stage/NOTICE.txt" -Encoding utf8
+$notice | Set-Content -LiteralPath "$out/NOTICE.txt" -Encoding utf8
+Copy-Item -LiteralPath LICENSE -Destination $out
 Copy-Item -LiteralPath assets/Tiny5-OFL.txt,assets/Onest-OFL.txt,assets/fonts.md,assets/prism-icons.md -Destination "$stage/assets"
 New-Item -ItemType File -Path "$stage/Modklin.portable" | Out-Null
 Compress-Archive -Path "$stage/*" -DestinationPath "$out/Modklin-Portable-$version-x64.zip" -Force
 Copy-Item -LiteralPath $exe -Destination "$out/Modklin-windows-x86_64.exe"
-& $compiler /Qp "/DAppVersion=$version" "/DBinary=$exe" "/O$out" "$root/packaging/Modklin.iss"
+& $compiler /Qp "/DAppVersion=$version" "/DBinary=$exe" "/DNotice=$stage/NOTICE.txt" "/O$out" "$root/packaging/Modklin.iss"
 if ($LASTEXITCODE) { throw 'Setup build failed' }
 Assert-ModklinMetadata "$out/Modklin-Setup-$version-x64.exe"
 Write-Host "Modklin $version packages: $out"

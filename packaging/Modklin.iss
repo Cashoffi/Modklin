@@ -33,6 +33,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 [Files]
 Source: "{#Binary}"; DestDir: "{app}"; DestName: "Modklin.exe"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"
+Source: "{#Notice}"; DestDir: "{app}"; DestName: "NOTICE.txt"
 Source: "..\assets\*-OFL.txt"; DestDir: "{app}\assets"
 Source: "..\assets\fonts.md"; DestDir: "{app}\assets"
 Source: "..\assets\prism-icons.md"; DestDir: "{app}\assets"

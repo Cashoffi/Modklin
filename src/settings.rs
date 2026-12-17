@@ -557,7 +557,19 @@ impl Panel {
                         }
                         _ => {
                             ui.heading(format!("Modklin {}", env!("CARGO_PKG_VERSION")));
+                            ui.label(format!("{} — Cashoffi", l.original_author));
                             ui.hyperlink("https://github.com/Cashoffi/Modklin");
+                            ui.hyperlink_to(
+                                l.version_source,
+                                concat!(
+                                    env!("CARGO_PKG_REPOSITORY"),
+                                    "/tree/v",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
+                            );
+                            ui.collapsing(l.license_text, |ui| {
+                                ui.label(include_str!("../LICENSE"));
+                            });
                             ui.separator();
                             let data = portable_data()
                                 .map(PathBuf::from)
@@ -663,6 +675,11 @@ mod tests {
                         .show(ctx, |ui| panel.show(ui, language.text(), &mut s));
                 });
                 assert!(!output.shapes.is_empty());
+                if tab == 3 {
+                    assert!(output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("Cashoffi") && text.galley.text().contains(language.preferences().original_author))
+                    }));
+                }
                 if tab == 0 {
                     assert!(output.shapes.iter().any(|shape| {
                         matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "100%")

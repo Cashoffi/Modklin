@@ -2,7 +2,9 @@
 name = "modklin"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+authors = ["Cashoffi"]
+repository = "https://github.com/Cashoffi/Modklin"
+license-file = "LICENSE"
 
 [dependencies]
 base64 = "0.22"
