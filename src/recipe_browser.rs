@@ -889,7 +889,7 @@ impl RecipeView {
         Frame::new()
             .fill(card_bg)
             .stroke(card_border)
-            .inner_margin(Margin::same(12))
+            .inner_margin(Margin::same(7))
             .show(ui, |ui| {
                 ui.set_width((width - 26.).max(160.));
                 // Card Header: Station icon + Title + Mode/Status badge | Pagination or Clear button
@@ -1051,7 +1051,7 @@ impl RecipeView {
                 });
                 ui.add_space(8.);
 
-                // Center: original light-gray EMI machine PNG inside clean frame
+                // Preserve machine coordinates and the original EMI background.
                 let modern = self.profile.format == crate::mc_version_profile::Format::Components;
                 if b.current != Some(key) {
                     if let Some(creation) = &mut b.creation {
@@ -1150,6 +1150,59 @@ impl RecipeView {
                             .changed();
                     });
                 }
+                // Keep the exact ID and copy action directly above the machine.
+                let caption = if b.creating() {
+                    &c.id
+                } else if b.editing && !self.draft.id.is_empty() {
+                    &self.draft.id
+                } else if r.source == recipe_dump::Source::BridgeFurnace {
+                    &r.id
+                } else {
+                    &resolved_id
+                };
+                let strip_bg = if status == RecipeStatus::Removed && !b.creating() {
+                    Color32::from_rgb(48, 22, 26)
+                } else if dark {
+                    mc::BG_DEEP
+                } else {
+                    Color32::from_gray(236)
+                };
+                let strip_border = if status == RecipeStatus::Removed && !b.creating() {
+                    Stroke::new(1.0_f32, Color32::from_rgb(128, 52, 60))
+                } else {
+                    card_border
+                };
+                Frame::new()
+                    .fill(strip_bg)
+                    .stroke(strip_border)
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let mut rt = RichText::new(caption).monospace().size(11.5);
+                            if status == RecipeStatus::Removed && !b.creating() {
+                                rt = rt.strikethrough().color(Color32::from_rgb(245, 165, 165));
+                            } else {
+                                rt = rt.color(ui.visuals().weak_text_color());
+                            }
+                            let text_w = (ui.available_width() - 32.).max(60.);
+                            ui.allocate_ui(vec2(text_w, 18.), |ui| {
+                                ui.add(Label::new(rt).truncate()).on_hover_text(caption);
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if crate::design::small_icon_button(
+                                    ui,
+                                    true,
+                                    crate::design::paint_copy,
+                                )
+                                .on_hover_text(t.recipe_copy)
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(caption.clone());
+                                }
+                            });
+                        });
+                    });
                 let inner_frame = Frame::new()
                     .fill(EMI_SURFACE)
                     .stroke(Stroke::new(1.5_f32, Color32::from_gray(24)))
@@ -1535,59 +1588,6 @@ impl RecipeView {
                 }
                 ui.add_space(8.);
 
-                // Card Footer: ID strip + copy button + grouped warning
-                let caption = if b.creating() {
-                    &c.id
-                } else if b.editing && !self.draft.id.is_empty() {
-                    &self.draft.id
-                } else if r.source == recipe_dump::Source::BridgeFurnace {
-                    &r.id
-                } else {
-                    &resolved_id
-                };
-                let strip_bg = if status == RecipeStatus::Removed && !b.creating() {
-                    Color32::from_rgb(48, 22, 26)
-                } else if dark {
-                    Color32::from_rgb(20, 23, 29)
-                } else {
-                    Color32::from_gray(236)
-                };
-                let strip_border = if status == RecipeStatus::Removed && !b.creating() {
-                    Stroke::new(1.0_f32, Color32::from_rgb(128, 52, 60))
-                } else {
-                    card_border
-                };
-                Frame::new()
-                    .fill(strip_bg)
-                    .stroke(strip_border)
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let mut rt = RichText::new(caption).monospace().size(11.5);
-                            if status == RecipeStatus::Removed && !b.creating() {
-                                rt = rt.strikethrough().color(Color32::from_rgb(245, 165, 165));
-                            } else {
-                                rt = rt.color(ui.visuals().weak_text_color());
-                            }
-                            let text_w = (ui.available_width() - 32.).max(60.);
-                            ui.allocate_ui(vec2(text_w, 18.), |ui| {
-                                ui.add(Label::new(rt).truncate()).on_hover_text(caption);
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if crate::design::small_icon_button(
-                                    ui,
-                                    true,
-                                    crate::design::paint_copy,
-                                )
-                                .on_hover_text(t.recipe_copy)
-                                .clicked()
-                                {
-                                    ui.ctx().copy_text(caption.clone());
-                                }
-                            });
-                        });
-                    });
                 if !b.creating()
                     && let Some(raw) = &r.raw_json
                 {

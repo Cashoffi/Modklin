@@ -1045,6 +1045,15 @@ impl ConfigEditor {
         self.advancements.invalidate();
     }
 
+    pub fn leave_recipes(&mut self) {
+        self.recipe_view.leave_builder();
+        self.stages.gate = None;
+        self.recipe_visible = false;
+        self.recipe_registry_requested = false;
+    }
+    pub fn recipes_open(&self) -> bool {
+        self.recipe_visible
+    }
     fn catalog_open(&self) -> bool {
         self.screen.is_none()
             && !self.recipe_visible
@@ -1481,10 +1490,8 @@ impl ConfigEditor {
                 self.recipe_visible = false;
                 return;
             }
-            let header_action =
-                self.recipe_view
-                    .show_header(ui, t, self.registry.index.as_ref(), &assets);
-            ui.separator();
+            self.recipe_view
+                .show_header(ui, t, self.registry.index.as_ref(), &assets);
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, t.config_error)
                     .on_hover_text(error.to_string());
@@ -1502,13 +1509,8 @@ impl ConfigEditor {
                 mode,
                 project.minecraft.as_deref(),
             );
-            match header_action.or(body_action) {
+            match body_action {
                 Some(recipe_view::Action::Gate(gate)) => self.stages.gate = Some(*gate),
-                Some(recipe_view::Action::Close) => {
-                    self.stages.gate = None;
-                    self.recipe_visible = false;
-                    self.recipe_registry_requested = false;
-                }
                 Some(recipe_view::Action::Build) => self.build_registry(ui.ctx(), project, root),
                 Some(recipe_view::Action::Sync(entries, affected)) => {
                     if busy || !writable {
@@ -2555,7 +2557,15 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     output = frame(&mut editor, vec![]);
                 }
-                assert!(position(&output, text.recipe_code).is_none());
+                assert!(position(&output, text.recipe_json).is_none());
+                if size.x >= 960. {
+                    let preview = position(&output, text.recipe_preview_title).unwrap();
+                    let edit = position(&output, text.recipe_edit_exact).unwrap();
+                    let create = position(&output, text.recipe_create_new).unwrap();
+                    assert!(
+                        preview.y < edit.y && edit.x < create.x && (edit.y - create.y).abs() < 2.
+                    );
+                }
                 if size.x >= 1920. {
                     click(
                         &mut editor,
@@ -2563,7 +2573,7 @@ mod tests {
                     );
                     for _ in 0..100 {
                         output = frame(&mut editor, vec![]);
-                        if position(&output, text.recipe_code).is_some() {
+                        if position(&output, text.recipe_json).is_some() {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(5));
@@ -2670,8 +2680,9 @@ mod tests {
                 }
 
                 let output = frame(&mut editor, vec![]);
-                let close = position(&output, text.config_close).unwrap();
-                click(&mut editor, close);
+                assert!(position(&output, text.config_close).is_none());
+                assert!(editor.recipes_open());
+                editor.leave_recipes();
                 assert!(!editor.recipe_visible);
             }
         }

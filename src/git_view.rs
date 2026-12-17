@@ -278,6 +278,7 @@ struct Update {
 }
 #[derive(Default)]
 pub struct GitView {
+    checked: Option<std::time::Instant>,
     login: String,
     invitation: Option<Invitation>,
     picker: Picker,
@@ -298,6 +299,23 @@ pub struct GitView {
 impl GitView {
     pub fn busy(&self) -> bool {
         self.writing
+    }
+    pub fn refresh_status(&mut self, ctx: &Context, root: &Path, settings: &Settings) {
+        let interval = std::time::Duration::from_secs(10);
+        if self.job.is_none() && self.checked.is_none_or(|last| last.elapsed() >= interval) {
+            self.start(ctx, root, settings.clone(), Action::Status);
+        }
+        ctx.request_repaint_after(interval);
+    }
+    pub fn summary(&self, t: &Text) -> String {
+        match &self.state {
+            Some(s) if s.initialized => {
+                format!("{} • {} {}", s.branch, s.changes.len(), t.git_changes)
+            }
+            Some(_) => t.git_none.into(),
+            None if self.error.is_some() => t.git_error.into(),
+            None => t.git_wait.into(),
+        }
     }
     pub fn leave(&mut self) {
         self.active = false;
@@ -349,6 +367,7 @@ impl GitView {
         self.job = None;
         self.writing = false;
         self.history = History::default();
+        self.checked = Some(std::time::Instant::now());
         self.state = match result.state {
             Ok(s) => Some(s),
             Err(e) => {
@@ -777,4 +796,20 @@ fn error_text(e: Error, l: &GitText, vault: &'static str) -> &'static str {
         Error::Branch => l.no_branch,
         Error::InvalidBranch => l.invalid,
     }
+}
+
+#[test]
+fn shell_git_summary() {
+    let t = crate::Language::English.text();
+    let mut git = GitView {
+        state: Some(State::default()),
+        ..Default::default()
+    };
+    assert_eq!(git.summary(t), "No repository");
+    git.state = Some(State {
+        initialized: true,
+        branch: "feature/demo".into(),
+        ..Default::default()
+    });
+    assert_eq!(git.summary(t), "feature/demo • 0 changed");
 }

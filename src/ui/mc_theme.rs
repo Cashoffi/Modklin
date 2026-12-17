@@ -53,15 +53,12 @@ pub fn visuals(light: bool) -> Visuals {
 }
 
 fn pixel() -> FontFamily {
-    FontFamily::Name("Modklin Pixel".into())
+    FontFamily::Name("Tiny5".into())
 }
 fn fonts(all: bool) -> FontDefinitions {
     let mut f = FontDefinitions::default();
     for (name, data) in [
-        (
-            "Modklin Pixel",
-            include_bytes!("../../assets/ModklinPixel.ttf").as_slice(),
-        ),
+        ("Tiny5", include_bytes!("../../assets/Tiny5.ttf").as_slice()),
         ("Onest", include_bytes!("../../assets/Onest.ttf").as_slice()),
     ] {
         f.font_data
@@ -69,18 +66,12 @@ fn fonts(all: bool) -> FontDefinitions {
     }
     let mut names = f.families[&FontFamily::Proportional].clone();
     names.insert(0, "Onest".into());
-    names.insert(0, "Modklin Pixel".into());
+    names.insert(0, "Tiny5".into());
     f.families.insert(pixel(), names.clone());
     if !all {
         names.remove(0);
     }
     f.families.insert(FontFamily::Proportional, names);
-    if all {
-        f.families
-            .get_mut(&FontFamily::Monospace)
-            .unwrap()
-            .insert(0, "Modklin Pixel".into());
-    }
     f
 }
 
@@ -90,9 +81,10 @@ pub fn apply(ctx: &Context, light: bool, all: bool) {
     ctx.style_mut(|s| {
         s.text_styles
             .insert(TextStyle::Body, FontId::proportional(14.));
-        for (style, size) in [(TextStyle::Button, 15.), (TextStyle::Heading, 20.)] {
-            s.text_styles.insert(style, FontId::new(size, pixel()));
-        }
+        s.text_styles
+            .insert(TextStyle::Button, FontId::proportional(14.));
+        s.text_styles
+            .insert(TextStyle::Heading, FontId::new(22., pixel()));
         s.spacing.item_spacing = vec2(8., 5.);
         s.spacing.button_padding = vec2(10., 5.);
     });
@@ -372,7 +364,7 @@ mod tests {
     }
     #[test]
     fn embedded_latin_and_cyrillic() {
-        for name in ["Modklin Pixel", "Onest"] {
+        for name in ["Tiny5", "Onest"] {
             let mut f = fonts(false);
             f.families
                 .insert(FontFamily::Proportional, vec![name.into()]);
@@ -390,13 +382,24 @@ mod tests {
         }
     }
     #[test]
+    fn default_headings_only() {
+        let settings = crate::settings::Settings::default();
+        assert!(!settings.pixel_everywhere);
+        let f = fonts(settings.pixel_everywhere);
+        assert_eq!(f.families[&FontFamily::Proportional][0], "Onest");
+        assert_eq!(f.families[&pixel()][0], "Tiny5");
+    }
+    #[test]
     fn switch_modes() {
         let ctx = Context::default();
         for all in [false, true, false] {
             apply(&ctx, false, all);
             let _ = ctx.run(Default::default(), |ctx| {
                 let style = ctx.style();
-                assert_eq!(TextStyle::Button.resolve(&style).family, pixel());
+                assert_eq!(
+                    TextStyle::Button.resolve(&style).family,
+                    FontFamily::Proportional
+                );
                 assert_eq!(TextStyle::Heading.resolve(&style).family, pixel());
                 ctx.fonts_mut(|f| {
                     let width = |f: &mut epaint::text::FontsView<'_>, family| {

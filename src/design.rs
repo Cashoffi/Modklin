@@ -175,51 +175,87 @@ fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
     }
 }
 
-fn status_text(project: &crate::Project, text: &crate::Text) -> String {
-    let count = project
-        .files
-        .iter()
-        .filter(|file| file.enabled == Some(true))
-        .count();
-    let mut parts = Vec::new();
-    if let Some(version) = &project.minecraft {
-        parts.push(format!("Minecraft {version}"));
+fn status_text(
+    git: &str,
+    login: Option<&str>,
+    scale: f32,
+    mc: Option<&str>,
+    loader: Option<&str>,
+    t: &crate::Text,
+) -> (String, String) {
+    let mut left = format!("Git: {git}");
+    if let Some(user) = login {
+        left.push_str(&format!(" • @{user}"));
     }
-    if let Some(loader) = &project.loader {
-        parts.push(loader.clone());
+    let mut right = format!(
+        "Modklin v{} • {} {:.0}%",
+        env!("CARGO_PKG_VERSION"),
+        t.shell_zoom,
+        scale * 100.
+    );
+    if let Some(v) = mc {
+        right.push_str(&format!(" • Minecraft {v}"));
     }
-    parts.push(format!("{}: {count}", text.enabled_files));
-    parts.join(" · ")
+    if let Some(l) = loader {
+        right.push_str(&format!(" • {l}"));
+    }
+    (left, right)
 }
-
-pub fn status_bar(context: &Context, project: Option<&crate::Project>, text: &crate::Text) {
+pub fn status_bar(
+    context: &Context,
+    project: Option<&crate::Project>,
+    text: &crate::Text,
+    git: &str,
+    login: Option<&str>,
+    scale: f32,
+) {
+    let (left, right) = status_text(
+        git,
+        login,
+        scale,
+        project.and_then(|p| p.minecraft.as_deref()),
+        project.and_then(|p| p.loader.as_deref()),
+        text,
+    );
     TopBottomPanel::bottom("project_status")
         .exact_height(26.)
         .show_separator_line(false)
-        .frame(Frame::new().fill(context.style().visuals.extreme_bg_color))
+        .frame(
+            Frame::new()
+                .fill(context.style().visuals.extreme_bg_color)
+                .inner_margin(Margin::symmetric(10, 4)),
+        )
         .show(context, |ui| {
-            let r = ui.max_rect();
-            let edge = if ui.visuals().dark_mode {
-                Color32::from_white_alpha(15)
-            } else {
-                Color32::from_black_alpha(15)
-            };
-            ui.painter()
-                .hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0_f32, edge));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(16.);
-                let line = if let Some(project) = project {
-                    status_text(project, text)
-                } else {
-                    format!(
-                        "Modklin v{} · {}",
-                        env!("CARGO_PKG_VERSION"),
-                        text.status_waiting
-                    )
-                };
-                ui.add(Label::new(RichText::new(line).size(11.).weak()).truncate());
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                ui.allocate_ui(vec2(w * 0.43, 18.), |ui| {
+                    ui.add(Label::new(RichText::new(&left).size(12.)).truncate())
+                        .on_hover_text(&left);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(Label::new(RichText::new(&right).size(12.)).truncate())
+                        .on_hover_text(&right);
+                });
             });
         });
+}
+#[test]
+fn status_lines() {
+    let t = crate::Language::English.text();
+    let (left, right) = status_text(
+        "main • 3 changed",
+        Some("alex"),
+        1.25,
+        Some("1.21.1"),
+        Some("NeoForge"),
+        t,
+    );
+    assert_eq!(left, "Git: main • 3 changed • @alex");
+    assert!(right.ends_with("Zoom 125% • Minecraft 1.21.1 • NeoForge"));
+    let t = crate::Language::Russian.text();
+    let (left, right) = status_text(t.git_none, None, 1., None, None, t);
+    assert_eq!(left, "Git: Нет репозитория");
+    assert!(right.ends_with("Масштаб 100%"));
 }
 
 fn square_in(rect: Rect) -> (Pos2, f32) {

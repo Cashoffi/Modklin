@@ -46,7 +46,6 @@ pub enum Action {
     Build,
     Sync(Vec<CustomRecipeEntry>, Vec<String>),
     Export(std::path::PathBuf, String),
-    Close,
 }
 
 pub struct Availability {
@@ -426,6 +425,14 @@ impl RecipeView {
     pub fn restore_filters(&mut self, f: crate::settings::Filters) {
         self.browser.hide_removed = f.hide_removed;
         self.browser.show_readonly = f.show_readonly;
+    }
+    pub fn can_reload(&self) -> bool {
+        !self.browser.editing
+            && self.importing.is_none()
+            && (self.browser.active || self.browser.data.is_none())
+    }
+    pub fn dump_pending(&self) -> bool {
+        self.browser.pending.is_some()
     }
     pub fn load_dump(&mut self, game: PathBuf) {
         self.icons = None;
@@ -1785,13 +1792,20 @@ impl RecipeView {
         self.editing_entry_id = None;
     }
 
+    pub fn leave_builder(&mut self) {
+        self.importing = None;
+        self.browser.resume();
+        self.show_my_recipes = false;
+        self.import_failed = false;
+        self.held = None;
+    }
     pub fn show_header(
         &mut self,
         ui: &mut Ui,
         t: &Text,
         registry: Option<&Registry>,
         assets: &Source,
-    ) -> Option<Action> {
+    ) {
         self.poll(ui.ctx());
         if self.browser.data.is_none()
             && self.browser.pending.is_none()
@@ -1865,27 +1879,26 @@ impl RecipeView {
         }
 
         self.ensure_my_recipes(&assets.game);
-        let mut close = false;
+        if self.browser.active
+            && !self.browser.editing
+            && self.browser.pending.is_none()
+            && self.browser.data.is_some()
+            && !self
+                .browser
+                .error
+                .as_ref()
+                .is_some_and(|e| e.contains("bridge_schema_version"))
+        {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
-            let breadcrumb = if self.browser.active && self.browser.creating() {
-                format!(
-                    "{} > {} > {}",
-                    t.recipe_tools, t.recipe_builder, t.recipe_mode_new_crumb
-                )
-            } else if self.browser.active && self.browser.editing {
-                format!(
-                    "{} > {} > {}",
-                    t.recipe_tools, t.recipe_builder, t.recipe_mode_editing_crumb
-                )
-            } else {
-                format!("{} > {}", t.recipe_tools, t.recipe_builder)
-            };
-            ui.label(
-                RichText::new(breadcrumb)
-                    .size(18.)
-                    .strong()
-                    .color(ui.visuals().strong_text_color()),
-            );
+            if self.browser.active && self.browser.editing {
+                ui.strong(if self.browser.creating() {
+                    t.recipe_mode_new_crumb
+                } else {
+                    t.recipe_mode_editing_crumb
+                });
+            }
             if self.browser.pending.is_some() {
                 ui.spinner();
                 ui.weak(t.recipe_loading_dump);
@@ -1923,16 +1936,6 @@ impl RecipeView {
                         }
                     });
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(mc_button(t.config_close)).clicked() {
-                    close = true;
-                    self.importing = None;
-                    self.browser.resume();
-                    self.show_my_recipes = false;
-                    self.import_failed = false;
-                    self.held = None;
-                }
-            });
         });
         if !self.show_my_recipes
             && self.browser.data.is_some()
@@ -1984,7 +1987,6 @@ impl RecipeView {
                 }
             });
         }
-        close.then_some(Action::Close)
     }
     pub fn show(
         &mut self,
@@ -3092,7 +3094,7 @@ impl RecipeView {
                     self.browser.station_query.trim().to_lowercase()
                 };
                 let mut next_cat = None;
-                let list_h = (height - if locked { 68. } else { 102. }).max(70.);
+                let list_h = (ui.available_height() - 32.).max(40.);
                 let cur_idx = self
                     .browser
                     .category
@@ -3123,23 +3125,8 @@ impl RecipeView {
                             let icon_id = browser::category_icon_id(c).to_string();
                             visible.push(icon_id.clone());
                             let active = self.browser.category == idx;
-                            let row_bg = if active {
-                                if dark {
-                                    ui.visuals().selection.bg_fill
-                                } else {
-                                    Color32::from_gray(225)
-                                }
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let row_stroke = if active {
-                                Stroke::new(2.0_f32, mc::GOLD)
-                            } else {
-                                Stroke::NONE
-                            };
+                            let background = ui.painter().add(Shape::Noop);
                             let row_frame = Frame::new()
-                                .fill(row_bg)
-                                .stroke(row_stroke)
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -3222,6 +3209,30 @@ impl RecipeView {
                             } else {
                                 Sense::click()
                             });
+                            let r = row_frame.response.rect;
+                            let fill = if active {
+                                ui.visuals().selection.bg_fill
+                            } else if resp.hovered() && !locked {
+                                mc::EDGE
+                            } else {
+                                mc::GRAY
+                            };
+                            ui.painter().set(background, Shape::rect_filled(r, 0, fill));
+                            ui.painter().rect_stroke(
+                                r,
+                                0,
+                                Stroke::new(1_f32, if active { mc::GOLD } else { mc::BORDER_DARK }),
+                                StrokeKind::Inside,
+                            );
+                            let (hi, lo) = if resp.is_pointer_button_down_on() {
+                                (mc::BORDER_DARK, mc::EDGE)
+                            } else {
+                                (
+                                    Color32::from_white_alpha(55),
+                                    Color32::from_black_alpha(110),
+                                )
+                            };
+                            mc::bevel(ui.painter(), r.shrink(1.), hi, lo);
                             resp.widget_info(|| {
                                 WidgetInfo::labeled(WidgetType::Button, !locked, &c.id)
                             });
@@ -3793,9 +3804,20 @@ impl RecipeView {
             .count();
 
         let mut center = |this: &mut Self, ui: &mut Ui, col_h: f32, visible: &mut Vec<String>| {
+            let top = ui.cursor().top();
+            let bottom = top + col_h - ui.spacing().item_spacing.y;
+            let writable = availability.writable && !availability.busy;
+            let editing = this.browser.editing;
+            let compact = ui.available_width() < 600.;
+            let row_height = if compact { 62. } else { 46. };
+            let max_card = if editing {
+                col_h
+            } else {
+                (col_h - row_height - 104.).max(100.)
+            };
             let center_scroll = ScrollArea::vertical()
                 .id_salt("recipe_center_browser_scroll")
-                .max_height(col_h);
+                .max_height(max_card);
             let center_scroll = if reset_scroll {
                 center_scroll.vertical_scroll_offset(0.)
             } else {
@@ -3844,8 +3866,8 @@ impl RecipeView {
                 // Row 1: Search bar + clear × | Segmented toggle: How to craft (R) / Uses (U)
                 let mut refilter = false;
                 ui.horizontal_wrapped(|ui| {
-                    let toggle_w = 260.;
-                    let search_w = (ui.available_width() - toggle_w - 30.).clamp(120., 520.);
+                    let toggle_w = 78.;
+                    let search_w = (ui.available_width() - toggle_w - 30.).max(120.);
                     Frame::new()
                         .fill(if dark {
                             crate::design::BG_PANEL
@@ -3898,26 +3920,22 @@ impl RecipeView {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let is_uses = this.browser.uses == Some(true);
                         let is_craft = this.browser.uses == Some(false);
-                        let uses_btn = Button::new(RichText::new(t.recipe_mode_use).size(12.))
-                            .fill(if is_uses {
-                                crate::design::BG_CARD
-                            } else {
-                                Color32::TRANSPARENT
-                            });
-                        if ui.add(uses_btn).clicked() {
+                        if ui
+                            .add(mc_button(t.recipe_shortcuts[1]).selected(is_uses))
+                            .on_hover_text(t.recipe_mode_use)
+                            .clicked()
+                        {
                             let q = this.browser.query.trim().to_owned();
                             if !q.is_empty() {
                                 this.browser.navigate(Some(&q), true);
                                 this.browser.apply_status_filter(&this.my_recipes, registry);
                             }
                         }
-                        let craft_btn = Button::new(RichText::new(t.recipe_mode_craft).size(12.))
-                            .fill(if is_craft {
-                                crate::design::BG_CARD
-                            } else {
-                                Color32::TRANSPARENT
-                            });
-                        if ui.add(craft_btn).clicked() {
+                        if ui
+                            .add(mc_button(t.recipe_shortcuts[0]).selected(is_craft))
+                            .on_hover_text(t.recipe_mode_craft)
+                            .clicked()
+                        {
                             let q = this.browser.query.trim().to_owned();
                             if !q.is_empty() {
                                 this.browser.navigate(Some(&q), false);
@@ -3930,6 +3948,8 @@ impl RecipeView {
 
                 // Row 2: Compact filter tabs + Hide removed checkbox
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().button_padding = vec2(5., 4.);
+                    ui.spacing_mut().item_spacing.x = 4.;
                     for (st, label) in [
                         (browser::StatusFilter::All, t.recipe_tab_all.to_string()),
                         (
@@ -3966,33 +3986,21 @@ impl RecipeView {
                             refilter = true;
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.scope(|ui| {
-                            let stroke_color = if dark {
-                                Color32::from_rgb(112, 124, 146)
-                            } else {
-                                Color32::from_gray(140)
-                            };
-                            ui.visuals_mut().widgets.inactive.bg_stroke =
-                                Stroke::new(1.5_f32, stroke_color);
-                            ui.visuals_mut().widgets.hovered.bg_stroke =
-                                Stroke::new(1.5_f32, crate::design::ACCENT);
-                            if ui
-                                .checkbox(&mut this.browser.hide_removed, t.recipe_hide_removed)
-                                .changed()
-                            {
-                                refilter = true;
-                            }
-                        });
-                    });
+                    if ui
+                        .checkbox(
+                            &mut this.browser.hide_removed,
+                            RichText::new(t.recipe_hide_removed).size(12.),
+                        )
+                        .changed()
+                    {
+                        refilter = true;
+                    }
                 });
-
                 if refilter {
                     this.browser.apply_status_filter(&this.my_recipes, registry);
                 }
                 ui.add_space(8.);
 
-                let writable = availability.writable && !availability.busy;
                 if !this.browser.unlisted.is_empty() {
                     ui.strong(t.recipe_without_card);
                     let mut discard = None;
@@ -4030,179 +4038,188 @@ impl RecipeView {
                 // Dark recipe card
                 this.dump_card(ui, t, registry, visible);
                 ui.add_space(8.);
+            });
+            if editing || action.is_some() {
+                return;
+            }
+            if this.browser.current_recipe().is_none() {
+                return;
+            }
+            // Contextual action bar
+            let target = this.browser.target(registry);
+            let edit_key = target
+                .clone()
+                .or_else(|| this.removal_filter(None).map(|f| f.summary()));
+            let cur_id = edit_key.clone().unwrap_or_default();
+            let cur_status = if cur_id.is_empty() {
+                browser::RecipeStatus::Normal
+            } else {
+                browser::entry_status(&cur_id, &this.my_recipes)
+            };
 
-                if this.browser.current_recipe().is_none() {
-                    return;
+            let discard = match cur_status {
+                browser::RecipeStatus::Modified => Some(t.recipe_reset_patch),
+                browser::RecipeStatus::New => Some(t.recipe_delete_custom),
+                browser::RecipeStatus::Removed => Some(t.recipe_restore),
+                browser::RecipeStatus::Normal => None,
+            };
+            let preview_h = (bottom - ui.cursor().top() - row_height - 10.).max(60.);
+            let header = CollapsingHeader::new(t.recipe_preview_title)
+                .id_salt("recipe_script_preview")
+                .default_open(true);
+            header.show_unindented(ui, |ui| {
+                Frame::new()
+                    .fill(mc::BG_DEEP)
+                    .stroke(Stroke::new(1_f32, mc::BORDER_DARK))
+                    .inner_margin(7)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::both()
+                            .id_salt("preview_body")
+                            .min_scrolled_height(20.)
+                            .auto_shrink([false, false])
+                            .max_height((preview_h - 45.).max(24.))
+                            .show(ui, |ui| {
+                                let preview_entry = this.my_recipes.iter().find(|e| {
+                                    e.enabled
+                                        && !cur_id.is_empty()
+                                        && browser::matches_recipe_entry(e, &cur_id)
+                                });
+                                let code = if let Some(entry) = preview_entry {
+                                    let fragment = this
+                                        .automatic
+                                        .entry_fragment(entry, this.profile)
+                                        .unwrap_or_default();
+                                    Some(if this.automatic == Backend::CraftTweaker {
+                                        format!(
+                                            "// scripts/modklin/recipes.zs\n{}",
+                                            fragment.trim()
+                                        )
+                                    } else {
+                                        format!(
+                                            "// server_scripts/{}\n{}",
+                                            entry.target_file,
+                                            fragment.trim()
+                                        )
+                                    })
+                                } else if this.automatic == Backend::CraftTweaker
+                                    && this.browser.data.as_ref().is_some_and(|d| d.bridge_v1())
+                                {
+                                    this.automatic
+                                        .preview(&this.draft, this.profile, &this.next_auto_id())
+                                        .ok()
+                                } else {
+                                    None
+                                };
+                                if let Some(code) = code {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(code)
+                                                .monospace()
+                                                .size(12.)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .extend(),
+                                    );
+                                } else {
+                                    ui.weak(RichText::new(t.recipe_not_modified).size(12.));
+                                }
+                            });
+                    });
+            });
+            ui.add_space((bottom - ui.cursor().top() - row_height).max(0.));
+
+            let can_remove = matches!(
+                cur_status,
+                browser::RecipeStatus::Normal | browser::RecipeStatus::Modified
+            );
+            let count = 3 + usize::from(can_remove) + usize::from(discard.is_some());
+            ui.columns(count, |columns| {
+                let size = vec2(columns[0].available_width(), row_height);
+                for column in columns.iter_mut() {
+                    column.spacing_mut().button_padding = vec2(3., 3.);
+                    column.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
                 }
-                // Contextual action bar
-                let target = this.browser.target(registry);
-                let edit_key = target
-                    .clone()
-                    .or_else(|| this.removal_filter(None).map(|f| f.summary()));
-                let cur_id = edit_key.clone().unwrap_or_default();
-                let cur_status = if cur_id.is_empty() {
-                    browser::RecipeStatus::Normal
-                } else {
-                    browser::entry_status(&cur_id, &this.my_recipes)
-                };
-
-                ui.horizontal_wrapped(|ui| {
-                    if let Some(recipe) = this.browser.current_recipe()
-                        && ui
-                            .add_enabled(
-                                writable
-                                    && recipe.source == crate::recipe_dump::Source::RecipeManager
-                                    && crate::recipe_dump::exact_id(&recipe.id),
-                                Button::new(t.stages().gate).min_size(vec2(0., 32.)),
-                            )
-                            .clicked()
-                    {
-                        action = Some(Action::Gate(Box::new(astages_view::Gate::new(
-                            recipe,
-                            &assets.game,
-                        ))));
-                    }
-                    if ui
+                let mut iter = columns.iter_mut();
+                let ui = iter.next().unwrap();
+                if let Some(recipe) = this.browser.current_recipe()
+                    && ui
                         .add_enabled(
-                            edit_key.is_some(),
-                            mc_button(t.recipe_edit_exact).min_size(vec2(0., 32.)),
+                            writable
+                                && recipe.source == crate::recipe_dump::Source::RecipeManager
+                                && crate::recipe_dump::exact_id(&recipe.id),
+                            mc_button(t.stages().gate).min_size(size),
                         )
                         .clicked()
-                        && let Some(id) = edit_key
-                    {
-                        this.edit_target(ui.ctx(), assets, registry, id);
-                    }
+                {
+                    action = Some(Action::Gate(Box::new(astages_view::Gate::new(
+                        recipe,
+                        &assets.game,
+                    ))));
+                }
+                let ui = iter.next().unwrap();
+                if ui
+                    .add_enabled(
+                        edit_key.is_some(),
+                        mc_button(t.recipe_edit_exact).min_size(size),
+                    )
+                    .clicked()
+                    && let Some(id) = edit_key
+                {
+                    this.edit_target(ui.ctx(), assets, registry, id);
+                }
 
-                    let discard = match cur_status {
-                        browser::RecipeStatus::Modified => Some(t.recipe_reset_patch),
-                        browser::RecipeStatus::New => Some(t.recipe_delete_custom),
-                        browser::RecipeStatus::Removed => Some(t.recipe_restore),
-                        browser::RecipeStatus::Normal => None,
-                    };
-                    if let Some(label) = discard
-                        && ui
-                            .add_enabled(writable, Button::new(label).min_size(vec2(0., 32.)))
-                            .clicked()
-                    {
-                        action = Some(this.discard_patch(&cur_id, cur_status));
-                        this.browser.apply_status_filter(&this.my_recipes, registry);
-                        ui.ctx().request_repaint();
-                    }
-                    if matches!(
-                        cur_status,
-                        browser::RecipeStatus::Normal | browser::RecipeStatus::Modified
-                    ) && ui
+                if let Some(label) = discard
+                    && iter
+                        .next()
+                        .unwrap()
+                        .add_enabled(writable, mc_button(label).min_size(size))
+                        .clicked()
+                {
+                    action = Some(this.discard_patch(&cur_id, cur_status));
+                    this.browser.apply_status_filter(&this.my_recipes, registry);
+                    ui.ctx().request_repaint();
+                }
+                if can_remove
+                    && iter
+                        .next()
+                        .unwrap()
                         .add_enabled(
                             this.removal_filter(target.clone()).is_some()
                                 && availability.writable
                                 && !availability.busy,
-                            mc_button(t.recipe_remove_from_game)
-                                .red()
-                                .min_size(vec2(0., 32.)),
+                            mc_button(t.recipe_remove_from_game).red().min_size(size),
                         )
                         .clicked()
-                        && let Some(filter) = this.removal_filter(target)
-                    {
-                        action = Some(this.add_remove_filter(t, filter, this.draft.output.clone()));
-                        this.browser.apply_status_filter(&this.my_recipes, registry);
-                        ui.ctx().request_repaint();
-                    }
+                    && let Some(filter) = this.removal_filter(target)
+                {
+                    action = Some(this.add_remove_filter(t, filter, this.draft.output.clone()));
+                    this.browser.apply_status_filter(&this.my_recipes, registry);
+                    ui.ctx().request_repaint();
+                }
 
-                    if ui
-                        .add_enabled(
-                            this.browser.can_create(),
-                            mc_button(t.recipe_create_new)
-                                .emerald()
-                                .min_size(vec2(0., 32.)),
-                        )
-                        .clicked()
-                    {
-                        this.draft = Draft::default();
-                        this.editing_entry_id = None;
-                        this.template_origin = None;
-                        this.held = None;
-                        this.choose_machine = true;
-                        this.show_json = false;
-                        this.slot_index = None;
-                        this.machine_slot = None;
-                        this.reset_scroll = true;
-                        this.browser.create();
-                    }
-                });
-                ui.add_space(10.);
-
-                // Bottom KubeJS preview panel
-                let panel_bg = if dark {
-                    crate::design::BG_PANEL
-                } else {
-                    ui.visuals().faint_bg_color
-                };
-                let panel_border = if dark {
-                    Stroke::new(1.0_f32, crate::design::BORDER_DARK)
-                } else {
-                    Stroke::new(1.0_f32, Color32::from_gray(210))
-                };
-                Frame::new()
-                    .fill(panel_bg)
-                    .stroke(panel_border)
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!("</>  {}", t.recipe_preview_title))
-                                .size(12.5)
-                                .strong()
-                                .color(ui.visuals().strong_text_color()),
-                        );
-                        ui.add_space(6.);
-                        let preview_entry = this.my_recipes.iter().find(|e| {
-                            e.enabled
-                                && !cur_id.is_empty()
-                                && browser::matches_recipe_entry(e, &cur_id)
-                        });
-                        let code = if let Some(entry) = preview_entry {
-                            let fragment = this
-                                .automatic
-                                .entry_fragment(entry, this.profile)
-                                .unwrap_or_default();
-                            Some(if this.automatic == Backend::CraftTweaker {
-                                format!("// scripts/modklin/recipes.zs\n{}", fragment.trim())
-                            } else {
-                                format!(
-                                    "// server_scripts/{}\n{}",
-                                    entry.target_file,
-                                    fragment.trim()
-                                )
-                            })
-                        } else if this.automatic == Backend::CraftTweaker
-                            && this.browser.data.as_ref().is_some_and(|d| d.bridge_v1())
-                        {
-                            this.automatic
-                                .preview(&this.draft, this.profile, &this.next_auto_id())
-                                .ok()
-                        } else {
-                            None
-                        };
-                        if let Some(code) = code {
-                            Frame::new()
-                                .stroke(panel_border)
-                                .fill(if dark {
-                                    crate::design::BG_DEEP
-                                } else {
-                                    Color32::from_gray(242)
-                                })
-                                .inner_margin(Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(RichText::new(code).monospace().size(11.5));
-                                });
-                        } else {
-                            ui.weak(RichText::new(t.recipe_not_modified).size(12.));
-                        }
-                    });
+                if iter
+                    .next()
+                    .unwrap()
+                    .add_enabled(
+                        this.browser.can_create(),
+                        mc_button(t.recipe_create_new).emerald().min_size(size),
+                    )
+                    .clicked()
+                {
+                    this.draft = Draft::default();
+                    this.editing_entry_id = None;
+                    this.template_origin = None;
+                    this.held = None;
+                    this.choose_machine = true;
+                    this.show_json = false;
+                    this.slot_index = None;
+                    this.machine_slot = None;
+                    this.reset_scroll = true;
+                    this.browser.create();
+                }
             });
         };
-
         let right_panel = |this: &mut Self, ui: &mut Ui, col_h: f32| {
             let panel_bg = if dark {
                 crate::design::BG_PANEL
@@ -4220,17 +4237,18 @@ impl RecipeView {
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.set_min_height(col_h - 26.);
                     this.picker(ui, t, registry, files, availability.busy, col_h - 28.)
                 })
                 .inner
         };
 
-        let (build, items) = if width >= 960. {
-            let left_w = 220.;
-            let right_w = (width * 0.27).clamp(270., 380.);
-            let center_w = (width - left_w - right_w - 28.).max(320.);
+        let (build, items) = if width >= 820. && height >= 360. {
+            let left_w = (width * 0.21).clamp(176., 280.);
+            let right_w = (width * 0.24).clamp(192., 390.);
+            let center_w = width - left_w - right_w - 16.;
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.;
+                ui.spacing_mut().item_spacing.x = 8.;
                 ui.allocate_ui_with_layout(
                     vec2(left_w, height),
                     Layout::top_down(Align::Min),
@@ -4244,7 +4262,11 @@ impl RecipeView {
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(center_w);
-                        center(self, ui, height, &mut visible);
+                        mc::mc_panel_frame(ui).inner_margin(8).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_min_height(height - 18.);
+                            center(self, ui, height - 18., &mut visible);
+                        });
                     },
                 );
                 ui.allocate_ui_with_layout(
@@ -4542,7 +4564,7 @@ mod tests {
         };
         let _ = ctx.run(RawInput::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                let _ = view.show_header(ui, t, None, &assets);
+                view.show_header(ui, t, None, &assets);
                 let _ = view.show(
                     ui,
                     t,
@@ -5269,7 +5291,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        let _ = view.show_header(ui, t, None, &assets);
+                        view.show_header(ui, t, None, &assets);
                         let _ = view.show(
                             ui,
                             t,
@@ -5484,7 +5506,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        let _ = view.show_header(ui, t, None, &assets);
+                        view.show_header(ui, t, None, &assets);
                         let _ = view.show(
                             ui,
                             t,
@@ -5620,7 +5642,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        let _ = view.show_header(ui, t, None, &assets);
+                        view.show_header(ui, t, None, &assets);
                         let _ = view.show(
                             ui,
                             t,

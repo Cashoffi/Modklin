@@ -741,11 +741,128 @@ impl Modklin {
         }
     }
 
+    fn show_shell_header(&mut self, context: &egui::Context, t: &Text) {
+        use crate::ui::mc_theme::{mc_button, slate};
+        use egui::*;
+        let recipes = self.page == Page::Tools && self.configs.recipes_open();
+        let title = match self.page {
+            Page::Projects => t.projects,
+            Page::Files => t.files,
+            Page::Configs => t.configs,
+            Page::Tools if recipes => t.recipe_builder,
+            Page::Tools => t.recipe_tools,
+            Page::Diagnostics => t.diagnostics,
+            Page::Git => t.git().title,
+            Page::Settings => t.settings,
+        };
+        let mut refresh = false;
+        TopBottomPanel::top("shell_header")
+            .exact_height(60.)
+            .frame(Frame::new().inner_margin(Margin::symmetric(14, 7)))
+            .show(context, |ui| {
+                slate(ui, ui.max_rect().expand(14.));
+                ui.horizontal_centered(|ui| {
+                    let p = self.project.as_ref();
+                    let actions = if p.is_none() {
+                        0.
+                    } else if recipes {
+                        270.
+                    } else {
+                        235.
+                    };
+                    let width = (ui.available_width() - actions).max(85.);
+                    ui.allocate_ui_with_layout(
+                        vec2(width, 46.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.;
+                                if recipes {
+                                    if ui.link(RichText::new(t.recipe_tools).size(12.)).clicked() {
+                                        self.configs.leave_recipes();
+                                    }
+                                } else if self.page != Page::Projects
+                                    && ui
+                                        .add_enabled(
+                                            !self.git.busy(),
+                                            Link::new(RichText::new(t.projects).size(12.)),
+                                        )
+                                        .clicked()
+                                {
+                                    self.page = Page::Projects;
+                                }
+                                if recipes || self.page != Page::Projects {
+                                    let (r, _) =
+                                        ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
+                                    design::paint_chevron(
+                                        ui.painter(),
+                                        r,
+                                        true,
+                                        ui.visuals().weak_text_color(),
+                                    );
+                                }
+                                ui.add(
+                                    Label::new(RichText::new(title).weak().size(12.)).truncate(),
+                                );
+                            });
+                            let name = p.map_or_else(
+                                || t.status_waiting.to_owned(),
+                                |p| {
+                                    format!(
+                                        "{}  {}",
+                                        p.name,
+                                        p.minecraft.as_deref().unwrap_or_default()
+                                    )
+                                },
+                            );
+                            ui.add(Label::new(RichText::new(&name).heading()).truncate())
+                                .on_hover_text(name);
+                        },
+                    );
+                    if let Some(p) = p {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let free = self.pending.as_ref().is_none_or(|job| job.watch)
+                                && !self.configs.busy()
+                                && !self.configs.dirty()
+                                && !self.git.busy()
+                                && self.configs.recipe_view.can_reload();
+                            if recipes {
+                                if ui
+                                    .add_enabled(
+                                        free && !self.configs.recipe_view.dump_pending(),
+                                        mc_button(t.shell_dump).emerald(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.configs.load_dump(p.source.clone());
+                                }
+                            } else if ui
+                                .add_enabled(free, mc_button(t.git().refresh).emerald())
+                                .clicked()
+                            {
+                                refresh = true;
+                            }
+                            if ui
+                                .add_enabled(free, mc_button(t.shell_check).emerald())
+                                .clicked()
+                            {
+                                self.page = Page::Diagnostics;
+                                self.workspace.recheck = true;
+                            }
+                        });
+                    }
+                });
+            });
+        if refresh && let Some(p) = &self.project {
+            self.open(context, p.source.clone());
+        }
+    }
     fn show_sidebar(&mut self, context: &egui::Context, text: &Text) {
         egui::SidePanel::left("navigation")
             .resizable(false)
             .show_separator_line(false)
-            .exact_width(240.0)
+            .exact_width(196.0)
             .frame(
                 egui::Frame::new()
                     .fill(context.style().visuals.extreme_bg_color)
@@ -753,7 +870,7 @@ impl Modklin {
             )
             .show(context, |ui| {
                 ui::mc_theme::slate(ui, ui.max_rect().expand(16.));
-                ui.set_width(216.0);
+                ui.set_width(172.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
@@ -772,10 +889,31 @@ impl Modklin {
                 if self.git.busy() {
                     ui.disable();
                 }
-                design::group(ui, text.navigation);
-                design::navigation(ui, &mut self.page, Page::Projects, text.projects);
-                project_navigation(ui, &mut self.page, text, self.project.as_ref());
+                egui::ScrollArea::vertical()
+                    .id_salt("shell_navigation")
+                    .max_height((ui.available_height() - 84.).max(40.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        design::group(ui, text.navigation);
+                        design::navigation(ui, &mut self.page, Page::Projects, text.projects);
+                        project_navigation(ui, &mut self.page, text, self.project.as_ref());
+                    });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    let account = self
+                        .preferences
+                        .account_login()
+                        .map_or_else(|| text.shell_login.to_owned(), |user| format!("@{user}"));
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 36.],
+                            ui::mc_theme::mc_button(&account),
+                        )
+                        .on_hover_text(&account)
+                        .clicked()
+                    {
+                        self.preferences.open_git_tab();
+                        self.page = Page::Settings;
+                    }
                     design::navigation(ui, &mut self.page, Page::Settings, text.settings);
                 });
             });
@@ -815,17 +953,28 @@ impl eframe::App for Modklin {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.page = Page::Configs;
         }
-        design::status_bar(context, self.project.as_ref(), text);
-        self.show_sidebar(context, text);
+        self.preferences.restore_account(context);
         if self.page != Page::Git {
             self.git.leave();
+            if let Some(p) = self.project.as_ref().filter(|p| p.snapshot.is_some()) {
+                self.git.refresh_status(context, &p.source, &self.settings);
+            }
         }
-        egui::TopBottomPanel::top("shell_gap")
-            .exact_height(9.)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(context.style().visuals.extreme_bg_color))
-            .show(context, |_| {});
-
+        let status = if self.project.as_ref().is_some_and(|p| p.snapshot.is_some()) {
+            self.git.summary(text)
+        } else {
+            text.git_none.to_owned()
+        };
+        design::status_bar(
+            context,
+            self.project.as_ref(),
+            text,
+            &status,
+            self.preferences.account_login(),
+            self.settings.scale,
+        );
+        self.show_sidebar(context, text);
+        self.show_shell_header(context, text);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()

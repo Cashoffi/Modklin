@@ -153,6 +153,17 @@ impl Panel {
             ctx.request_repaint();
         });
     }
+    pub fn account_login(&self) -> Option<&str> {
+        self.account.as_ref().map(|u| u.login.as_str())
+    }
+    pub fn open_git_tab(&mut self) {
+        self.tab = 1;
+    }
+    pub fn restore_account(&mut self, ctx: &Context) {
+        if !self.started {
+            self.start(ctx);
+        }
+    }
     fn start(&mut self, ctx: &Context) {
         self.started = true;
         self.restoring = true;
@@ -240,9 +251,7 @@ impl Panel {
         self.restoring = false;
     }
     fn github(&mut self, ui: &mut Ui, t: &Text, l: &SettingsText, s: &mut Settings) {
-        if !self.started {
-            self.start(ui.ctx());
-        }
+        self.restore_account(ui.ctx());
         if let Some(e) = self.error {
             ui.colored_label(
                 ui.visuals().error_fg_color,

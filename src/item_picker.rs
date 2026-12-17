@@ -126,8 +126,15 @@ impl<'a> ItemPickerWidget<'a> {
             reset |= ui
                 .add_sized(
                     [width, 30.],
-                    TextEdit::singleline(&mut state.query).hint_text(t.recipe_search_name),
+                    TextEdit::singleline(&mut state.query).hint_text(
+                        if self.id == "recipe_items" && width < 220. {
+                            t.recipe_items_hint
+                        } else {
+                            t.recipe_search_name
+                        },
+                    ),
                 )
+                .on_hover_text(t.recipe_search_name)
                 .changed();
             if crate::design::icon_box(ui, vec2(28., 28.), true, state.filter == 4, |p, r, c| {
                 crate::design::paint_star(p, r, state.filter == 4, c)
@@ -228,8 +235,12 @@ impl<'a> ItemPickerWidget<'a> {
             })
             .collect();
         let width = ui.available_width();
-        let gap = 6.;
-        let columns = ((width + gap) / (44. + gap)).floor().max(1.) as usize;
+        let (minimum, gap) = if self.id == "recipe_items" {
+            (37., 4.)
+        } else {
+            (44., 6.)
+        };
+        let columns = ((width + gap) / (minimum + gap)).floor().max(1.) as usize;
         let slot = (width - columns.saturating_sub(1) as f32 * gap) / columns as f32;
         let rows = if compact {
             ((self.height - 72.) / (slot + gap)).floor().max(1.) as usize
