@@ -31,6 +31,8 @@
 | --- | --- |
 | [`settings.rs`](src/app/settings.rs) | настройки приложения, вкладки, параметры Git и фоновые задачи аккаунта. |
 | [`updater.rs`](src/app/updater.rs) | стабильные GitHub Releases, проверка SHA-256 и замена Windows EXE с резервной копией. |
+| [`dumper.rs`](src/app/dumper.rs) | метаданные Dumper, состояние дампа, проверка JAR и атомарная установка. |
+| [`dumper_releases.rs`](src/app/dumper_releases.rs) | публичные выпуски Dumper, подбор и загрузка. |
 | [`home.rs`](src/app/home.rs) | выбор сборки, недавние проекты и сортировка. |
 | [`workspace.rs`](src/app/workspace.rs) | таблица файлов, фильтры, сортировка и выделение. |
 | [`bulk.rs`](src/app/bulk.rs) | плавающая панель массовых действий. |

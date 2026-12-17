@@ -32,6 +32,10 @@ mod diagnostics;
 #[allow(dead_code)]
 #[path = "bridge/dump_registries.rs"]
 mod dump_registries;
+#[path = "app/dumper.rs"]
+mod dumper;
+#[path = "app/dumper_releases.rs"]
+mod dumper_releases;
 #[path = "mods/fabric.rs"]
 mod fabric;
 #[path = "project/folder_snapshot.rs"]

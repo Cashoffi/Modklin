@@ -65,7 +65,7 @@ fn select(release: Release, current: &Version) -> Result<Option<Update>, ()> {
     }))
 }
 
-fn get(url: &str, seconds: u64) -> Result<ureq::Body, ureq::Error> {
+pub(crate) fn get(url: &str, seconds: u64) -> Result<ureq::Body, ureq::Error> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .user_agent(concat!("Modklin/", env!("CARGO_PKG_VERSION")))
         .https_only(true)

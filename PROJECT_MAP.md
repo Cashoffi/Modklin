@@ -31,6 +31,8 @@ Application
 | --- | --- |
 | [`settings.rs`](src/app/settings.rs) | Preferences, settings tabs and account tasks |
 | [`updater.rs`](src/app/updater.rs) | GitHub release checks, SHA-256 verification and Windows executable replacement |
+| [`dumper.rs`](src/app/dumper.rs) | Dumper metadata, dump status, JAR validation and atomic installation |
+| [`dumper_releases.rs`](src/app/dumper_releases.rs) | Public Dumper releases, exact asset selection and download |
 | [`home.rs`](src/app/home.rs) | Project selection, recent projects and sorting |
 | [`workspace.rs`](src/app/workspace.rs) | File table, filters and selection |
 | [`bulk.rs`](src/app/bulk.rs) | Bulk action toolbar |
