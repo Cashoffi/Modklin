@@ -32,8 +32,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#Binary}"; DestDir: "{app}"; DestName: "Modklin.exe"; Flags: ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"
-Source: "..\README.txt"; DestDir: "{app}"
+Source: "..\LICENSE.md"; DestDir: "{app}"
+Source: "..\LICENSE.ru.md"; DestDir: "{app}"
+Source: "..\README.md"; DestDir: "{app}"
+Source: "..\README.ru.md"; DestDir: "{app}"
 Source: "{#Notice}"; DestDir: "{app}"; DestName: "NOTICE.txt"
 Source: "..\assets\*-OFL.txt"; DestDir: "{app}\assets"
 Source: "..\assets\fonts.md"; DestDir: "{app}\assets"

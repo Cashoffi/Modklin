@@ -12,17 +12,17 @@ use std::{
     thread,
 };
 
-fn license_text(language: Language) -> &'static str {
-    let (_, body) = include_str!("../LICENSE")
-        .split_once('\n')
-        .expect("license language header");
-    let (en, ru) = body
-        .split_once("Русский / English above")
-        .expect("bilingual license");
-    match language {
-        Language::English => en.trim(),
-        Language::Russian => ru.trim(),
-    }
+fn license_text(language: Language) -> String {
+    let document = match language {
+        Language::English => include_str!("../LICENSE.md"),
+        Language::Russian => include_str!("../LICENSE.ru.md"),
+    };
+    document
+        .lines()
+        .skip_while(|line| !line.starts_with("# "))
+        .map(|line| line.trim_start_matches('#').trim_start())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn portable_dir(exe: &std::path::Path) -> Option<PathBuf> {
@@ -682,6 +682,8 @@ mod tests {
             ),
         ] {
             let text = license_text(language);
+            assert!(text.starts_with("Modklin License 1.0\n\n©"));
+            assert!(!text.contains(".md)"));
             assert!(text.contains(heading));
             assert!(text.contains("© 2026 Cashoffi"));
             assert!(text.contains("https://github.com/Cashoffi/Modklin"));

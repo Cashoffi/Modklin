@@ -1,77 +1,29 @@
-English / Русский ниже
+[English](LICENSE.md) · **Русский**
 
-Modklin License 1.0
-© 2026 Cashoffi
-Original author of Modklin — Cashoffi
+# Modklin License 1.0
 
-Original Modklin project — https://github.com/Cashoffi/Modklin
-
-1. Permissions
-
-The copyright holders grant everyone permission, free of charge, to use, study, copy, modify and fork Modklin and to distribute its source code and executable builds, including modified versions, subject to the following terms. This permission applies worldwide for the duration of copyright protection as long as you comply with these terms.
-
-2. Free distribution
-
-You may not sell Modklin or any derivative version, or charge for a copy, an installer, an update, an activation key or access to any feature. You may not circumvent this restriction through mandatory donations, paid early access, subscriptions or inclusion in a paid bundle.
-
-You may use Modklin in your work, accept voluntary donations and charge for configuration or support services, provided that obtaining and using the program and its source code do not depend on payment.
-
-3. Source code availability
-
-When you distribute any version, even if you give a copy to just one person, you must provide free public access to the complete source code of that exact version. Access must require no registration, request for permission or payment. Include editable source files, build instructions and scripts, dependency versions and instructions for obtaining those dependencies. Keep the source available for as long as you distribute the version. The link must point to a specific commit, tag or release source archive. A link to the original project alone is insufficient for a modified build.
-
-You may keep personal changes private if you do not share them with anyone.
-
-4. Required attribution and links
-
-Wherever you publish the program or its source code, including download pages, fork repositories, posts containing download links and release pages, prominently display the original author's name and both links in the following form.
-
-Original author of Modklin — Cashoffi
-Original project — https://github.com/Cashoffi/Modklin
-Source code for this version — [direct link to the source code of the version you distribute]
-
-Replace the text in brackets with a working link. Keep the name Cashoffi and the link to the original project even if you rename the program, and in all subsequent forks. Contributors may also credit themselves for their changes. You may not claim to be the original author or present a fork as an official release by Cashoffi.
-
-If a platform does not support clickable links, provide the full URLs as plain text. Include this information and a copy of these terms in every package you distribute. If you send a file without a download page, include them in an accompanying message or document. Preserve author credits. Clearly identify a modified version as a fork and briefly describe the changes.
-
-5. Redistribution
-
-You must make derivative versions, including your changes, available under these same terms. You may not restrict recipients' rights to fork, modify or further distribute the program free of charge.
-
-6. Scope
-
-These terms cover the Modklin code and materials that the copyright holders make available under this license. Third-party libraries, fonts, icons and other independent components retain their own licenses. These terms do not apply to independent Minecraft modpacks or other user files created with the program unless they contain Modklin code.
-
-7. Warranties
-
-To the extent permitted by applicable law, the program is provided as is, without warranties. The copyright holders are not liable for damages to the extent that applicable law permits such a limitation of liability.
-
-
-Русский / English above
-
-Modklin License 1.0
 © 2026 Cashoffi
 Автор оригинального проекта Modklin — Cashoffi
 
 Оригинальный проект Modklin — https://github.com/Cashoffi/Modklin
 
-1. Разрешения
+## 1. Разрешения
 
 Правообладатели разрешают любому лицу бесплатно использовать, изучать, копировать и изменять Modklin, создавать форки и распространять исходные тексты и исполняемые сборки, включая изменённые версии, на следующих условиях. Разрешение действует во всём мире в течение срока действия авторских прав при соблюдении условий.
 
-2. Бесплатное распространение
+## 2. Бесплатное распространение
 
 Запрещено продавать Modklin или его производные версии, требовать плату за получение копии, установочного пакета, обновления, ключа активации либо доступа к функциям программы. Запрещено обходить это требование через обязательные пожертвования, платный ранний доступ, подписку или включение программы в платный комплект.
 
 Разрешены использование программы в работе, добровольные пожертвования и платные услуги по настройке или поддержке, если получение и использование самой программы и исходного кода не зависят от оплаты.
 
-3. Доступность исходного кода
+## 3. Доступность исходного кода
 
 При распространении любой версии, в том числе при передаче копии одному человеку, распространитель обязан обеспечить бесплатный публичный доступ к полному исходному коду именно этой версии. Доступ должен быть открыт без регистрации, запроса разрешения или оплаты. Нужны редактируемые исходники, инструкции и сценарии сборки, сведения о версиях зависимостей и способе их получения. Доступ должен сохраняться в течение всего срока распространения. Ссылка должна вести на конкретный коммит, тег или архив версии. Ссылка только на оригинальный проект недостаточна для изменённой сборки.
 
 Личные изменения, которые никому не передаются, можно хранить приватно.
 
-4. Обязательное указание автора и источника
+## 4. Обязательное указание автора и источника
 
 В каждом месте размещения программы или её исходников, включая страницы загрузки, репозитории форков, публикации со ссылкой на скачивание и страницы релизов, на видном месте укажите имя автора оригинального проекта и обе ссылки в следующем виде.
 
@@ -83,14 +35,14 @@ Modklin License 1.0
 
 Если площадка не поддерживает активные ссылки, укажите полные адреса текстом. Включите эти сведения и копию условий в каждый распространяемый комплект. При передаче файла без страницы загрузки приложите их в сопроводительном сообщении или документе. Сохраните уведомления об авторстве. Изменённую версию явно обозначьте как форк и кратко опишите изменения.
 
-5. Дальнейшее распространение
+## 5. Дальнейшее распространение
 
 Производные версии, включая внесённые изменения, должны предоставляться на этих же условиях. Запрещено ограничивать права получателей на создание форков, изменение кода и дальнейшее бесплатное распространение.
 
-6. Границы действия
+## 6. Границы действия
 
 Условия относятся к коду и материалам Modklin, которые правообладатели предоставили на этих условиях. Сторонние библиотеки, шрифты, иконки и другие самостоятельные компоненты сохраняют собственные лицензии. Условия не распространяются на независимые сборки Minecraft и другие пользовательские файлы, созданные при помощи программы, если они не содержат код Modklin.
 
-7. Гарантии
+## 7. Гарантии
 
 В пределах, допустимых применимым правом, программа предоставляется как есть, без гарантий. Правообладатели не отвечают за убытки в той мере, в которой применимое право допускает ограничение ответственности.
