@@ -4,6 +4,12 @@
 
 <!-- Add each version under its own "## x.y.z" heading in both languages before running the release workflow. -->
 
+## 0.1.1
+
+- Install, update or remove Modklin Dumper from the project sidebar. Modklin matches the Minecraft version and loader, then checks the SHA-256 checksum and JAR metadata before installation.
+- Check dump status, copy export commands and see when Fabric API is missing.
+- Edit advancement titles and descriptions in multiple languages. With KubeJS, translations are loaded from its assets. Otherwise, enable the `modklin_advancements` resource pack in Minecraft.
+
 ## 0.1.0
 
 - Inspect Prism Launcher instances, check mod dependencies and diagnose crashes from local logs.
