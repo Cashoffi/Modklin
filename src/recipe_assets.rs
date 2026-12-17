@@ -271,6 +271,29 @@ impl Source {
             } else {
                 &source
             };
+            if let Some(sprite) = id.strip_prefix("sprite/") {
+                let image = sprite.split_once(':').and_then(|(ns, path)| {
+                    if !valid_id(sprite) || path.contains("..") {
+                        return None;
+                    }
+                    let path = path
+                        .trim_start_matches("textures/")
+                        .trim_end_matches(".png");
+                    decode_icon(
+                        assets.bytes(
+                            preferred,
+                            ns,
+                            &format!("assets/{ns}/textures/{path}.png"),
+                            MAX_PNG,
+                        )?,
+                        true,
+                    )
+                });
+                if !publish((id, image)) {
+                    break;
+                }
+                continue;
+            }
             let cached = cache.as_ref().and_then(|cache| cache.get(&id, preferred));
             let picture = cached
                 .or_else(|| {

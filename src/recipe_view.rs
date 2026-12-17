@@ -614,6 +614,7 @@ impl RecipeView {
         let assets = assets.clone();
         let (sender, receiver) = mpsc::channel();
         self.icons = Some(receiver);
+        let dump = self.browser.data.clone();
         let game = self
             .browser
             .data
@@ -624,26 +625,54 @@ impl RecipeView {
             let mut fallback = vec![];
             let dump_icons = crate::bridge_v1::icon_patterns(&game);
             for (key, source) in requests {
-                let fluid = key.strip_prefix("fluid/");
-                let id = fluid.unwrap_or(&key);
-                if let Some(patterns) = &dump_icons
-                    && let Some(icon) =
-                        crate::recipe_dump::icon(&game, id, fluid.is_some(), patterns)
-                {
-                    if sender.send((key, Some(icon))).is_err() {
+                let material = if key.starts_with("chemical/") {
+                    crate::recipe_dump::Material::Chemical
+                } else {
+                    crate::recipe_dump::Material::Fluid
+                };
+                let resource = key
+                    .strip_prefix("fluid/")
+                    .or_else(|| key.strip_prefix("chemical/"));
+                let entry =
+                    resource.and_then(|id| material.catalog(dump.as_deref()?)?.entries.get(id));
+                let texture = entry.and_then(|v| v.texture.as_deref());
+                let icon = if let Some(id) = resource {
+                    crate::recipe_dump::substance_icon(
+                        &game,
+                        id,
+                        key.starts_with("chemical/"),
+                        texture,
+                        dump_icons.as_ref(),
+                    )
+                } else {
+                    dump_icons
+                        .as_ref()
+                        .and_then(|p| crate::recipe_dump::icon(&game, &key, false, p))
+                };
+                // Legacy fluids can still use their item model. Never borrow an
+                // unrelated item texture for a catalog entry with the same ID.
+                let use_pixel_fallback =
+                    texture.is_none() && (entry.is_some() || key.starts_with("chemical/"));
+                if icon.is_some() || use_pixel_fallback {
+                    if sender.send((key, icon)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
                 } else {
-                    fallback.push((key, source));
+                    fallback.push((key, source, texture.map(|v| format!("sprite/{v}"))));
                 }
             }
-            let keys: Vec<_> = fallback.iter().map(|(k, _)| k.clone()).collect();
+            let keys: Vec<_> = fallback.iter().map(|(k, _, _)| k.clone()).collect();
             let mut keys = keys.into_iter();
             assets.stream_icons(
                 fallback
                     .into_iter()
-                    .map(|(key, s)| (key.trim_start_matches("fluid/").to_owned(), s))
+                    .map(|(key, s, sprite)| {
+                        (
+                            sprite.unwrap_or_else(|| key.trim_start_matches("fluid/").to_owned()),
+                            s,
+                        )
+                    })
                     .collect(),
                 |(_, icon)| {
                     let result = (keys.next().unwrap(), icon);
@@ -921,6 +950,13 @@ impl RecipeView {
         busy: bool,
         height: f32,
     ) -> (bool, Vec<String>) {
+        let mut height = height;
+        if self.browser.active && !self.browser.editing && self.browser.data.is_some() {
+            if let Some(visible) = self.resource_picker(ui, t, height) {
+                return (false, visible);
+            }
+            height -= mc::ACTION_HEIGHT + ui.spacing().item_spacing.y;
+        }
         let Some(registry) = registry else {
             ui.weak(t.registry_hint);
             let build = ui
@@ -977,6 +1013,7 @@ impl RecipeView {
             }
         }
         if context.is_some() {
+            self.browser.filter_kind = Default::default();
             self.pending_context = context;
         }
         if self.browser.active {
@@ -1836,6 +1873,7 @@ impl RecipeView {
                 viewer: String::new(),
                 notes: vec![],
                 categories: std::mem::take(&mut m.categories).into_values().collect(),
+                resources: Default::default(),
                 fluids: Default::default(),
                 tags: Default::default(),
             }));
@@ -5174,6 +5212,7 @@ mod tests {
             mods: vec![],
             notes: vec![],
             tags: Default::default(),
+            resources: Default::default(),
             fluids: Default::default(),
             game: Default::default(),
             viewer: String::new(),

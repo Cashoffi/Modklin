@@ -23,7 +23,7 @@ fn create_fluid_counts(raw: &Value, slots: &mut [recipe_dump::Slot]) {
         };
         let mut fluids: Vec<_> = slots
             .iter_mut()
-            .filter(|s| s.fluid() && s.output() == output)
+            .filter(|s| s.fluid() && !s.extra.contains_key("amount") && s.output() == output)
             .collect();
         if fluids.is_empty() {
             continue;
@@ -155,13 +155,20 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
     }
     let mut budget = 128 * 1024 * 1024;
     let mut left = 3_000_000;
-    for key in SECTIONS {
+    for key in SECTIONS.into_iter().chain(["fluids", "chemicals"]) {
         let c = &m["capabilities"][key];
-        if key == "categories" && c.is_null() {
+        let optional = matches!(key, "fluids" | "chemicals");
+        if c.is_null()
+            && (key == "categories" || optional && !root.join(format!("{key}.json")).is_file())
+        {
             continue;
         }
-        match required(c, "status")? {
-            "complete" | "partial" => {}
+        match if optional && c.is_null() {
+            "ok"
+        } else {
+            required(c, "status")?
+        } {
+            "ok" | "complete" | "partial" => {}
             "not_requested" | "unavailable" | "error" => continue,
             _ => return Err(format!("{key}.status")),
         }
@@ -247,6 +254,47 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
         sections,
     })
 }
+
+fn parse_slots(value: &Value) -> serde_json::Result<Vec<recipe_dump::Slot>> {
+    let mut rows = value.clone();
+    let mut next = [0, 0];
+    for slot in rows.as_array_mut().into_iter().flatten() {
+        if !slot.is_object() {
+            continue;
+        }
+        let energy = slot["kind"] == "energy";
+        if let Some(amount) = slot["amount"].as_u64() {
+            slot["count"] = json!(amount);
+        }
+        if slot["entries"].is_null() || slot["entries"].as_array().is_some_and(Vec::is_empty) {
+            if let Some(tag) = slot["tag"].as_str() {
+                slot["entries"] = json!([format!("#{}", tag.trim_start_matches('#'))]);
+            } else if let Some(id) = slot["id"].as_str() {
+                slot["entries"] = json!([id]);
+            }
+        }
+        if energy {
+            for k in ["x", "y", "width", "height"] {
+                slot[k] = json!(0);
+            }
+            continue;
+        }
+        let side = usize::from(slot["role"] == "output");
+        let i = next[side];
+        next[side] += 1;
+        for (k, v) in [
+            ("x", 4 + side * 94 + i % 3 * 18),
+            ("y", 4 + i / 3 * 18),
+            ("width", 18),
+            ("height", 18),
+        ] {
+            if slot[k].is_null() {
+                slot[k] = json!(v);
+            }
+        }
+    }
+    serde_json::from_value(rows)
+}
 pub fn furnace_filter(r: &recipe_dump::Recipe) -> Option<crate::recipes::RemoveFilter> {
     if r.source != Source::BridgeFurnace {
         return None;
@@ -277,7 +325,7 @@ pub fn furnace_filter(r: &recipe_dump::Recipe) -> Option<crate::recipes::RemoveF
 fn icons_available(m: &Value) -> bool {
     matches!(
         m["capabilities"]["icons"]["status"].as_str(),
-        Some("complete" | "partial")
+        Some("ok" | "complete" | "partial")
     )
 }
 pub fn icon_patterns(game: &Path) -> Option<Value> {
@@ -434,10 +482,108 @@ impl Snapshot {
         }
         out
     }
+
+    fn substances(&self, key: &str, kind: &str) -> recipe_dump::ResourceCatalog {
+        let mut catalog = recipe_dump::ResourceCatalog {
+            // Only explicit #references should expand. A registry ID can also be a tag name.
+            tags: self
+                .tags(kind)
+                .into_iter()
+                .map(|(tag, ids)| (format!("#{}", tag.trim_start_matches('#')), ids))
+                .collect(),
+            ..Default::default()
+        };
+        let mut add = |id: &str, v: &Value| {
+            let name = |locale: &str, short: &str| {
+                [
+                    "names",
+                    "localized_names",
+                    "name",
+                    "display_name",
+                    "localized_name",
+                    "translations",
+                ]
+                .iter()
+                .find_map(|k| v[*k][locale].as_str().or(v[*k][short].as_str()))
+                .or(v[format!("name_{short}")].as_str())
+                .or(v[format!("name_{locale}")].as_str())
+                .or(v["display_name"].as_str())
+                .or(v["name"].as_str())
+                .or(v["localized_name"].as_str())
+            };
+            let en = name("en_us", "en");
+            let ru = name("ru_ru", "ru");
+            let tint = v["tint"].as_i64().map(|n| n as u32).or_else(|| {
+                v["tint"].as_str().and_then(|s| {
+                    u32::from_str_radix(s.trim_start_matches('#').trim_start_matches("0x"), 16).ok()
+                })
+            });
+            let texture = [
+                &v["texture_path"],
+                &v["texture"]["path"],
+                &v["texture"],
+                &v["still_texture"],
+                &v["texture"]["still"],
+                &v["textures"]["still"],
+                &v["icon"],
+                &v["sprite"],
+            ]
+            .into_iter()
+            .find_map(Value::as_str)
+            .map(str::to_owned);
+            for tag in v["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                catalog
+                    .tags
+                    .entry(format!("#{}", tag.trim_start_matches('#')))
+                    .or_default()
+                    .push(id.into());
+            }
+            catalog.entries.insert(
+                id.into(),
+                recipe_dump::Substance {
+                    ru: ru.or(en).unwrap_or(id).into(),
+                    en: en.or(ru).unwrap_or(id).into(),
+                    tint,
+                    texture,
+                    tags: vec![],
+                },
+            );
+        };
+        if let Some(map) = self.sections.get(key).and_then(Value::as_object) {
+            for (id, v) in map {
+                if v.is_object() {
+                    add(id, v)
+                }
+            }
+        } else {
+            for v in self.rows(key) {
+                if let Some(id) = v["id"].as_str() {
+                    add(id, v)
+                }
+            }
+        }
+        for (tag, ids) in &catalog.tags {
+            for id in ids {
+                if let Some(v) = catalog.entries.get_mut(id) {
+                    v.tags.push(tag.clone())
+                }
+            }
+        }
+        for v in catalog.entries.values_mut() {
+            v.tags.sort();
+            v.tags.dedup();
+        }
+        catalog
+    }
     pub fn dump(self, game: &Path) -> Result<Dump, String> {
         let mut categories = BTreeMap::new();
         let mut notes = vec![];
-        for key in SECTIONS {
+        for key in SECTIONS.into_iter().chain(["fluids", "chemicals"]) {
             let c = &self.manifest["capabilities"][key];
             if matches!(c["status"].as_str(), Some("partial" | "error")) {
                 notes.push(format!(
@@ -578,9 +724,7 @@ impl Snapshot {
             let r = category.recipes.last_mut().unwrap();
             let mut positioned = false;
             if row["slots"].is_array() && row["slots"].as_array().is_some_and(|a| !a.is_empty()) {
-                if let Ok(slots) =
-                    serde_json::from_value::<Vec<recipe_dump::Slot>>(row["slots"].clone())
-                {
+                if let Ok(slots) = parse_slots(&row["slots"]) {
                     positioned = true;
                     r.slots = slots
                 } else {
@@ -599,6 +743,9 @@ impl Snapshot {
             let assembly_weight = (ir.recipe_type == "create:sequenced_assembly")
                 .then(|| ir.outputs.iter().map(|out| out.chance).sum::<f64>());
             for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
+                if slot.extra.contains_key("amount") {
+                    continue;
+                }
                 let matches = |id: &str| slot.entries.iter().any(|e| e == id);
                 if let Some(total) = assembly_weight {
                     if let Some(out) = ir
@@ -658,7 +805,8 @@ impl Snapshot {
                             *e = format!("{base}:*");
                         }
                     }
-                    if slot.role == "input"
+                    if slot.material() == recipe_dump::Material::Item
+                        && slot.role == "input"
                         && let Some(v) = inputs.next()
                         && let Some(ore) = v["ore"].as_str()
                         && crate::crafttweaker_gen::ore(ore)
@@ -727,6 +875,7 @@ impl Snapshot {
         }
         let mods =
             serde_json::from_value(self.manifest["mods"].clone()).map_err(|e| e.to_string())?;
+        let fluids = self.substances("fluids", "fluid");
         Ok(Dump {
             schema_version: 1,
             game: game.into(),
@@ -740,7 +889,9 @@ impl Snapshot {
                 .iter()
                 .filter(|v| v["kind"] == "fluid")
                 .filter_map(|v| v["id"].as_str().map(str::to_owned))
+                .chain(fluids.entries.keys().cloned())
                 .collect(),
+            resources: [fluids, self.substances("chemicals", "chemical")],
         })
     }
 }
@@ -888,4 +1039,75 @@ fn contract() {
     m["capabilities"]["icons"]["file"] = json!("../x");
     save(&m);
     assert!(load(&root).is_err())
+}
+
+#[test]
+fn optional_material_sections_and_compact_slots() {
+    use recipe_dump::Material;
+    let tmp = tempfile::tempdir().unwrap();
+    let game = tmp.path();
+    let root = game.join(".modklin/dump");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut m = json!({"bridge_schema_version":1,"dump_id":"d","mc_version":"1.21.1","loader":{"id":"neoforge","version":"21"},"side":"client","tag_system":"registry_tags","mods":[]});
+    for key in SECTIONS {
+        m["capabilities"][key] = json!({"status":"unavailable"});
+    }
+    let write = |name: &str, v: &Value| std::fs::write(root.join(name), v.to_string()).unwrap();
+    write("manifest.json", &m);
+    let old = recipe_dump::load(game).unwrap();
+    assert!(old.notes.is_empty() && old.resources.iter().all(|c| c.entries.is_empty()));
+    m["capabilities"]["fluids"] = json!({"status":"ok"});
+    m["capabilities"]["chemicals"] = json!({"status":"partial"});
+    m["capabilities"]["recipes"] = json!({"status":"ok"});
+    write("manifest.json", &m);
+    write(
+        "fluids.json",
+        &json!({"fluids":[{"id":"minecraft:water","names":{"ru_ru":"Вода","en_us":"Water"},"tint":"#123456","texture":"icons/water.png","tags":["c:water"]}]}),
+    );
+    write(
+        "chemicals.json",
+        &json!({"mekanism:hydrogen":{"name":"Hydrogen","tint":-1,"tags":["#c:gas"]}}),
+    );
+    let raw = json!({"type":"demo:split","unknown":{"abc":1}});
+    write(
+        "recipes.ndjson",
+        &json!({"id":"demo:split","raw_json":raw,"slots":[
+            {"kind":"item","role":"input","entries":["demo:ore"],"x":22,"y":4,"width":18,"height":18},
+            {"kind":"fluid","role":"input","id":"minecraft:water","amount":1000},
+            {"kind":"chemical","role":"output","id":"mekanism:hydrogen","amount":200,"chance":0.25},
+            {"kind":"energy","role":"output","amount":5000},
+            {"kind":"fluid","role":"output","tag":"c:water","amount":125,"chance":1.5}
+        ]}),
+    );
+    let d = recipe_dump::load(game).unwrap();
+    let water = &d.resources[0].entries["minecraft:water"];
+    assert_eq!(water.name(true), "Вода");
+    assert_eq!(water.tint, Some(0x123456));
+    assert_eq!(water.texture.as_deref(), Some("icons/water.png"));
+    assert_eq!(d.resources[1].tags["#c:gas"], ["mekanism:hydrogen"]);
+    let r = &d.categories[0].recipes[0];
+    assert_eq!(r.raw_json.as_ref(), Some(&raw));
+    let s = &r.slots;
+    assert_eq!(s[0].entries, ["demo:ore"]);
+    assert_eq!(
+        (s[1].material(), s[1].count, s[1].output()),
+        (Material::Fluid, 1000, false)
+    );
+    assert_eq!(
+        (s[2].material(), s[2].count, s[2].chance),
+        (Material::Chemical, 200, 0.25)
+    );
+    assert_eq!(
+        (s[3].material(), s[3].count, s[3].output()),
+        (Material::Energy, 5000, true)
+    );
+    assert_eq!(s[4].entries, ["#c:water"]);
+    assert_eq!(s[4].chance, 1.5);
+    m["capabilities"]["chemicals"]["status"] = json!("unavailable");
+    write("manifest.json", &m);
+    assert!(
+        recipe_dump::load(game).unwrap().resources[1]
+            .entries
+            .is_empty()
+    );
 }

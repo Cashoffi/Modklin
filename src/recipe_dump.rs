@@ -72,6 +72,57 @@ pub struct Slot {
 fn one<T: From<u8>>() -> T {
     1.into()
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Material {
+    #[default]
+    Item,
+    Fluid,
+    Chemical,
+    Energy,
+}
+impl Material {
+    pub fn catalog(self, d: &Dump) -> Option<&ResourceCatalog> {
+        match self {
+            Self::Fluid => Some(&d.resources[0]),
+            Self::Chemical => Some(&d.resources[1]),
+            _ => None,
+        }
+    }
+    pub fn key(self, id: &str) -> String {
+        match self {
+            Self::Fluid => format!("fluid/{id}"),
+            Self::Chemical => format!("chemical/{id}"),
+            _ => id.into(),
+        }
+    }
+}
+#[derive(Default)]
+pub struct ResourceCatalog {
+    pub entries: std::collections::BTreeMap<String, Substance>,
+    pub tags: Tags,
+}
+pub struct Substance {
+    pub ru: String,
+    pub en: String,
+    pub tags: Vec<String>,
+    pub tint: Option<u32>,
+    pub texture: Option<String>,
+}
+impl Substance {
+    pub fn name(&self, ru: bool) -> &str {
+        if ru { &self.ru } else { &self.en }
+    }
+    pub fn matches(&self, id: &str, q: &str) -> bool {
+        if let Some(tag) = q.strip_prefix('#') {
+            return self.tags.iter().any(|t| t.contains(tag));
+        }
+        if let Some(ns) = q.strip_prefix('@') {
+            return id.split(':').next().unwrap_or(id).contains(ns);
+        }
+        id.contains(q) || self.ru.to_lowercase().contains(q) || self.en.to_lowercase().contains(q)
+    }
+}
 pub struct Dump {
     pub schema_version: u64,
     pub mods: Vec<ModInfo>,
@@ -81,6 +132,7 @@ pub struct Dump {
     pub viewer: String,
     pub categories: Vec<Category>,
     pub tags: Tags,
+    pub resources: [ResourceCatalog; 2],
     pub fluids: std::collections::HashSet<String>,
 }
 impl Dump {
@@ -274,6 +326,7 @@ fn load_at(game: &Path) -> Result<Dump, String> {
         notes,
         viewer,
         categories,
+        resources: Default::default(),
         fluids,
         tags,
     })
@@ -376,6 +429,36 @@ pub fn background(game: &Path, name: &str) -> Option<crate::recipe_assets::Icon>
     }
     Some(icon)
 }
+pub fn substance_icon(
+    game: &Path,
+    id: &str,
+    chemical: bool,
+    texture: Option<&str>,
+    patterns: Option<&serde_json::Value>,
+) -> Option<crate::recipe_assets::Icon> {
+    let load = |path: &str| {
+        if !path.ends_with(".png") || path.contains([':', '\\']) {
+            return None;
+        }
+        let file = crate::worldgen_rules::checked(game, &format!(".modklin/dump/{path}")).ok()?;
+        png(&file, 256)
+    };
+    if let Some(icon) = texture.and_then(load) {
+        return Some(icon);
+    }
+    let patterns = patterns?;
+    if !chemical {
+        return icon(game, id, true, patterns);
+    }
+    let (ns, path) = id.split_once(':')?;
+    let pattern = patterns["chemical_pattern"]
+        .as_str()
+        .unwrap_or("icons/chemicals/<namespace>/<path>.png");
+    if pattern.len() > 1024 || !pattern.starts_with("icons/") {
+        return None;
+    }
+    load(&pattern.replace("<namespace>", ns).replace("<path>", path))
+}
 fn png(file: &Path, max: u32) -> Option<crate::recipe_assets::Icon> {
     let bytes = read(file, &mut (8 * 1024 * 1024)).ok()?;
     let reader =
@@ -395,6 +478,23 @@ fn png(file: &Path, max: u32) -> Option<crate::recipe_assets::Icon> {
     })
 }
 impl Slot {
+    pub fn material(&self) -> Material {
+        match self.kind.as_str() {
+            "fluid" | "fluid_tag" => Material::Fluid,
+            "chemical" | "chemical_tag" => Material::Chemical,
+            "energy" => Material::Energy,
+            _ => Material::Item,
+        }
+    }
+    pub fn matches_resource(&self, d: &Dump, kind: Material, id: &str, uses: bool) -> bool {
+        if self.material() != kind || self.output() == uses {
+            return false;
+        }
+        let tags = kind.catalog(d).map_or(&d.tags, |c| &c.tags);
+        self.matches(id, tags)
+            || members(tags, id).is_some_and(|items| items.iter().any(|i| self.matches(i, tags)))
+    }
+
     pub fn set_output_percent(&mut self, count: u64, percent: f64, bonus: bool) {
         self.count = count;
         let base = if bonus { count as f64 } else { 0. };
@@ -748,6 +848,7 @@ mod tests {
             ("items/demo/tree/leaves__meta_2", 2),
             ("items/demo/tree/leaves__meta_32767", 3),
             ("other/minecraft/water", 4),
+            ("chemicals/demo/gas", 5),
         ] {
             let path = root.join(format!("icons/{file}.png"));
             fs::create_dir_all(path.parent().unwrap())?;
@@ -755,6 +856,35 @@ mod tests {
                 .save(path)
                 .unwrap();
         }
+        assert_eq!(
+            substance_icon(game, "demo:gas", true, None, Some(&patterns))
+                .unwrap()
+                .rgba[0],
+            5
+        );
+        assert_eq!(
+            substance_icon(
+                game,
+                "demo:gas",
+                true,
+                Some("icons/other/minecraft/water.png"),
+                None
+            )
+            .unwrap()
+            .rgba[0],
+            4
+        );
+        assert!(
+            substance_icon(
+                game,
+                "demo:gas",
+                true,
+                Some("../dump/icons/other/minecraft/water.png"),
+                None
+            )
+            .is_none()
+        );
+
         fs::write(
             root.join("manifest.json"),
             json!({"bridge_schema_version":1,"capabilities":{"icons":patterns}}).to_string(),

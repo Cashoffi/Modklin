@@ -1,12 +1,12 @@
 use super::*;
-use crate::recipe_dump::{self, Dump, Slot, Tags};
+use crate::recipe_dump::{self, Dump, Material, Slot, Substance, Tags};
 use crate::recipe_patch::{Grid as MechanicalGrid, MECHANICAL};
 use std::sync::Arc;
 
 type PageKey = (usize, usize);
 
 fn slot_summary(slot: &Slot, display: &crate::recipe_ir::OutputDisplay) -> String {
-    if !slot.fluid() {
+    if slot.material() == Material::Item {
         return display.summary.clone();
     }
     let mut volume = format!("{} mB", display.count);
@@ -162,6 +162,9 @@ pub(super) struct Browser {
     pub patch_failed: bool,
     creation: Option<Creation>,
     pub uses: Option<bool>,
+    pub filter_kind: Material,
+    tab: Material,
+    material_query: String,
     pub pick: Option<String>,
     pub pages: Vec<(usize, Vec<usize>)>,
     pub category: usize,
@@ -471,13 +474,7 @@ impl Browser {
                         represented.insert(resolved.clone());
                     }
                     let query_ok = if let Some(id) = &item_filter {
-                        let matches = |s: &Slot| {
-                            s.output() != uses
-                                && (s.matches(id, &d.tags)
-                                    || recipe_dump::members(&d.tags, id).is_some_and(|items| {
-                                        items.iter().any(|entry| s.matches(entry, &d.tags))
-                                    }))
-                        };
+                        let matches = |s: &Slot| s.matches_resource(d, self.filter_kind, id, uses);
                         r.slots.iter().any(matches)
                             || (st == RecipeStatus::Modified
                                 && replacement(&resolved, my_recipes).is_some_and(
@@ -594,13 +591,9 @@ impl Browser {
                 .filter(|(_, r)| self.show_readonly || actionable(r))
                 .filter(|(_, r)| {
                     if let Some(id) = item {
-                        r.slots.iter().any(|s| {
-                            s.output() != uses
-                                && (s.matches(id, &d.tags)
-                                    || recipe_dump::members(&d.tags, id).is_some_and(|items| {
-                                        items.iter().any(|entry| s.matches(entry, &d.tags))
-                                    }))
-                        })
+                        r.slots
+                            .iter()
+                            .any(|s| s.matches_resource(d, self.filter_kind, id, uses))
                     } else {
                         all || r.id.contains(&q)
                             || r.slots
@@ -831,7 +824,171 @@ fn paint(
         );
     }
 }
+
+fn recipe_action(ui: &Ui, resp: &Response) -> Option<bool> {
+    let hot = resp.hovered() && !ui.ctx().wants_keyboard_input();
+    if resp.secondary_clicked() || hot && ui.input(|i| i.key_pressed(Key::U)) {
+        Some(true)
+    } else if resp.clicked() || hot && ui.input(|i| i.key_pressed(Key::R)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+fn substance_tip(ui: &mut Ui, t: &Text, id: &str, v: Option<&Substance>) {
+    if let Some(v) = v {
+        ui.strong(v.name(t.russian));
+    }
+    ui.label(id);
+    if let Some(v) = v
+        && !v.tags.is_empty()
+    {
+        ui.weak(v.tags.join(" "));
+    }
+}
+fn paint_substance(
+    ui: &Ui,
+    rect: Rect,
+    kind: Material,
+    v: Option<&Substance>,
+    tex: Option<&TextureHandle>,
+) {
+    let tint = v
+        .and_then(|v| v.tint)
+        .map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+    let p = ui.painter();
+    if let Some(tex) = tex {
+        let h = (tex.size()[0] as f32 / tex.size()[1] as f32).min(1.);
+        p.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., h)),
+            tint.unwrap_or(Color32::WHITE),
+        );
+    } else {
+        let color = tint.unwrap_or(if kind == Material::Fluid {
+            Color32::from_rgb(50, 132, 220)
+        } else {
+            Color32::from_rgb(57, 191, 143)
+        });
+        p.rect_filled(rect, 0., color);
+        let unit = rect.size() / 8.;
+        for (x, y, w) in [(1., 1., 3.), (5., 2., 2.), (2., 5., 2.), (4., 6., 3.)] {
+            p.rect_filled(
+                Rect::from_min_size(rect.min + unit * vec2(x, y), unit * vec2(w, 1.)),
+                0.,
+                Color32::from_white_alpha(100),
+            );
+        }
+        mc::bevel(
+            p,
+            rect,
+            Color32::from_white_alpha(110),
+            Color32::from_black_alpha(95),
+        );
+    }
+}
+fn energy_label(amount: u64) -> String {
+    let n = amount.to_string();
+    let mut out = String::new();
+    for (i, c) in n.chars().enumerate() {
+        if i > 0 && (n.len() - i) % 3 == 0 {
+            out.push(' ')
+        }
+        out.push(c)
+    }
+    format!("{out} FE")
+}
 impl RecipeView {
+    pub(super) fn resource_picker(
+        &mut self,
+        ui: &mut Ui,
+        t: &Text,
+        height: f32,
+    ) -> Option<Vec<String>> {
+        let d = self.browser.data.as_ref()?;
+        let width = (ui.available_width() - 8.) / 3.;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            for (kind, label) in [Material::Item, Material::Fluid, Material::Chemical]
+                .into_iter()
+                .zip(t.resource_tabs)
+            {
+                let label = kind.catalog(d).map_or_else(
+                    || label.to_owned(),
+                    |c| format!("{label} {}", c.entries.len()),
+                );
+                if ui
+                    .add(
+                        mc_button(&label)
+                            .fit(width)
+                            .selected(self.browser.tab == kind),
+                    )
+                    .clicked()
+                {
+                    self.browser.tab = kind;
+                }
+            }
+        });
+        let kind = self.browser.tab;
+        let catalog = kind.catalog(d)?;
+        ui.add(
+            TextEdit::singleline(&mut self.browser.material_query)
+                .hint_text(t.resource_search)
+                .desired_width(f32::INFINITY),
+        );
+        let q = self.browser.material_query.trim().to_lowercase();
+        let entries: Vec<_> = catalog
+            .entries
+            .iter()
+            .filter(|(id, v)| v.matches(id, &q))
+            .collect();
+        let mut visible = vec![];
+        let cols = (((ui.available_width() + 6.) / 50.).floor() as usize).max(1);
+        let side = ((ui.available_width() + 6.) / cols as f32 - 6.)
+            .floor()
+            .max(1.);
+        ui.spacing_mut().item_spacing = Vec2::splat(6.);
+        ScrollArea::vertical()
+            .id_salt(("materials", kind as u8))
+            .max_height((height - 86.).max(60.))
+            .show_rows(ui, side, entries.len().div_ceil(cols), |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        for &(id, v) in entries.iter().skip(row * cols).take(cols) {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+                            resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, id));
+                            mc::mc_slot(
+                                ui.painter(),
+                                rect,
+                                resp.hovered(),
+                                self.browser.filter_kind == kind && self.browser.query == *id,
+                            );
+                            let key = kind.key(id);
+                            paint_substance(
+                                ui,
+                                rect.shrink(5.),
+                                kind,
+                                Some(v),
+                                self.textures.get(&key).and_then(Option::as_ref),
+                            );
+                            visible.push(key);
+                            if let Some(uses) = recipe_action(ui, &resp) {
+                                self.browser.filter_kind = kind;
+                                self.pending_context = Some(if uses {
+                                    ContextAction::Uses(id.clone())
+                                } else {
+                                    ContextAction::ShowRecipes(id.clone())
+                                });
+                            }
+                            resp.on_hover_ui(|ui| substance_tip(ui, t, id, Some(v)));
+                        }
+                    });
+                }
+            });
+        Some(visible)
+    }
     pub(super) fn dump_card(
         &mut self,
         ui: &mut Ui,
@@ -847,7 +1004,7 @@ impl RecipeView {
             return;
         }
         b.category = b.category.min(b.pages.len().saturating_sub(1));
-        let mut nav: Option<(String, bool)> = None;
+        let mut nav: Option<(String, bool, Material)> = None;
         let width = ui.available_width();
         b.category = b.category.min(b.pages.len().saturating_sub(1));
         let (ci, pages) = &b.pages[b.category];
@@ -1329,7 +1486,14 @@ impl RecipeView {
                                     s.entries.first().map_or(s.role.as_str(), String::as_str),
                                 )
                             });
-                            if dynamic || needs_frame(s) {
+                            if s.material().catalog(&d).is_some() {
+                                mc::mc_slot(
+                                    ui.painter(),
+                                    rect,
+                                    resp.hovered(),
+                                    b.selected == Some(i),
+                                );
+                            } else if dynamic || needs_frame(s) {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
@@ -1338,6 +1502,7 @@ impl RecipeView {
                                     .original_json
                                     .as_ref()
                                     .is_some_and(crate::recipe_patch::requires_raw)
+                                && s.material() != Material::Chemical
                                 && s.role != "catalyst"
                             {
                                 if (resp.middle_clicked() || (middle_clicked && slot_contains))
@@ -1419,28 +1584,43 @@ impl RecipeView {
                                         .request_repaint_after(std::time::Duration::from_secs(1));
                                     &s.entries[ui.input(|i| i.time as usize) % s.entries.len()]
                                 } else {
-                                    cycle(ui.ctx(), id, &d.tags)
+                                    cycle(
+                                        ui.ctx(),
+                                        id,
+                                        s.material().catalog(&d).map_or(&d.tags, |c| &c.tags),
+                                    )
                                 };
-                                if !b.editing && (resp.clicked() || resp.secondary_clicked()) {
-                                    nav = Some((icon.to_owned(), resp.secondary_clicked()));
+                                let kind = s.material();
+                                if !b.editing
+                                    && let Some(uses) = recipe_action(ui, &resp)
+                                {
+                                    nav = Some((icon.to_owned(), uses, kind));
                                 }
-                                let key = if s.fluid() {
-                                    format!("fluid/{icon}")
+                                let key = kind.key(icon);
+                                if let Some(catalog) = kind.catalog(&d) {
+                                    let v = catalog.entries.get(icon);
+                                    paint_substance(
+                                        ui,
+                                        rect.shrink(3.),
+                                        kind,
+                                        v,
+                                        self.textures.get(&key).and_then(Option::as_ref),
+                                    );
+                                    visible.push(key.clone());
                                 } else {
-                                    icon.to_owned()
-                                };
-                                paint(
-                                    ui,
-                                    Rect::from_center_size(
-                                        rect.center(),
-                                        Vec2::splat(
-                                            rect.width().min(rect.height()).min(16. * scale),
+                                    paint(
+                                        ui,
+                                        Rect::from_center_size(
+                                            rect.center(),
+                                            Vec2::splat(
+                                                rect.width().min(rect.height()).min(16. * scale),
+                                            ),
                                         ),
-                                    ),
-                                    &key,
-                                    &self.textures,
-                                    visible,
-                                );
+                                        &key,
+                                        &self.textures,
+                                        visible,
+                                    );
+                                }
                                 let badge =
                                     |pos: Pos2,
                                      align: Align2,
@@ -1489,7 +1669,28 @@ impl RecipeView {
                                 }
                                 let display =
                                     crate::recipe_ir::OutputDisplay::new(s.count, s.chance);
-                                if !s.fluid() && (display.count > 1 || s.chance > 1.) {
+                                if kind != Material::Item {
+                                    let volume = format!("{} mB", display.count);
+                                    let font = FontId::monospace(
+                                        ((rect.width() - 4.) / (volume.len() as f32 * 0.62))
+                                            .clamp(1., 13.),
+                                    );
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(
+                                            pos2(rect.left() + 1., rect.bottom() - font.size - 4.),
+                                            rect.max - vec2(1., 1.),
+                                        ),
+                                        0.,
+                                        Color32::from_black_alpha(195),
+                                    );
+                                    ui.painter().text(
+                                        rect.center_bottom() - vec2(0., 2.),
+                                        Align2::CENTER_BOTTOM,
+                                        volume,
+                                        font,
+                                        Color32::WHITE,
+                                    );
+                                } else if display.count > 1 || s.chance > 1. {
                                     let slot_side = rect.width().min(rect.height());
                                     let count_size = (slot_side * 0.33).clamp(14., 18.5);
                                     let inset = if s.width > 20 || s.height > 20 {
@@ -1506,7 +1707,9 @@ impl RecipeView {
                                     )
                                 }
                                 if s.output()
-                                    && (!s.fluid() || s.chance != 1.)
+                                    && (kind == Material::Item
+                                        || s.extra.contains_key("amount")
+                                        || s.chance != 1.)
                                     && let Some(percent) = &display.badge
                                 {
                                     badge(
@@ -1521,6 +1724,14 @@ impl RecipeView {
                                     )
                                 }
                                 resp.on_hover_ui(|ui| {
+                                    if let Some(catalog) = kind.catalog(&d) {
+                                        substance_tip(ui, t, icon, catalog.entries.get(icon));
+                                        ui.strong(slot_summary(s, &display));
+                                        if id != icon {
+                                            ui.label(id);
+                                        }
+                                        return;
+                                    }
                                     ui.strong(format!("{} {}", id, slot_summary(s, &display)));
                                     if let Some(e) = registry.and_then(|reg| resource(reg, icon))
                                         && let Some(name) = e.names.display(t.russian)
@@ -1547,6 +1758,29 @@ impl RecipeView {
                         slots_changed |= changed;
                     });
                 let _ = inner_frame;
+                for s in b.slots.iter().filter(|s| s.material() == Material::Energy) {
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width().min(280.), 26.),
+                        Sense::hover(),
+                    );
+                    mc::mc_slot(ui.painter(), rect, false, false);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(rect.min + vec2(5., 5.), vec2(6., 16.)),
+                        0.,
+                        if s.output() { mc::ACCENT } else { mc::GOLD },
+                    );
+                    ui.painter().text(
+                        rect.left_center() + vec2(18., 0.),
+                        Align2::LEFT_CENTER,
+                        format!(
+                            "{}  {}",
+                            t.energy_roles[usize::from(s.output())],
+                            energy_label(s.count)
+                        ),
+                        FontId::monospace(13.),
+                        Color32::WHITE,
+                    );
+                }
                 if b.grid.is_some() {
                     ui.small(format!(
                         "{}: {}",
@@ -1606,7 +1840,8 @@ impl RecipeView {
             self.sync_browser_slots();
         }
         self.browser.page = next_page;
-        if let Some((id, uses)) = nav {
+        if let Some((id, uses, kind)) = nav {
+            self.browser.filter_kind = kind;
             self.browser.navigate(Some(&id), uses);
             self.browser.apply_status_filter(&self.my_recipes, registry);
             ui.ctx().request_repaint();
@@ -1740,6 +1975,67 @@ mod tests {
     use crate::locale::Language;
     use std::fs;
 
+    #[test]
+    fn material_search_navigation_and_card_ru_en() {
+        use serde_json::json;
+        let data=Arc::new(crate::bridge_v1::Snapshot{
+            manifest:json!({"mods":[]}),
+            sections:[
+                ("fluids",json!([{"id":"demo:water","names":{"ru_ru":"Вода","en_us":"Water"},"tags":["c:water"]}])),
+                ("chemicals",json!([{"id":"demo:water","name":"Hydrogen","tags":["c:gas"]}])),
+                ("recipes",json!([{"id":"demo:split","source":"recipe_manager","raw_json":{"type":"demo:machine"},"slots":[
+                    {"kind":"fluid","role":"input","tag":"c:water","amount":1000},
+                    {"kind":"chemical","role":"output","id":"demo:water","amount":200,"chance":0.25},
+                    {"kind":"energy","role":"input","amount":5000}
+                ]}]))
+            ].into()
+        }.dump(Path::new(".")).unwrap());
+        assert_eq!(energy_label(5000), "5 000 FE");
+        for (kind, uses, queries) in [
+            (
+                Material::Fluid,
+                true,
+                ["вода", "water", "#c:water", "@demo"],
+            ),
+            (
+                Material::Chemical,
+                false,
+                ["hydrogen", "demo:water", "#gas", "@demo"],
+            ),
+        ] {
+            let v = &kind.catalog(&data).unwrap().entries["demo:water"];
+            for q in queries {
+                assert!(v.matches("demo:water", q))
+            }
+            assert!(!v.matches("demo:water", "#missing"));
+            for lang in [Language::Russian, Language::English] {
+                let mut view = RecipeView::default();
+                view.browser.data = Some(data.clone());
+                view.browser.tab = kind;
+                for (filter, direction, expected) in
+                    [(Material::Item, uses, 0), (kind, !uses, 0), (kind, uses, 1)]
+                {
+                    view.browser.filter_kind = filter;
+                    view.browser.navigate(Some("demo:water"), direction);
+                    assert_eq!(view.browser.pages.len(), expected);
+                    view.browser.apply_status_filter(&[], None);
+                    assert_eq!(view.browser.pages.len(), expected);
+                }
+                let ctx = Context::default();
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let mut visible = vec![];
+                        view.dump_card(ui, lang.text(), None, &mut visible);
+                        assert!(visible.contains(&kind.key("demo:water")));
+                        assert_eq!(
+                            view.resource_picker(ui, lang.text(), 240.).unwrap(),
+                            [kind.key("demo:water")]
+                        );
+                    });
+                });
+            }
+        }
+    }
     #[test]
     fn fluid_tooltips_show_millibuckets() {
         for count in [100, 1000] {
@@ -2302,6 +2598,7 @@ mod tests {
             schema_version: 2,
             mods: vec![],
             categories: vec![c],
+            resources: Default::default(),
             fluids: Default::default(),
             tags: Default::default(),
             notes: vec![],
@@ -2382,6 +2679,7 @@ mod tests {
             schema_version: 2,
             mods: vec![],
             categories,
+            resources: Default::default(),
             fluids: Default::default(),
             tags: Default::default(),
             notes: vec![],
@@ -2414,6 +2712,7 @@ mod tests {
             schema_version: 2,
             mods: vec![],
             categories: vec![category],
+            resources: Default::default(),
             fluids: Default::default(),
             tags: Default::default(),
             notes: vec![],

@@ -327,10 +327,13 @@ impl<'a> ItemPickerWidget<'a> {
                             );
                         }
                         if recipe_actions {
-                            if response.secondary_clicked() {
+                            let hot = response.hovered() && !ui.ctx().wants_keyboard_input();
+                            if response.secondary_clicked()
+                                || hot && ui.input(|i| i.key_pressed(Key::U))
+                            {
                                 context = Some(ContextAction::Uses(entry.id.clone()));
                             }
-                            if response.clicked() {
+                            if response.clicked() || hot && ui.input(|i| i.key_pressed(Key::R)) {
                                 context = Some(ContextAction::ShowRecipes(entry.id.clone()));
                                 picked = None;
                             }
