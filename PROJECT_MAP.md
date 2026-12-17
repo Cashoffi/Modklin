@@ -211,7 +211,7 @@ Advancements and books
 
 | File | Responsibility |
 | --- | --- |
-| [`advancements.rs`](src/progression/advancements.rs) | Advancement discovery, criteria and layout storage |
+| [`advancements.rs`](src/progression/advancements.rs) | Advancement discovery, criteria, layout and localized titles and descriptions for KubeJS or the modklin_advancements resource pack |
 | [`advancements_view.rs`](src/progression/advancements_view.rs) | Advancement tabs, node editing and layout |
 | [`patchouli.rs`](src/progression/patchouli.rs) | Patchouli books, categories, entries and pages |
 | [`patchouli_view.rs`](src/progression/patchouli_view.rs) | Patchouli book editor |

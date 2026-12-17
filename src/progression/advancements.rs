@@ -1,5 +1,6 @@
 use crate::{
     loot_tables::{self, SaveMode},
+    pack_lang::{self, Entries, LocalizedText, Settings},
     recipe_assets::Source,
 };
 use serde_json::{Map, Value, json};
@@ -210,12 +211,41 @@ fn extract_item_id(val: &Value) -> String {
     String::new()
 }
 
+const LANG: &str = ".modklin/advancements_lang.json";
+pub fn saved_texts(root: &Path) -> io::Result<Entries> {
+    pack_lang::decode(root, LANG)
+}
+fn key(id: &str, field: &str) -> String {
+    format!("modklin.advancement.{id}.{field}")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdvText {
+    pub values: LocalizedText,
+    pub original: Option<Value>,
+}
+impl AdvText {
+    pub fn new(code: &str, value: String) -> Self {
+        let mut text = Self::default();
+        text.values.set(code, value);
+        text
+    }
+    fn component(&self, id: &str, field: &str) -> Value {
+        if let Some(raw) = &self.original {
+            return raw.clone();
+        }
+        if self.values.is_empty() {
+            return json!("");
+        }
+        json!({"translate":key(id,field)})
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdvDoc {
     pub id: String,
     pub source_label: String,
-    pub title: String,
-    pub description: String,
+    pub title: AdvText,
+    pub description: AdvText,
     pub icon_id: String,
     pub frame: FrameType,
     pub background: Option<String>,
@@ -249,10 +279,10 @@ impl AdvDoc {
             json!({ "item": self.icon_id })
         };
         let mut display = Map::new();
-        display.insert("title".into(), Value::String(self.title.clone()));
+        display.insert("title".into(), self.title.component(&self.id, "title"));
         display.insert(
             "description".into(),
-            Value::String(self.description.clone()),
+            self.description.component(&self.id, "description"),
         );
         display.insert("icon".into(), icon_val);
         display.insert("frame".into(), Value::String(self.frame.mc_str().into()));
@@ -328,6 +358,7 @@ fn split_csv(s: &str) -> Vec<Value> {
 
 #[derive(Clone, Debug, Default)]
 pub struct AdvScan {
+    pub settings: Settings,
     pub positions: HashMap<String, [f32; 2]>,
     pub local_ids: HashSet<String>,
     pub docs: HashMap<String, AdvDoc>,
@@ -340,9 +371,12 @@ pub fn scan_sources(
     jar_paths: &[String],
     project_root: &Path,
     mode: SaveMode,
-    russian: bool,
 ) -> AdvScan {
-    let mut translations: HashMap<String, String> = HashMap::new();
+    let settings = Settings::load(project_root).unwrap_or_default();
+    let mut translations = Translations {
+        settings: &settings,
+        entries: Entries::new(),
+    };
     let mut sources: Vec<(PathBuf, String)> = Vec::new();
     if let Some(client) = &assets.client {
         sources.push((client.clone(), "Minecraft".to_string()));
@@ -355,16 +389,9 @@ pub fn scan_sources(
         }
     }
 
-    // First pass: collect translations (en_us first, then ru_ru if russian)
     for (path, _) in &sources {
-        collect_lang_from_jar(path, "en_us.json", &mut translations);
+        collect_lang_from_jar(path, &mut translations);
     }
-    if russian {
-        for (path, _) in &sources {
-            collect_lang_from_jar(path, "ru_ru.json", &mut translations);
-        }
-    }
-
     let mut originals: HashMap<String, AdvDoc> = HashMap::new();
     for (path, label) in &sources {
         collect_adv_from_jar(path, label, &translations, &mut originals);
@@ -380,14 +407,35 @@ pub fn scan_sources(
         }
     }
 
+    let stored = saved_texts(project_root).unwrap_or_default();
+    for doc in docs.values_mut() {
+        for (field, text) in [
+            ("title", &mut doc.title),
+            ("description", &mut doc.description),
+        ] {
+            let k = key(&doc.id, field);
+            if text.original.as_ref().and_then(|v| v["translate"].as_str()) == Some(&k)
+                && let Some(values) = stored.get(&k)
+            {
+                text.values = values.clone();
+                text.original = None;
+            }
+        }
+    }
     let mut tabs: Vec<String> = docs
         .values()
         .filter(|d| d.parent.is_empty() && d.background.is_some())
         .map(|d| d.id.clone())
         .collect();
     tabs.sort_by(|a, b| {
-        let ta = docs.get(a).map(|d| d.title.as_str()).unwrap_or(a);
-        let tb = docs.get(b).map(|d| d.title.as_str()).unwrap_or(b);
+        let ta = docs
+            .get(a)
+            .map(|d| settings.display(&d.title.values))
+            .unwrap_or(a);
+        let tb = docs
+            .get(b)
+            .map(|d| settings.display(&d.title.values))
+            .unwrap_or(b);
         ta.cmp(tb).then_with(|| a.cmp(b))
     });
 
@@ -398,6 +446,7 @@ pub fn scan_sources(
         .map(|d| d.id.clone())
         .collect();
     AdvScan {
+        settings,
         positions,
         local_ids,
         docs,
@@ -414,7 +463,12 @@ fn jar_mod_label(path: &Path) -> Option<String> {
     Some(format!("{}{}", first.to_uppercase(), chars.as_str()))
 }
 
-fn collect_lang_from_jar(path: &Path, filename: &str, out: &mut HashMap<String, String>) {
+struct Translations<'a> {
+    settings: &'a Settings,
+    entries: Entries,
+}
+fn collect_lang_from_jar(path: &Path, out: &mut Translations<'_>) {
+    let mut remaining = 32 * 1024 * 1024;
     let Ok(file) = File::open(path) else {
         return;
     };
@@ -427,19 +481,30 @@ fn collect_lang_from_jar(path: &Path, filename: &str, out: &mut HashMap<String, 
             continue;
         };
         let name = entry.name().to_string();
-        if !name.starts_with("assets/") || !name.ends_with(filename) {
+        let Some((_, file)) = name.rsplit_once("/lang/") else {
+            continue;
+        };
+        let Some(code) = file.strip_suffix(".json") else {
+            continue;
+        };
+        if !name.starts_with("assets/") || !out.settings.locales.iter().any(|c| c == code) {
             continue;
         }
-        if entry.size() > 4 * MAX_JSON {
+        if entry.size() > 4 * MAX_JSON || entry.size() > remaining {
             continue;
         }
         let mut raw = String::new();
-        if entry.read_to_string(&mut raw).is_ok()
+        remaining -= entry.size();
+        if entry
+            .by_ref()
+            .take(4 * MAX_JSON + 1)
+            .read_to_string(&mut raw)
+            .is_ok()
             && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw)
         {
             for (k, v) in map {
                 if let Some(s) = v.as_str() {
-                    out.insert(k, s.to_string());
+                    out.entries.entry(k).or_default().set(code, s.to_string());
                 }
             }
         }
@@ -449,7 +514,7 @@ fn collect_lang_from_jar(path: &Path, filename: &str, out: &mut HashMap<String, 
 fn collect_adv_from_jar(
     path: &Path,
     label: &str,
-    lang: &HashMap<String, String>,
+    lang: &Translations<'_>,
     out: &mut HashMap<String, AdvDoc>,
 ) {
     let Ok(file) = File::open(path) else {
@@ -500,7 +565,7 @@ fn collect_adv_from_fs(
     data_dir: &Path,
     folder: &str,
     originals: &HashMap<String, AdvDoc>,
-    lang: &HashMap<String, String>,
+    lang: &Translations<'_>,
     out: &mut HashMap<String, AdvDoc>,
 ) {
     let Ok(namespaces) = fs::read_dir(data_dir) else {
@@ -526,7 +591,7 @@ fn walk_adv_fs(
     dir: &Path,
     ns: &str,
     originals: &HashMap<String, AdvDoc>,
-    lang: &HashMap<String, String>,
+    lang: &Translations<'_>,
     out: &mut HashMap<String, AdvDoc>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -571,35 +636,38 @@ fn walk_adv_fs(
     }
 }
 
-fn resolve_text(val: Option<&Value>, lang: &HashMap<String, String>) -> String {
-    let Some(val) = val else {
-        return String::new();
+fn resolve_text(val: Option<&Value>, lang: &Translations<'_>) -> AdvText {
+    let Some(v) = val else {
+        return AdvText::default();
     };
-    match val {
-        Value::String(s) => s.clone(),
-        Value::Object(map) => {
-            if let Some(key) = map.get("translate").and_then(Value::as_str) {
-                return lang.get(key).cloned().unwrap_or_else(|| key.to_string());
+    let mut text = AdvText {
+        original: Some(v.clone()),
+        ..Default::default()
+    };
+    if let Some(k) = v["translate"].as_str() {
+        text.values = lang.entries.get(k).cloned().unwrap_or_default();
+    } else if let Some(s) = v.as_str().or_else(|| v["text"].as_str()) {
+        text.values.set(&lang.settings.active_locale, s.into());
+    } else if let Some(arr) = v.as_array() {
+        for part in arr {
+            let child = resolve_text(Some(part), lang);
+            for code in &lang.settings.locales {
+                let s = child.values.get(code);
+                if !s.is_empty() {
+                    text.values
+                        .set(code, format!("{}{s}", text.values.get(code)))
+                }
             }
-            map.get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
         }
-        Value::Array(arr) => arr
-            .iter()
-            .map(|v| resolve_text(Some(v), lang))
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
     }
+    text
 }
 
 fn parse_adv_doc(
     id: String,
     source_label: &str,
     val: &Value,
-    lang: &HashMap<String, String>,
+    lang: &Translations<'_>,
     is_custom: bool,
     is_override: bool,
 ) -> Option<AdvDoc> {
@@ -770,6 +838,7 @@ pub fn save_changes(
     minecraft: &str,
     modified: &[AdvDoc],
     removed_ids: &HashSet<String>,
+    settings: &Settings,
 ) -> io::Result<()> {
     let pack = pack_root(project_root, mode);
     let is_1_21 = loot_tables::loot_folder(Some(minecraft)) == "loot_table";
@@ -789,49 +858,130 @@ pub fn save_changes(
             .replace(std::path::MAIN_SEPARATOR, "/");
         crate::tooltips::existing_safe_path(project_root, &rel)?;
     }
-    if !modified.is_empty() && mode != SaveMode::KubeJs {
-        fs::create_dir_all(&pack)?;
-        let mcmeta = pack.join("pack.mcmeta");
-        if !mcmeta.exists() {
-            let body = json!({
-                "pack": {
-                    "pack_format": if is_1_21 { 48 } else { 15 },
-                    "description": "Modklin generated advancements"
+    let mut entries = saved_texts(project_root)?;
+    let mut changes = pack_lang::Changes::new();
+    let mut stage = |target: PathBuf, bytes: Vec<u8>| -> io::Result<()> {
+        let rel = target
+            .strip_prefix(project_root)
+            .map_err(io::Error::other)?
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let old = pack_lang::read(project_root, &rel)?;
+        if !bytes.is_empty() || old.is_some() {
+            changes.push((target, bytes, old))
+        }
+        Ok(())
+    };
+    if !modified.is_empty() && mode != SaveMode::KubeJs && !pack.join("pack.mcmeta").try_exists()? {
+        stage(
+            pack.join("pack.mcmeta"),
+            serde_json::to_vec_pretty(
+                &json!({"pack":{"pack_format":if is_1_21{48}else{15},"description":"Modklin generated advancements"}}),
+            )?,
+        )?;
+    }
+    for (id, doc) in modified
+        .iter()
+        .map(|d| (&d.id, Some(d)))
+        .chain(removed_ids.iter().map(|id| (id, None)))
+    {
+        let (ns, path) = parse_namespaced_path(id).ok_or(io::ErrorKind::InvalidInput)?;
+        let target = pack
+            .join("data")
+            .join(ns)
+            .join(folder)
+            .join(format!("{path}.json"));
+        for field in ["title", "description"] {
+            entries.remove(&key(id, field));
+        }
+        let mut bytes = Vec::new();
+        if let Some(d) = doc {
+            for (field, text) in [("title", &d.title), ("description", &d.description)] {
+                if text.original.is_none() && !text.values.is_empty() {
+                    entries.insert(key(id, field), text.values.clone());
                 }
-            });
-            fs::write(mcmeta, serde_json::to_string_pretty(&body).unwrap())?;
-        }
-    }
-
-    for doc in modified {
-        if let Some((ns, path)) = parse_namespaced_path(&doc.id) {
-            let target = pack
-                .join("data")
-                .join(&ns)
-                .join(folder)
-                .join(format!("{path}.json"));
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
             }
-            let body = serde_json::to_string_pretty(&doc.to_json(is_1_21))
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            crate::loot_rules::write_file(&target, body.as_bytes())?;
+            bytes = serde_json::to_vec_pretty(&d.to_json(is_1_21))?;
         }
+        stage(target, bytes)?;
     }
-    for id in removed_ids {
-        if let Some((ns, path)) = parse_namespaced_path(id) {
-            let target = pack
-                .join("data")
-                .join(ns)
-                .join(folder)
-                .join(format!("{path}.json"));
-            if target.try_exists()? {
-                fs::remove_file(target)?;
+    stage(
+        project_root.join(LANG),
+        serde_json::to_vec_pretty(&entries)?,
+    )?;
+    if mode == SaveMode::KubeJs {
+        return pack_lang::sync_modklin_lang_files(
+            project_root,
+            settings,
+            pack_lang::Export {
+                advancements: Some(entries),
+                changes,
+                ..Default::default()
+            },
+        );
+    }
+    // A data pack cannot provide client language files.
+    let resources = project_root.join("resourcepacks/modklin_advancements");
+    if !entries.is_empty() || resources.exists() {
+        let format = match crate::mc_version_profile::parse_version(minecraft).map(|v| v.1) {
+            Some(12) => 3,
+            Some(16) => 6,
+            Some(17) => 7,
+            Some(18) => 8,
+            Some(19) => 9,
+            Some(20) => 15,
+            _ => 34,
+        };
+        stage(
+            resources.join("pack.mcmeta"),
+            serde_json::to_vec_pretty(
+                &json!({"pack":{"pack_format":format,"description":"Modklin Advancements"}}),
+            )?,
+        )?;
+        let order = settings
+            .locales
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        for code in &settings.locales {
+            if !pack_lang::valid(code) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let mut map = Map::new();
+            for (k, v) in &entries {
+                let value = if code == "en_us" && !v.has_locale(code) {
+                    v.first_non_empty(&order).map_or("", |(_, s)| s)
+                } else {
+                    v.get(code)
+                };
+                if !value.trim().is_empty() {
+                    map.insert(k.clone(), json!(value));
+                }
+            }
+            if format == 3 {
+                let mut data = String::from("\n");
+                for (key, value) in map {
+                    let value = value
+                        .as_str()
+                        .unwrap_or_default()
+                        .replace('\r', "")
+                        .replace('\n', "\\n");
+                    data.push_str(&format!("{key}={value}\n"));
+                }
+                stage(
+                    resources.join(format!("assets/modklin/lang/{code}.lang")),
+                    data.into_bytes(),
+                )?;
+            } else {
+                stage(
+                    resources.join(format!("assets/modklin/lang/{code}.json")),
+                    serde_json::to_vec_pretty(&map)?,
+                )?;
             }
         }
     }
-
-    Ok(())
+    settings.stage_settings(project_root, &mut changes)?;
+    pack_lang::commit(changes)
 }
 
 #[cfg(test)]
@@ -839,6 +989,73 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn multilingual_advancements_round_trip() -> io::Result<()> {
+        for mode in [SaveMode::KubeJs, SaveMode::Datapack, SaveMode::Paxi] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let mut settings = Settings::default();
+            settings.include("de_de");
+            let id = "modklin:chapter/root";
+            let source = json!({"display":{"title":{"translate":"example.title","color":"red"},"description":"Start","icon":{"id":"minecraft:book"},"background":"example:bg"},"criteria":{"tick":{"trigger":"minecraft:tick"}}});
+            let mut title = AdvText::new("ru_ru", "Начало".into());
+            title.values.set("en_us", "Beginning".into());
+            let translations = Translations {
+                settings: &settings,
+                entries: Entries::from([("example.title".into(), title.values.clone())]),
+            };
+            let mut doc =
+                parse_adv_doc(id.into(), "Modklin", &source, &translations, true, false).unwrap();
+            assert_eq!(
+                doc.to_json(true)["display"]["title"],
+                source["display"]["title"]
+            );
+            assert_eq!(doc.title.values, title.values);
+            doc.title = title;
+            doc.description = AdvText::new("ru_ru", "Первая строка\nВторая".into());
+            let save = |docs: &[AdvDoc], removed: &HashSet<String>| {
+                save_changes(root, mode, "1.21.1", docs, removed, &settings)
+            };
+            save(std::slice::from_ref(&doc), &HashSet::new())?;
+            let read = |path: PathBuf| -> io::Result<Value> {
+                Ok(serde_json::from_slice(&fs::read(path)?)?)
+            };
+            let json =
+                read(pack_root(root, mode).join("data/modklin/advancement/chapter/root.json"))?;
+            let k = key(id, "title");
+            let desc = key(id, "description");
+            assert_eq!(json["display"]["title"]["translate"], k);
+            let assets = Source {
+                game: root.into(),
+                client: None,
+                asset_sources: Default::default(),
+            };
+            let scan = scan_sources(&assets, &[], root, mode);
+            assert_eq!(scan.docs[id].title, doc.title);
+            assert_eq!(scan.docs[id].description, doc.description);
+            let base = if mode == SaveMode::KubeJs {
+                pack_lang::sync_modklin_lang_files(root, &settings, Default::default())?;
+                root.join("kubejs")
+            } else {
+                root.join("resourcepacks/modklin_advancements")
+            }
+            .join("assets/modklin/lang");
+            let en = read(base.join("en_us.json"))?;
+            assert_eq!(en[&k], "Beginning");
+            assert_eq!(en[&desc], "Первая строка\nВторая");
+            assert_eq!(read(base.join("ru_ru.json"))?[&k], "Начало");
+            if base.join("de_de.json").exists() {
+                assert!(read(base.join("de_de.json"))?.get(&k).is_none())
+            }
+            save(&[], &HashSet::from([id.into()]))?;
+            assert!(saved_texts(root)?.is_empty());
+            if base.join("en_us.json").exists() {
+                assert!(read(base.join("en_us.json"))?.get(&k).is_none())
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_invalid_removal_paths_before_writing() -> io::Result<()> {
@@ -850,7 +1067,17 @@ mod tests {
             "modklin:/root",
         ] {
             let removed = HashSet::from([id.to_string()]);
-            assert!(save_changes(tmp.path(), SaveMode::Datapack, "1.21.1", &[], &removed).is_err());
+            assert!(
+                save_changes(
+                    tmp.path(),
+                    SaveMode::Datapack,
+                    "1.21.1",
+                    &[],
+                    &removed,
+                    &Settings::default()
+                )
+                .is_err()
+            );
         }
         assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
         Ok(())
@@ -891,20 +1118,33 @@ mod tests {
             &["mods/test.jar".to_string()],
             root,
             SaveMode::Datapack,
-            true,
         );
         assert_eq!(scan.tabs, vec!["minecraft:story/root".to_string()]);
         let mut doc = scan.docs.get("minecraft:story/root").unwrap().clone();
-        assert_eq!(doc.title, "Minecraft");
+        assert_eq!(doc.title.values.get("ru_ru"), "Minecraft");
 
-        doc.title = "Custom MC".into();
-        save_changes(root, SaveMode::Datapack, "1.21.1", &[doc], &HashSet::new())?;
+        doc.title = AdvText::new("ru_ru", "Custom MC".into());
+        save_changes(
+            root,
+            SaveMode::Datapack,
+            "1.21.1",
+            &[doc],
+            &HashSet::new(),
+            &Settings::default(),
+        )?;
         let override_path =
             root.join("datapacks/Modklin/data/minecraft/advancement/story/root.json");
         assert!(override_path.is_file());
 
         let removed = HashSet::from(["minecraft:story/root".to_string()]);
-        save_changes(root, SaveMode::Datapack, "1.21.1", &[], &removed)?;
+        save_changes(
+            root,
+            SaveMode::Datapack,
+            "1.21.1",
+            &[],
+            &removed,
+            &Settings::default(),
+        )?;
         assert!(!override_path.exists());
         Ok(())
     }

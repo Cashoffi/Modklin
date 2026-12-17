@@ -59,6 +59,16 @@ impl Settings {
             self.locales.push(code.into())
         }
     }
+    pub(crate) fn stage_settings(&self, root: &Path, changes: &mut Changes) -> io::Result<()> {
+        let mut saved = self.clone();
+        saved.generated = Self::load(root)?.generated;
+        changes.push((
+            root.join(CONFIG),
+            serde_json::to_vec_pretty(&saved)?,
+            read(root, CONFIG)?,
+        ));
+        Ok(())
+    }
     pub fn save_settings(&self, root: &Path) -> io::Result<()> {
         let mut saved = self.clone();
         saved.generated = Self::load(root)?.generated;
@@ -96,7 +106,7 @@ impl Settings {
             .map_or("", |(_, s)| s)
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct LocalizedText(BTreeMap<String, String>);
 // Each background loader resolves legacy strings against its own pack.
@@ -165,7 +175,7 @@ impl LocalizedText {
 }
 
 pub type Changes = Vec<(PathBuf, Vec<u8>, Option<Vec<u8>>)>;
-fn commit(changes: Changes) -> io::Result<()> {
+pub(crate) fn commit(changes: Changes) -> io::Result<()> {
     if changes.iter().any(|(_, b, _)| b.len() > 16 * 1024 * 1024) {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -191,6 +201,7 @@ fn commit(changes: Changes) -> io::Result<()> {
 
 #[derive(Default)]
 pub struct Export {
+    pub advancements: Option<Entries>,
     pub profile: Option<crate::mc_version_profile::VersionProfile>,
     pub content: Option<Entries>,
     pub viewer: Option<Entries>,
@@ -296,6 +307,10 @@ pub fn sync_modklin_lang_files(root: &Path, settings: &Settings, export: Export)
         return commit(changes);
     }
     let mut entries = export.extra;
+    entries.extend(match export.advancements {
+        Some(entries) => entries,
+        None => crate::advancements::saved_texts(root)?,
+    });
     entries.extend(match export.content {
         Some(entries) => entries,
         None => crate::startup_content::Content::load(root)?.entries(),
@@ -559,14 +574,17 @@ impl Panel {
 }
 impl Settings {
     pub fn edit(&self, ui: &mut Ui, v: &mut LocalizedText, multi: bool) {
+        self.edit_rows(ui, v, if multi { 1 } else { 0 });
+    }
+    pub fn edit_rows(&self, ui: &mut Ui, v: &mut LocalizedText, rows: usize) {
         let mut text = v.get(&self.active_locale).to_owned();
         let hint = v
             .first_non_empty(&[&self.fallback_locale, EN])
             .map(|(k, s)| format!("[{k}] {s}"))
             .unwrap_or_default();
         ui.push_id((ui.next_auto_id(), &self.active_locale), |ui| {
-            let edit = if multi {
-                TextEdit::multiline(&mut text).desired_rows(1)
+            let edit = if rows > 0 {
+                TextEdit::multiline(&mut text).desired_rows(rows)
             } else {
                 TextEdit::singleline(&mut text)
             };

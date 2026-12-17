@@ -27,6 +27,7 @@ enum PickerTarget {
 
 #[derive(Default)]
 pub struct AdvancementsView {
+    languages: crate::pack_lang::Panel,
     loaded_root: Option<PathBuf>,
     scanning: Option<Receiver<AdvScan>>,
     scan: AdvScan,
@@ -54,7 +55,11 @@ pub struct AdvancementsView {
 
 impl AdvancementsView {
     pub fn invalidate(&mut self) {
-        if self.layout_dirty || !self.modified.is_empty() || !self.removed.is_empty() {
+        if self.languages.dirty
+            || self.layout_dirty
+            || !self.modified.is_empty()
+            || !self.removed.is_empty()
+        {
             return;
         }
         self.loaded_root = None;
@@ -69,6 +74,7 @@ impl AdvancementsView {
             match rx.try_recv() {
                 Ok(scan) => {
                     self.scanning = None;
+                    self.languages = Default::default();
                     self.scan = scan;
                     if self.active_tab.is_none()
                         || !self
@@ -107,14 +113,7 @@ impl AdvancementsView {
         }
     }
 
-    fn ensure_loaded(
-        &mut self,
-        ctx: &Context,
-        root: &PathBuf,
-        project: &Project,
-        assets: &Source,
-        russian: bool,
-    ) {
+    fn ensure_loaded(&mut self, ctx: &Context, root: &PathBuf, project: &Project, assets: &Source) {
         if self.loaded_root.as_ref() == Some(root) {
             return;
         }
@@ -141,7 +140,7 @@ impl AdvancementsView {
         self.scanning = Some(rx);
         std::thread::spawn(move || {
             let _ = tx.send(advancements::scan_sources(
-                &assets, &jar_paths, &root_path, mode, russian,
+                &assets, &jar_paths, &root_path, mode,
             ));
             ctx_bg.request_repaint();
         });
@@ -202,22 +201,35 @@ impl AdvancementsView {
                 project.minecraft.as_deref(),
             ),
         };
-        self.ensure_loaded(ctx, &root, project, &assets, t.russian);
+        self.ensure_loaded(ctx, &root, project, &assets);
 
         let mode = loot_tables::save_mode(project);
         let mc_version = project.minecraft.as_deref().unwrap_or("1.21.1");
 
-        let dirty = !self.modified.is_empty() || !self.removed.is_empty() || self.layout_dirty;
+        let dirty = self.languages.dirty
+            || !self.modified.is_empty()
+            || !self.removed.is_empty()
+            || self.layout_dirty;
         let (back, save) = crate::config_editor::tool_header(ui, t, t.adv_title, dirty, dirty);
         if back {
             return Some(Action::Close);
         }
-        let height = ui.available_height();
         let mut visible_items = Vec::new();
         if self.scanning.is_some() {
             ui.spinner();
             return action;
         }
+        self.languages.merge(&root, &self.scan.settings);
+        self.scan.settings = self.languages.compact(ui, t, |code| {
+            self.scan
+                .docs
+                .values()
+                .filter(|d| d.is_custom || d.is_override || self.modified.contains(&d.id))
+                .flat_map(|d| [&d.title, &d.description])
+                .filter(|text| !text.values.is_empty() && !text.values.has_locale(code))
+                .count()
+        });
+        let height = ui.available_height();
         let footer_reserve = if mode == SaveMode::Datapack {
             104.
         } else {
@@ -290,6 +302,9 @@ impl AdvancementsView {
             ui.add_space(4.);
         }
 
+        if mode != SaveMode::KubeJs {
+            ui.weak(t.adv_lang_pack);
+        }
         let dir = advancements::output_rel_dir(mode);
         ui.weak(RichText::new(format!("{} {dir}.", t.adv_files_dir)).size(11.5));
         if let Some((msg, is_err)) = &self.status {
@@ -325,14 +340,21 @@ impl AdvancementsView {
                 .iter()
                 .filter_map(|id| self.scan.docs.get(id).cloned())
                 .collect();
-            match advancements::save_changes(&root, mode, mc_version, &docs_to_save, &self.removed)
-                .and_then(|_| {
-                    if self.layout_dirty {
-                        advancements::save_positions(&root, &self.scan.positions)
-                    } else {
-                        Ok(())
-                    }
-                }) {
+            match advancements::save_changes(
+                &root,
+                mode,
+                mc_version,
+                &docs_to_save,
+                &self.removed,
+                &self.scan.settings,
+            )
+            .and_then(|_| {
+                if self.layout_dirty {
+                    advancements::save_positions(&root, &self.scan.positions)
+                } else {
+                    Ok(())
+                }
+            }) {
                 Ok(()) => {
                     for id in &self.modified {
                         if let Some(doc) = self.scan.docs.get_mut(id) {
@@ -341,6 +363,7 @@ impl AdvancementsView {
                     }
                     self.scan.local_ids.extend(self.modified.iter().cloned());
                     self.scan.local_ids.retain(|id| !self.removed.contains(id));
+                    self.languages.dirty = false;
                     self.layout_dirty = false;
                     self.modified.clear();
                     self.removed.clear();
@@ -383,7 +406,7 @@ impl AdvancementsView {
                     .scan
                     .docs
                     .get(*id)
-                    .map(|d| d.title.to_lowercase())
+                    .map(|d| self.scan.settings.display(&d.title.values).to_lowercase())
                     .unwrap_or_default();
                 title.contains(&q) || id.to_lowercase().contains(&q)
             })
@@ -401,10 +424,10 @@ impl AdvancementsView {
                     };
                     visible_items.push((doc.icon_id.clone(), "minecraft".into()));
                     let active = self.active_tab.as_ref() == Some(&tab_id);
-                    let label = if doc.title.is_empty() {
+                    let label = if doc.title.values.is_empty() {
                         tab_id.as_str()
                     } else {
-                        doc.title.as_str()
+                        self.scan.settings.display(&doc.title.values)
                     };
                     let resp = Frame::new()
                         .fill(if active {
@@ -470,8 +493,8 @@ impl AdvancementsView {
         let doc = AdvDoc {
             id: id.clone(),
             source_label: "Modklin".into(),
-            title,
-            description: String::new(),
+            title: advancements::AdvText::new(&self.scan.settings.active_locale, title),
+            description: Default::default(),
             icon_id: "minecraft:book".into(),
             frame: FrameType::Task,
             background: Some("minecraft:textures/gui/advancements/backgrounds/stone.png".into()),
@@ -685,7 +708,11 @@ impl AdvancementsView {
                 clicked_id = Some(id.clone());
             }
             resp.on_hover_ui(|ui| {
-                let title = if doc.title.is_empty() { id } else { &doc.title };
+                let title = if doc.title.values.is_empty() {
+                    id
+                } else {
+                    self.scan.settings.display(&doc.title.values)
+                };
                 ui.strong(title);
                 ui.weak(id);
             });
@@ -844,31 +871,25 @@ impl AdvancementsView {
                     ui.weak(RichText::new(sub).size(11.));
                     ui.add_space(8.);
 
-                    ui.weak(RichText::new(t.pb_name).size(11.5));
-                    if ui
-                        .add(
-                            TextEdit::singleline(&mut doc.title)
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        mark_modified = true;
+                    for (label, text, multi) in [
+                        (t.pb_name, &mut doc.title, false),
+                        (t.pb_description, &mut doc.description, true),
+                    ] {
+                        ui.weak(RichText::new(label).size(11.5));
+                        let before = text.values.clone();
+                        ui.push_id((&selected_id, multi), |ui| {
+                            self.scan.settings.edit_rows(
+                                ui,
+                                &mut text.values,
+                                if multi { 3 } else { 0 },
+                            )
+                        });
+                        if before != text.values {
+                            text.original = None;
+                            mark_modified = true;
+                        }
+                        ui.add_space(6.);
                     }
-                    ui.add_space(6.);
-
-                    ui.weak(RichText::new(t.pb_description).size(11.5));
-                    if ui
-                        .add(
-                            TextEdit::multiline(&mut doc.description)
-                                .desired_rows(3)
-                                .desired_width(ui.available_width()),
-                        )
-                        .changed()
-                    {
-                        mark_modified = true;
-                    }
-                    ui.add_space(6.);
-
                     ui.weak(RichText::new(t.pb_icon).size(11.5));
                     visible_items.push((doc.icon_id.clone(), "minecraft".into()));
                     let icon_name = registry
@@ -1293,8 +1314,16 @@ impl AdvancementsView {
         let doc = AdvDoc {
             id: id.clone(),
             source_label: "Modklin".into(),
-            title: t.adv_new_title.to_string(),
-            description: String::new(),
+            title: advancements::AdvText::new(
+                &self.scan.settings.active_locale,
+                match self.scan.settings.active_locale.as_str() {
+                    "ru_ru" => crate::locale::Language::Russian.text().adv_new_title,
+                    "en_us" => crate::locale::Language::English.text().adv_new_title,
+                    _ => t.adv_new_title,
+                }
+                .into(),
+            ),
+            description: Default::default(),
             icon_id: "minecraft:book".into(),
             frame: FrameType::Task,
             background: None,
@@ -1640,8 +1669,7 @@ mod tests {
                     asset_sources: Default::default(),
                     client: None,
                 };
-                v.scan =
-                    advancements::scan_sources(&assets, &[], &game, SaveMode::Datapack, t.russian);
+                v.scan = advancements::scan_sources(&assets, &[], &game, SaveMode::Datapack);
                 assert!(v.scan.docs[&root].is_custom);
                 assert_eq!(v.scan.positions[&id], [188., 170.]);
                 assert_eq!(v.scan.docs[&id].parent, root);
@@ -1726,6 +1754,7 @@ mod tests {
             "1.21.1",
             &docs,
             &HashSet::new(),
+            &view.scan.settings,
         )?;
         assert!(
             save_root

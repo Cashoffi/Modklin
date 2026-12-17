@@ -211,7 +211,7 @@ FTB Quests
 
 | Файл | Назначение |
 | --- | --- |
-| [`advancements.rs`](src/progression/advancements.rs) | сканирование достижений, документы, критерии, безопасные пути и .modklin/advancements_layout.json. |
+| [`advancements.rs`](src/progression/advancements.rs) | сканирование достижений, критерии, безопасные пути, раскладка и переводы названий и описаний для KubeJS и ресурспака modklin_advancements. |
 | [`advancements_view.rs`](src/progression/advancements_view.rs) | редактор вкладок и достижений, холст, перепривязка и автораскладка. Удалять можно только пользовательские узлы Modklin. |
 | [`patchouli.rs`](src/progression/patchouli.rs) | книги Patchouli, языки, категории, записи и страницы. |
 | [`patchouli_view.rs`](src/progression/patchouli_view.rs) | редактор книг Patchouli. |
