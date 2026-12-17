@@ -1,3 +1,46 @@
+English / Русский ниже
+
+Modklin
+A local Minecraft Java modpack editor for Prism Launcher on Windows.
+
+Original author of Modklin — Cashoffi
+Original project — https://github.com/Cashoffi/Modklin
+Release sources — https://github.com/Cashoffi/Modklin/releases
+Each release page links to the source code for that exact version.
+
+Getting started
+
+Run Setup to install Modklin, or extract the Portable ZIP to a writable
+folder and start Modklin.exe. Keep Modklin.portable next to the executable.
+The portable edition stores settings and cached icons in the Data folder.
+
+Distribution terms
+
+You may use, modify and distribute Modklin free of charge. Selling Modklin
+or its derivatives is prohibited. When distributing a version, credit
+Cashoffi as the original author, link to the original project and provide
+a direct link to the complete source code of your version, publicly
+available free of charge. You may keep personal changes private.
+See LICENSE for the full terms. Third-party licenses remain in effect.
+
+Building for Windows x64
+
+Install stable Rust for x86_64-pc-windows-msvc, Visual Studio Build Tools
+with C++ support and the Windows SDK. Run these commands in PowerShell
+from the project root. Cargo downloads the versions listed in Cargo.lock.
+
+    cargo test --locked -- --test-threads=1
+    cargo build --locked --release
+    ./packaging/package.ps1
+
+The executable is written to target/release/modklin.exe. The installer
+and Portable ZIP are in a versioned folder under target/dist. Packaging
+requires PowerShell 7. The script downloads the Inno Setup compiler and
+verifies its signature.
+
+
+Русский / English above
+
 Modklin
 Локальный редактор сборок Minecraft Java для Prism Launcher под Windows.
 
@@ -5,6 +48,13 @@ Modklin
 Оригинальный проект — https://github.com/Cashoffi/Modklin
 Исходники выпусков — https://github.com/Cashoffi/Modklin/releases
 На странице каждого выпуска указана ссылка на код именно этой версии.
+
+Первый запуск
+
+Запустите Setup для установки Modklin или распакуйте архив Portable
+в папку с правом записи и запустите Modklin.exe. Оставьте файл
+Modklin.portable рядом с программой. Переносная версия хранит настройки
+и кэш иконок в папке Data.
 
 Условия распространения
 

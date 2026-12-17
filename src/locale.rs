@@ -994,7 +994,7 @@ impl Language {
             Self::English => SettingsText {
                 original_author: "Original Modklin author",
                 version_source: "Source code for this version",
-                license_text: "Modklin License 1.0 (Russian)",
+                license_text: "Modklin License 1.0",
                 releases: "GitHub Releases",
                 later: "Later",
                 update_failed: "Installation failed. Check folder permissions or download manually.",

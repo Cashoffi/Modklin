@@ -12,6 +12,19 @@ use std::{
     thread,
 };
 
+fn license_text(language: Language) -> &'static str {
+    let (_, body) = include_str!("../LICENSE")
+        .split_once('\n')
+        .expect("license language header");
+    let (en, ru) = body
+        .split_once("Русский / English above")
+        .expect("bilingual license");
+    match language {
+        Language::English => en.trim(),
+        Language::Russian => ru.trim(),
+    }
+}
+
 fn portable_dir(exe: &std::path::Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     dir.join("Modklin.portable")
@@ -568,7 +581,7 @@ impl Panel {
                                 ),
                             );
                             ui.collapsing(l.license_text, |ui| {
-                                ui.label(include_str!("../LICENSE"));
+                                ui.label(license_text(s.language));
                             });
                             ui.separator();
                             let data = portable_data()
@@ -654,6 +667,30 @@ mod tests {
         std::fs::write(dir.path().join("Modklin.portable"), "").unwrap();
         assert_eq!(portable_dir(&exe), Some(dir.path().join("Data")));
     }
+    #[test]
+    fn license_in_both_languages() {
+        for (language, heading) in [
+            (Language::English, "4. Required attribution and links"),
+            (
+                Language::Russian,
+                "4. Обязательное указание автора и источника",
+            ),
+        ] {
+            let text = license_text(language);
+            assert!(text.contains(heading));
+            assert!(text.contains("© 2026 Cashoffi"));
+            assert!(text.contains("https://github.com/Cashoffi/Modklin"));
+            for section in 1..=7 {
+                assert_eq!(
+                    text.lines()
+                        .filter(|line| line.starts_with(&format!("{section}. ")))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
     #[test]
     fn settings_tabs_both_languages() {
         for language in [Language::Russian, Language::English] {
