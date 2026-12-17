@@ -354,11 +354,18 @@ impl Panel {
                                     ui.selectable_value(&mut s.light, true, t.light);
                                 });
                                 ui.label(l.scale);
-                                ui.add(
-                                    egui::Slider::new(&mut s.scale, 0.85..=1.5)
-                                        .step_by(0.05)
-                                        .fixed_decimals(2),
-                                );
+                                egui::ComboBox::from_id_salt("interface_scale")
+                                    .selected_text(format!("{:.0}%", s.scale * 100.0))
+                                    .width(120.0)
+                                    .show_ui(ui, |ui| {
+                                        for percent in (85..=150).step_by(5) {
+                                            ui.selectable_value(
+                                                &mut s.scale,
+                                                percent as f32 / 100.0,
+                                                format!("{percent}%"),
+                                            );
+                                        }
+                                    });
                                 ui.label(l.font);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.selectable_value(&mut s.pixel_everywhere, true, l.all);
@@ -471,6 +478,11 @@ mod tests {
                         .show(ctx, |ui| panel.show(ui, language.text(), &mut s));
                 });
                 assert!(!output.shapes.is_empty());
+                if tab == 0 {
+                    assert!(output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "100%")
+                    }));
+                }
             }
         }
     }
