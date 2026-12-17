@@ -1,6 +1,7 @@
 use crate::{
+    github::Invitation,
     locale::{GitText, Language, Text},
-    project_git::{Action, Error, Repo, State},
+    project_git::{Action, Branch, Error, Outcome, Repo, Revision, State, valid_login},
     settings::Settings,
 };
 use eframe::egui::{self, Context, Ui};
@@ -9,13 +10,279 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 
+#[derive(Default)]
+struct History {
+    compare: Option<Branch>,
+    offset: usize,
+    rows: Vec<Revision>,
+    selected: usize,
+    files: Vec<String>,
+    job: Option<Receiver<Result<HistoryData, Error>>>,
+    error: bool,
+    loaded: bool,
+}
+enum HistoryData {
+    Page(Vec<Revision>),
+    Files(Vec<String>),
+}
+impl History {
+    fn load(&mut self, ctx: &Context, repo: Repo, head: String, files_only: bool) {
+        let compare = self.compare.clone();
+        let offset = self.offset;
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(rx);
+        self.error = false;
+        self.loaded = true;
+        self.files.clear();
+        if !files_only {
+            self.rows.clear();
+            self.selected = 0;
+        }
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let result = if files_only {
+                repo.revision_files(&head).map(HistoryData::Files)
+            } else {
+                repo.history(&head, compare.as_ref(), offset)
+                    .map(HistoryData::Page)
+            };
+            let _ = tx.send(result);
+            wake.request_repaint();
+        });
+    }
+    fn show(&mut self, ui: &mut Ui, l: &GitText, state: &State, root: &Path, settings: &Settings) {
+        let Some(head) = &state.head else {
+            ui.weak(l.no_commits);
+            return;
+        };
+        let repo = || Repo::new(root.to_owned(), settings.clone());
+        let mut page = !self.loaded;
+        let mut files = false;
+        if let Some(job) = &self.job {
+            match job.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                result => {
+                    self.job = None;
+                    match result {
+                        Ok(Ok(HistoryData::Page(rows))) => {
+                            self.rows = rows;
+                            files = true;
+                        }
+                        Ok(Ok(HistoryData::Files(paths))) => self.files = paths,
+                        _ => self.error = true,
+                    }
+                }
+            }
+        }
+        let before = self.compare.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(l.compare);
+            egui::ComboBox::from_id_salt("compare_branch")
+                .selected_text(
+                    self.compare
+                        .as_ref()
+                        .map(branch_label)
+                        .unwrap_or_else(|| l.all_commits.into()),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.compare, None, l.all_commits);
+                    for b in &state.branches {
+                        if b.remote || b.name != state.branch {
+                            ui.selectable_value(
+                                &mut self.compare,
+                                Some(b.clone()),
+                                branch_label(b),
+                            );
+                        }
+                    }
+                });
+            if self.offset > 0 && ui.button(l.previous).clicked() {
+                self.offset -= 50;
+                page = true;
+            }
+            if self.rows.len() > 50 && ui.button(l.next).clicked() {
+                self.offset += 50;
+                page = true;
+            }
+            if self.job.is_some() {
+                ui.spinner();
+            }
+        });
+        if before != self.compare {
+            self.offset = 0;
+            page = true;
+        }
+        if self.compare.is_some() {
+            ui.weak(l.unique);
+        }
+        if page {
+            self.load(ui.ctx(), repo(), head.clone(), false);
+            return;
+        }
+        if self.error {
+            ui.colored_label(ui.visuals().error_fg_color, l.git);
+        }
+        if self.rows.is_empty() {
+            if self.job.is_none() && !self.error {
+                ui.weak(l.no_commits);
+            }
+            return;
+        }
+        let height = ui.available_height().clamp(170., 620.);
+        ui.columns(2, |cols| {
+            egui::ScrollArea::vertical()
+                .id_salt(("commits", self.offset))
+                .max_height(height)
+                .show(&mut cols[0], |ui| {
+                    for (i, row) in self.rows.iter().take(50).enumerate() {
+                        if ui
+                            .add(
+                                egui::Button::selectable(self.selected == i, &row.subject)
+                                    .truncate()
+                                    .min_size(egui::vec2(ui.available_width(), 25.)),
+                            )
+                            .on_hover_text(&row.subject)
+                            .clicked()
+                        {
+                            self.selected = i;
+                            files = true;
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("{} · {}", row.author, row.date))
+                                    .weak()
+                                    .small(),
+                            )
+                            .truncate(),
+                        );
+                        ui.separator();
+                    }
+                });
+            let row = &self.rows[self.selected];
+            egui::ScrollArea::vertical()
+                .id_salt(("revision", &row.hash))
+                .max_height(height)
+                .show(&mut cols[1], |ui| {
+                    ui.strong(&row.subject);
+                    ui.label(format!("{} · {}", row.author, row.date));
+                    ui.monospace(&row.hash);
+                    ui.separator();
+                    ui.strong(l.files);
+                    if !files {
+                        for path in &self.files {
+                            ui.label(path);
+                        }
+                    }
+                });
+        });
+        if files {
+            self.load(
+                ui.ctx(),
+                repo(),
+                self.rows[self.selected].hash.clone(),
+                true,
+            );
+        }
+    }
+}
+fn branch_label(b: &Branch) -> String {
+    if b.remote {
+        format!("origin/{}", b.name)
+    } else {
+        b.name.clone()
+    }
+}
+#[derive(Default)]
+struct Picker {
+    query: String,
+    name: String,
+}
+impl Picker {
+    fn show(&mut self, ui: &mut Ui, l: &GitText, state: &State, next: &mut Option<Action>) {
+        ui.strong(l.branch);
+        egui::ComboBox::from_id_salt("current_branch")
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(176.)
+            .height(360.)
+            .selected_text(if state.branch.is_empty() {
+                l.detached
+            } else {
+                &state.branch
+            })
+            .show_ui(ui, |ui| {
+                ui.set_width(300.);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text(l.filter)
+                        .desired_width(ui.available_width()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.name)
+                            .hint_text(l.new_branch)
+                            .desired_width(135.),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.name.trim().is_empty(),
+                            egui::Button::new(l.create_branch),
+                        )
+                        .clicked()
+                    {
+                        *next = Some(Action::NewBranch(self.name.trim().to_owned()));
+                        ui.close();
+                    }
+                });
+                let query = self.query.trim().to_lowercase();
+                let mut found = false;
+                for remote in [false, true] {
+                    let mut header = false;
+                    for b in state
+                        .branches
+                        .iter()
+                        .filter(|b| b.remote == remote && b.name.to_lowercase().contains(&query))
+                    {
+                        if remote
+                            && state
+                                .branches
+                                .iter()
+                                .any(|local| !local.remote && local.name == b.name)
+                        {
+                            continue;
+                        }
+                        if !header {
+                            ui.separator();
+                            ui.weak(if remote { l.remote_branches } else { l.local });
+                            header = true;
+                        }
+                        found = true;
+                        let current = !remote && b.name == state.branch;
+                        if ui.selectable_label(current, branch_label(b)).clicked() {
+                            if !current {
+                                *next = Some(Action::Switch(b.clone()));
+                            }
+                            ui.close();
+                        }
+                    }
+                }
+                if !found {
+                    ui.weak(l.no_matches);
+                }
+            });
+    }
+}
 struct Update {
     state: Result<State, Error>,
-    result: Result<Option<Vec<String>>, Error>,
+    result: Result<Outcome, Error>,
     action: Action,
 }
 #[derive(Default)]
 pub struct GitView {
+    login: String,
+    invitation: Option<Invitation>,
+    picker: Picker,
+    history: History,
+    show_history: bool,
     state: Option<State>,
     job: Option<Receiver<Update>>,
     error: Option<Error>,
@@ -50,6 +317,7 @@ impl GitView {
         self.job = Some(rx);
         self.error = None;
         self.done = None;
+        self.invitation = None;
         self.writing = !matches!(action, Action::Status | Action::List);
         if matches!(action, Action::List) {
             self.repos = None;
@@ -80,6 +348,7 @@ impl GitView {
         };
         self.job = None;
         self.writing = false;
+        self.history = History::default();
         self.state = match result.state {
             Ok(s) => Some(s),
             Err(e) => {
@@ -92,8 +361,12 @@ impl GitView {
                 self.error = Some(e);
                 false
             }
-            Ok(repos) => {
-                if let Some(repos) = repos {
+            Ok(outcome) => {
+                if let Outcome::Invitation(result) = outcome {
+                    self.invitation = Some(result);
+                    self.login.clear();
+                }
+                if let Outcome::Repositories(repos) = outcome {
                     self.selected = repos.first().cloned().unwrap_or_default();
                     self.repos = Some(repos);
                 }
@@ -103,7 +376,13 @@ impl GitView {
                 if matches!(result.action, Action::Create(_)) {
                     self.name.clear();
                 }
-                let reload = matches!(result.action, Action::Pull | Action::Revert);
+                if matches!(result.action, Action::NewBranch(_) | Action::Switch(_)) {
+                    self.picker = Picker::default();
+                }
+                let reload = matches!(
+                    result.action,
+                    Action::Pull | Action::Revert | Action::Switch(_)
+                );
                 if !matches!(result.action, Action::Status | Action::List) {
                     self.done = Some(result.action);
                 }
@@ -135,6 +414,15 @@ impl GitView {
             }
             if let Some(e) = self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error_text(e, &l, prefs.vault));
+            } else if let (Some(invitation), Some(Action::Invite(_, login))) =
+                (self.invitation, &self.done)
+            {
+                let message = match invitation {
+                    Invitation::Sent => l.sent,
+                    Invitation::AlreadyMember => l.member,
+                    Invitation::Granted => l.granted,
+                };
+                ui.label(format!("@{login} · {message}"));
             } else if let Some(done) = &self.done {
                 ui.label(if matches!(done, Action::Revert) {
                     l.stash
@@ -162,14 +450,15 @@ impl GitView {
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(l.branch);
-                    ui.monospace(if state.branch.is_empty() {
-                        l.detached
-                    } else {
-                        &state.branch
-                    });
+                    self.picker.show(ui, &l, state, &mut next);
                     ui.separator();
                     ui.label(state.origin.as_deref().unwrap_or(l.none));
+                    if ui
+                        .add_enabled(state.origin.is_some(), egui::Button::new(l.fetch))
+                        .clicked()
+                    {
+                        next = Some(Action::Fetch);
+                    }
                     if ui
                         .add_enabled(state.origin.is_some(), egui::Button::new(l.push))
                         .clicked()
@@ -182,6 +471,38 @@ impl GitView {
                     {
                         next = Some(Action::Pull);
                     }
+                });
+                ui.collapsing(l.team, |ui| {
+                    let Some(repo) = state.github_repo() else {
+                        ui.weak(l.link_first);
+                        return;
+                    };
+                    ui.weak(l.help);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.login)
+                                .hint_text(l.username)
+                                .desired_width(185.),
+                        );
+                        let login = self
+                            .login
+                            .trim()
+                            .strip_prefix('@')
+                            .unwrap_or(self.login.trim());
+                        if ui
+                            .add_enabled(!login.is_empty(), egui::Button::new(l.invite))
+                            .clicked()
+                        {
+                            if valid_login(login) {
+                                self.confirm = Some(Action::Invite(repo.into(), login.into()));
+                            } else {
+                                self.error = Some(Error::InvalidLogin);
+                            }
+                        }
+                        if ui.button(l.copy_url).clicked() {
+                            ui.ctx().copy_text(format!("https://github.com/{repo}.git"));
+                        }
+                    });
                 });
                 ui.collapsing(l.link, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -232,6 +553,17 @@ impl GitView {
                     });
                 });
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.show_history,
+                        false,
+                        format!("{} ({})", l.changes, state.changes.len()),
+                    );
+                    ui.selectable_value(&mut self.show_history, true, l.history);
+                });
+                if self.show_history {
+                    return;
+                }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.message)
                         .hint_text(l.message)
@@ -254,6 +586,10 @@ impl GitView {
                     match &action {
                         Action::Revert => {
                             ui.label(l.warn);
+                        }
+                        Action::Invite(repo, login) => {
+                            ui.strong(format!("@{login} · {repo}"));
+                            ui.label(l.access);
                         }
                         Action::Create(name) | Action::Bind(name) => {
                             ui.strong(name);
@@ -280,7 +616,12 @@ impl GitView {
                 return;
             }
             ui.separator();
-            ui.strong(format!("{} ({})", l.changes, state.changes.len()));
+            if self.show_history {
+                if self.job.is_none() {
+                    self.history.show(ui, &l, state, root, &settings);
+                }
+                return;
+            }
             if state.changes.is_empty() {
                 ui.weak(l.clean);
             }
@@ -328,7 +669,16 @@ fn git_screen_languages() {
                 view.show(ui, t, Path::new("demo"), Settings::default(), false)
             });
         });
-        for label in [t.git().commit, t.git().clean, t.git().refresh] {
+        for label in [
+            t.git().commit,
+            t.git().clean,
+            t.git().refresh,
+            t.git().history,
+            t.git().push,
+            t.git().pull,
+            t.git().fetch,
+            t.git().branch,
+        ] {
             assert!(
                 out.shapes.iter().any(
                     |item| matches!(&item.shape,egui::Shape::Text(x) if x.galley.text()==label)
@@ -336,6 +686,72 @@ fn git_screen_languages() {
                 "{label}"
             );
         }
+    }
+}
+#[test]
+fn branch_dropdown_selects_local_and_remote() {
+    for language in [Language::Russian, Language::English] {
+        let ctx = Context::default();
+        let mut picker = Picker::default();
+        let mut next = None;
+        let l = language.text().git();
+        let state = State {
+            branch: "main".into(),
+            branches: vec![
+                Branch {
+                    name: "main".into(),
+                    remote: false,
+                },
+                Branch {
+                    name: "pack".into(),
+                    remote: false,
+                },
+                Branch {
+                    name: "test".into(),
+                    remote: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| picker.show(ui, &l, &state, &mut next));
+                },
+            )
+        };
+        let mut click = |label: &str| {
+            draw(vec![]);
+            let out = draw(vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(x) if x.galley.text() == label => {
+                        Some(x.pos + x.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label}"));
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }]);
+            }
+        };
+        click("main");
+        let remote = language == Language::Russian;
+        click(if remote { "origin/test" } else { "pack" });
+        assert!(matches!(next,Some(Action::Switch(b)) if b.remote==remote));
     }
 }
 fn error_text(e: Error, l: &GitText, vault: &'static str) -> &'static str {
@@ -351,11 +767,14 @@ fn error_text(e: Error, l: &GitText, vault: &'static str) -> &'static str {
         Error::Network => l.network,
         Error::Remote => l.remote,
         Error::Login => l.login,
+        Error::InvalidLogin => l.bad_login,
+        Error::InvitationFailed => l.invite_failed,
         Error::Vault => vault,
         Error::Api => l.api,
         Error::Protected => l.protected,
         Error::NoHead => l.head,
         Error::Changed => l.changed,
         Error::Branch => l.no_branch,
+        Error::InvalidBranch => l.invalid,
     }
 }

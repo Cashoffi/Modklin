@@ -165,6 +165,55 @@ pub fn create_repository(name: &str, private: bool) -> Result<String> {
     )?;
     Ok(repo.full_name)
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Invitation {
+    Sent,
+    AlreadyMember,
+    Granted,
+}
+fn invitation_status(status: u16) -> Result<Invitation> {
+    match status {
+        201 => Ok(Invitation::Sent),
+        204 => Ok(Invitation::Granted),
+        _ => Err(Error::Service),
+    }
+}
+fn invite_error(error: ureq::Error) -> Error {
+    match error {
+        ureq::Error::StatusCode(401) => Error::Denied,
+        ureq::Error::StatusCode(_) => Error::Service,
+        _ => Error::Network,
+    }
+}
+pub fn invite(repo: &str, login: &str) -> Result<Invitation> {
+    let token = vault::read()?.ok_or(Error::Denied)?;
+    let url = format!("https://api.github.com/repos/{repo}/collaborators/{login}");
+    let client = agent();
+    // PUT can also change an existing collaborator's role. Only invite non-members.
+    match client
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+    {
+        Ok(response) if response.status().as_u16() == 204 => return Ok(Invitation::AlreadyMember),
+        Err(ureq::Error::StatusCode(404)) => {}
+        Err(e) => return Err(invite_error(e)),
+        _ => return Err(Error::Service),
+    }
+    let response = client
+        .put(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .send_json(serde_json::json!({"permission":"push"}))
+        .map_err(invite_error)?;
+    invitation_status(response.status().as_u16())
+}
+#[test]
+fn invitation_responses() {
+    assert_eq!(invitation_status(201), Ok(Invitation::Sent));
+    assert_eq!(invitation_status(204), Ok(Invitation::Granted));
+    assert_eq!(invitation_status(403), Err(Error::Service));
+    assert_eq!(invite_error(ureq::Error::StatusCode(401)), Error::Denied);
+}
 pub enum Event {
     Code(String, String),
     Authorized(User, String),

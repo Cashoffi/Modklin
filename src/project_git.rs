@@ -60,6 +60,9 @@ pub enum Error {
     NoHead,
     Changed,
     Branch,
+    InvalidBranch,
+    InvalidLogin,
+    InvitationFailed,
 }
 type Result<T> = std::result::Result<T, Error>;
 impl From<std::io::Error> for Error {
@@ -190,11 +193,21 @@ fn protected(path: &str) -> bool {
 pub struct State {
     pub initialized: bool,
     pub branch: String,
+    pub branches: Vec<Branch>,
     pub origin: Option<String>,
     pub changes: Vec<Change>,
     pub head: Option<String>,
 }
 impl State {
+    pub fn github_repo(&self) -> Option<&str> {
+        let url = self.origin.as_deref()?;
+        let full = url
+            .strip_prefix("https://github.com/")
+            .or_else(|| url.strip_prefix("git@github.com:"))?;
+        let full = full.strip_suffix(".git").unwrap_or(full);
+        github_url(full).ok()?;
+        Some(full)
+    }
     fn check_pull(&self) -> Result<()> {
         // A newly initialized project may already contain an untracked .gitignore.
         // Git checks collisions during checkout. Never merge over staged or tracked edits.
@@ -208,8 +221,33 @@ impl State {
         Ok(())
     }
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Branch {
+    pub name: String,
+    pub remote: bool,
+}
+impl Branch {
+    pub fn reference(&self) -> String {
+        let prefix = if self.remote {
+            "refs/remotes/origin/"
+        } else {
+            "refs/heads/"
+        };
+        format!("{prefix}{}", self.name)
+    }
+}
+pub struct Revision {
+    pub hash: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
 #[derive(Clone)]
 pub enum Action {
+    Invite(String, String),
+    Switch(Branch),
+    NewBranch(String),
+    Fetch,
     Status,
     Init,
     Commit(String),
@@ -219,6 +257,21 @@ pub enum Action {
     List,
     Bind(String),
     Create(String),
+}
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Done,
+    Repositories(Vec<String>),
+    Invitation(github::Invitation),
+}
+pub fn valid_login(login: &str) -> bool {
+    (1..=39).contains(&login.len())
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+        && login
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 pub struct Repo {
     root: PathBuf,
@@ -302,6 +355,39 @@ impl Repo {
         let branch = self
             .value(&["symbolic-ref", "--short", "HEAD"])
             .unwrap_or_default();
+        let refs = self.run(&[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ])?;
+        let mut branches: Vec<Branch> = String::from_utf8_lossy(&refs)
+            .lines()
+            .filter_map(|line| {
+                if let Some(name) = line.strip_prefix("refs/heads/") {
+                    return Some(Branch {
+                        name: name.into(),
+                        remote: false,
+                    });
+                }
+                let name = line.strip_prefix("refs/remotes/origin/")?;
+                (name != "HEAD").then(|| Branch {
+                    name: name.into(),
+                    remote: true,
+                })
+            })
+            .collect();
+        // Keep local recency order independent of fetches that advance origin.
+        branches.sort_by(|a, b| {
+            a.remote.cmp(&b.remote).then_with(|| {
+                if a.remote {
+                    a.name.cmp(&b.name)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+        });
         let origin = self.value(&["remote", "get-url", "origin"]).map(|url| {
             if clean_github(&url)
                 || url
@@ -315,6 +401,7 @@ impl Repo {
         });
         Ok(State {
             initialized: true,
+            branches,
             branch,
             origin,
             changes,
@@ -387,8 +474,91 @@ impl Repo {
         ])?;
         Ok(())
     }
-    fn transfer(&self, branch: &str, push: bool) -> Result<()> {
-        if branch.is_empty() {
+    pub fn history(
+        &self,
+        head: &str,
+        compare: Option<&Branch>,
+        skip: usize,
+    ) -> Result<Vec<Revision>> {
+        let range =
+            compare.map_or_else(|| head.to_owned(), |b| format!("{}..{head}", b.reference()));
+        let log = self.run(&[
+            "log",
+            "--no-show-signature",
+            "--no-decorate",
+            "-z",
+            "--format=%H%x00%an%x00%as%x00%s",
+            "-n",
+            "51",
+            &format!("--skip={skip}"),
+            &range,
+            "--",
+        ])?;
+        let fields = String::from_utf8_lossy(&log);
+        Ok(fields
+            .split_terminator('\0')
+            .collect::<Vec<_>>()
+            .chunks_exact(4)
+            .map(|row| Revision {
+                hash: row[0].into(),
+                author: row[1].into(),
+                date: row[2].into(),
+                subject: row[3].into(),
+            })
+            .collect())
+    }
+    pub fn revision_files(&self, hash: &str) -> Result<Vec<String>> {
+        let files = self.run(&[
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "--diff-merges=first-parent",
+            "-r",
+            "-z",
+            hash,
+            "--",
+        ])?;
+        Ok(String::from_utf8_lossy(&files)
+            .split_terminator('\0')
+            .map(String::from)
+            .collect())
+    }
+    fn check_checkout(&self, target: &str) -> Result<()> {
+        let paths = if self.value(&["rev-parse", "--verify", "HEAD"]).is_some() {
+            self.run(&["diff", "--no-renames", "--name-only", "-z", "HEAD", target])?
+        } else {
+            self.run(&["ls-tree", "-rz", "--name-only", target])?
+        };
+        if paths
+            .split(|b| *b == 0)
+            .any(|p| protected(&String::from_utf8_lossy(p)))
+        {
+            return Err(Error::Protected);
+        }
+        Ok(())
+    }
+    fn switch(&self, state: &State, b: &Branch) -> Result<()> {
+        if !state.branches.contains(b) || b.name.starts_with('-') {
+            return Err(Error::InvalidBranch);
+        }
+        if !state.changes.is_empty() {
+            return Err(Error::Dirty);
+        }
+        let target = b.reference();
+        self.check_checkout(&target)?;
+        let mut args = vec!["switch", "--no-overwrite-ignore", "--no-guess"];
+        if b.remote {
+            args.extend(["--track", "-c", &b.name, &target]);
+        } else {
+            args.push(&b.name);
+        }
+        self.run(&args).map_err(|_| Error::InvalidBranch)?;
+        Ok(())
+    }
+    fn transfer(&self, branch: &str, action: &Action) -> Result<()> {
+        let push = matches!(action, Action::Push);
+        if branch.is_empty() && !matches!(action, Action::Fetch) {
             return Err(Error::Branch);
         }
         let url = if push {
@@ -430,6 +600,14 @@ impl Repo {
                 "origin",
                 &format!("HEAD:refs/heads/{branch}"),
             ]);
+        } else if matches!(action, Action::Fetch) {
+            cmd.args([
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ]);
         } else {
             cmd.args([
                 "fetch",
@@ -443,28 +621,11 @@ impl Repo {
         if !out.status.success() {
             return Err(Error::Network);
         }
-        if !push {
+        if matches!(action, Action::Pull) {
             let fetched = self
                 .value(&["rev-parse", "--verify", "FETCH_HEAD"])
                 .ok_or(Error::Remote)?;
-            let paths = if self.value(&["rev-parse", "--verify", "HEAD"]).is_some() {
-                self.run(&[
-                    "diff",
-                    "--no-renames",
-                    "--name-only",
-                    "-z",
-                    "HEAD",
-                    &fetched,
-                ])?
-            } else {
-                self.run(&["ls-tree", "-rz", "--name-only", &fetched])?
-            };
-            if paths
-                .split(|b| *b == 0)
-                .any(|p| protected(&String::from_utf8_lossy(p)))
-            {
-                return Err(Error::Protected);
-            }
+            self.check_checkout(&fetched)?;
             let current = self.status()?;
             if current.branch != branch {
                 return Err(Error::Changed);
@@ -475,12 +636,12 @@ impl Repo {
         }
         Ok(())
     }
-    pub fn apply(&self, action: &Action, expected: &State) -> Result<Option<Vec<String>>> {
+    pub fn apply(&self, action: &Action, expected: &State) -> Result<Outcome> {
         if matches!(action, Action::List) {
-            return Ok(Some(github::repositories()?));
+            return Ok(Outcome::Repositories(github::repositories()?));
         }
         if matches!(action, Action::Status) {
-            return Ok(None);
+            return Ok(Outcome::Done);
         }
         let state = self.status()?;
         if state != *expected {
@@ -495,7 +656,7 @@ impl Repo {
                 ignore(&self.root)?;
             }
             self.run(&["init", "-b", "main", "."])?;
-            return Ok(None);
+            return Ok(Outcome::Done);
         }
         if !state.initialized {
             return Err(Error::Git);
@@ -514,6 +675,36 @@ impl Repo {
             }
         }
         match action {
+            Action::Invite(repo, login) => {
+                if state.github_repo() != Some(repo.as_str()) {
+                    return Err(Error::Remote);
+                }
+                if !valid_login(login) {
+                    return Err(Error::InvalidLogin);
+                }
+                let result = github::invite(repo, login).map_err(|e| {
+                    if e == github::Error::Service {
+                        Error::InvitationFailed
+                    } else {
+                        e.into()
+                    }
+                })?;
+                return Ok(Outcome::Invitation(result));
+            }
+            Action::NewBranch(name) => {
+                if state.head.is_none() {
+                    return Err(Error::NoHead);
+                }
+                if name.starts_with('-') || name.starts_with("@{") || name == "HEAD" {
+                    return Err(Error::InvalidBranch);
+                }
+                self.run(&["check-ref-format", &format!("refs/heads/{name}")])
+                    .map_err(|_| Error::InvalidBranch)?;
+                self.run(&["switch", "--no-overwrite-ignore", "-c", name])
+                    .map_err(|_| Error::InvalidBranch)?;
+            }
+            Action::Switch(branch) => self.switch(&state, branch)?,
+            Action::Fetch => self.transfer(&state.branch, action)?,
             Action::Commit(message) => self.commit(message)?,
             Action::Revert => {
                 if state.head.is_none() {
@@ -539,11 +730,11 @@ impl Repo {
                 if state.head.is_none() {
                     return Err(Error::NoHead);
                 }
-                self.transfer(&state.branch, true)?;
+                self.transfer(&state.branch, action)?;
             }
             Action::Pull => {
                 state.check_pull()?;
-                self.transfer(&state.branch, false)?;
+                self.transfer(&state.branch, action)?;
             }
             Action::Bind(name) => self.bind(name, state.origin.is_some())?,
             Action::Create(name) => {
@@ -555,7 +746,7 @@ impl Repo {
             }
             _ => unreachable!(),
         }
-        Ok(None)
+        Ok(Outcome::Done)
     }
 }
 #[cfg(test)]
@@ -584,6 +775,29 @@ mod tests {
         assert_eq!(rows[2].code, "D ");
         assert_eq!(rows[3].from.as_deref(), Some("before"));
         Ok(())
+    }
+    #[test]
+    fn invite_target_is_bound_to_github_origin() {
+        let mut state = State::default();
+        for url in [
+            "https://github.com/user/repo.git",
+            "git@github.com:user/repo.git",
+        ] {
+            state.origin = Some(url.into());
+            assert_eq!(state.github_repo(), Some("user/repo"));
+        }
+        for url in [
+            "https://example.com/user/repo",
+            "https://github.com/owner/repo?x",
+            "https://github.com/user/repo/extra",
+        ] {
+            state.origin = Some(url.into());
+            assert!(state.github_repo().is_none());
+        }
+        assert!(valid_login("test-user"));
+        for bad in ["", "../other", "a/b", "a?b", "-user", "a--b"] {
+            assert!(!valid_login(bad));
+        }
     }
     #[test]
     fn remote_has_no_credentials() {
@@ -628,6 +842,44 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn branches_history_and_protection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let r = repo(dir.path());
+        r.apply(&Action::Init, &State::default())?;
+        r.apply(&Action::Commit("initial".into()), &r.status()?)?;
+        let main = Branch {
+            name: "main".into(),
+            remote: false,
+        };
+        let s = r.status()?;
+        assert_eq!(
+            r.apply(&Action::NewBranch("../bad".into()), &s),
+            Err(Error::InvalidBranch)
+        );
+        r.apply(&Action::NewBranch("pack/1.21".into()), &s)?;
+        let file = dir.path().join("пример.txt");
+        fs::write(&file, "test")?;
+        assert_eq!(
+            r.apply(&Action::Switch(main.clone()), &r.status()?),
+            Err(Error::Dirty)
+        );
+        assert!(file.exists());
+        r.apply(&Action::Commit("новый файл".into()), &r.status()?)?;
+        let state = r.status()?;
+        assert_eq!(state.branch, "pack/1.21");
+        let head = state.head.as_ref().unwrap();
+        let log = r.history(head, None, 0)?;
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].subject, "новый файл");
+        assert_eq!(log[1].author, "Test");
+        assert_eq!(r.history(head, Some(&main), 0)?.len(), 1);
+        assert_eq!(r.revision_files(head)?, vec!["пример.txt"]);
+        r.apply(&Action::Switch(main), &state)?;
+        assert!(!file.exists());
+        assert_eq!(r.status()?.branch, "main");
+        Ok(())
+    }
+    #[test]
     fn sync_without_github() -> Result<()> {
         let remote = tempfile::tempdir()?;
         let first = tempfile::tempdir()?;
@@ -655,6 +907,24 @@ mod tests {
         b.apply(&Action::Push, &b.status()?)?;
         a.apply(&Action::Pull, &a.status()?)?;
         assert_eq!(fs::read_to_string(a.root.join("readme.txt"))?, "second");
+        a.run(&["branch", "other"])?;
+        a.run(&["push", "origin", "other"])?;
+        b.apply(&Action::Fetch, &b.status()?)?;
+        let remote = Branch {
+            name: "other".into(),
+            remote: true,
+        };
+        let fetched = b.status()?;
+        assert!(fetched.branches.contains(&remote));
+        b.apply(&Action::Switch(remote), &fetched)?;
+        assert_eq!(b.status()?.branch, "other");
+        b.apply(
+            &Action::Switch(Branch {
+                name: "main".into(),
+                remote: false,
+            }),
+            &b.status()?,
+        )?;
         edit(&a, "local")?;
         edit(&b, "remote")?;
         b.apply(&Action::Push, &b.status()?)?;
