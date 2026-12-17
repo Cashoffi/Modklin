@@ -74,7 +74,7 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
 }
 
 pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str) {
-    let (r, _response) =
+    let (r, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), mc::ROW_HEIGHT), Sense::hover());
     let muted = Color32::from_gray(174);
     let sub_color = Color32::from_gray(149);
@@ -92,22 +92,52 @@ pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str)
         r.left_center() + vec2(12., -8.),
         Stroke::new(1.2_f32, muted),
     );
-    ui.painter().text(
-        r.left_center() + vec2(38., -7.),
-        Align2::LEFT_CENTER,
-        label,
-        TextStyle::Button.resolve(ui.style()),
-        muted,
-    );
-    ui.painter().text(
-        r.left_center() + vec2(38., 7.),
-        Align2::LEFT_CENTER,
-        subtitle,
-        FontId::proportional(10.5),
-        sub_color,
-    );
     let lock_rect = Rect::from_min_size(pos2(r.right() - 20., r.center().y - 6.), vec2(12., 12.));
+    let left = r.left() + 38.;
+    let width = (lock_rect.left() - 6. - left).max(1.);
+    let mut clipped = false;
+    for (line, dy, size, color) in [(label, -7., 12.5, muted), (subtitle, 7., 10.5, sub_color)] {
+        let mut job =
+            text::LayoutJob::simple_singleline(line.into(), FontId::proportional(size), color);
+        job.wrap.max_width = width;
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = ui.painter().layout_job(job);
+        clipped |= galley.elided;
+        let pos = pos2(left, r.center().y + dy - galley.size().y / 2.);
+        ui.painter().galley(pos, galley, color);
+    }
+    if clipped {
+        response.on_hover_text(format!("{label}\n{subtitle}"));
+    }
     paint_lock(ui.painter(), lock_rect, sub_color);
+}
+
+#[test]
+fn locked_navigation_reserves_space_for_lock() {
+    use crate::locale::Language;
+    for language in [Language::Russian, Language::English] {
+        let ctx = Context::default();
+        apply_theme(&ctx, false);
+        let t = language.text();
+        let mut right = 0.;
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(172.);
+                right = ui.max_rect().right();
+                crate::project_navigation(ui, &mut Page::Projects, t, None);
+            });
+        });
+        let mut lines = 0;
+        for shape in out.shapes {
+            if let Shape::Text(line) = shape.shape {
+                lines += 1;
+                assert!(!line.galley.elided, "{}", line.galley.text());
+                assert!(line.pos.x + line.galley.size().x <= right - 25.);
+            }
+        }
+        assert_eq!(lines, 8);
+    }
 }
 
 fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
