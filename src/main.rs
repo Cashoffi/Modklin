@@ -199,19 +199,13 @@ impl Modklin {
             Some("ru") => Language::Russian,
             _ => Language::English,
         };
-        let light_theme = context
-            .storage
-            .and_then(|storage| storage.get_string("theme"))
-            .as_deref()
-            == Some("light");
         let settings = settings::Settings::load(
             context.storage.and_then(|s| s.get_string("settings")),
             language,
-            light_theme,
         );
         context.egui_ctx.set_zoom_factor(settings.scale);
         ui::mc_theme::install(&context.egui_ctx);
-        ui::mc_theme::apply(&context.egui_ctx, settings.light, settings.pixel_everywhere);
+        settings.apply_appearance(&context.egui_ctx);
         let logo_texture = load_logo_texture(&context.egui_ctx);
         let recent = context
             .storage
@@ -689,15 +683,11 @@ impl Modklin {
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui, text: &Text) {
-        let old_theme = (self.settings.light, self.settings.pixel_everywhere);
+        let old_font = self.settings.pixel_everywhere;
         let scale = self.settings.scale;
         self.preferences.show(ui, text, &mut self.settings);
-        if old_theme != (self.settings.light, self.settings.pixel_everywhere) {
-            ui::mc_theme::apply(
-                ui.ctx(),
-                self.settings.light,
-                self.settings.pixel_everywhere,
-            );
+        if old_font != self.settings.pixel_everywhere {
+            self.settings.apply_appearance(ui.ctx());
         }
         if scale != self.settings.scale {
             ui.ctx().set_zoom_factor(self.settings.scale);

@@ -63,7 +63,6 @@ pub struct Filters {
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
-    pub light: bool,
     pub scale: f32,
     pub pixel_everywhere: bool,
     folder: PathBuf,
@@ -82,7 +81,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: Language::English,
-            light: false,
             scale: 1.,
             pixel_everywhere: false,
             folder: Default::default(),
@@ -103,12 +101,15 @@ impl Settings {
     fn reset(&mut self) {
         *self = Self::default();
     }
-    pub fn load(raw: Option<String>, language: Language, light: bool) -> Self {
+    pub fn apply_appearance(&self, ctx: &Context) {
+        ctx.set_theme(egui::Theme::Dark);
+        crate::ui::mc_theme::apply(ctx, false, self.pixel_everywhere);
+    }
+    pub fn load(raw: Option<String>, language: Language) -> Self {
         let mut s = raw
             .and_then(|v| serde_json::from_str(&v).ok())
             .unwrap_or(Self {
                 language,
-                light,
                 ..Default::default()
             });
         s.scale = s.scale.clamp(0.85, 1.5);
@@ -529,11 +530,6 @@ impl Panel {
                                 choice(ui, &mut s.language, Language::English, l.english);
                                 choice(ui, &mut s.language, Language::Russian, l.russian);
                             });
-                            ui.strong(t.theme);
-                            ui.horizontal(|ui| {
-                                choice(ui, &mut s.light, false, t.dark);
-                                choice(ui, &mut s.light, true, t.light);
-                            });
                             ui.label(l.scale);
                             egui::ComboBox::from_id_salt("interface_scale")
                                 .selected_text(format!("{:.0}%", s.scale * 100.0))
@@ -613,20 +609,29 @@ impl Panel {
 mod tests {
     use super::*;
     fn restore(s: &Settings) -> Settings {
-        Settings::load(
-            Some(serde_json::to_string(s).unwrap()),
+        Settings::load(Some(serde_json::to_string(s).unwrap()), Language::English)
+    }
+    #[test]
+    fn saved_light_theme_is_ignored() {
+        let ctx = Context::default();
+        ctx.set_theme(egui::Theme::Light);
+        let s = Settings::load(
+            Some(r#"{"light":true,"scale":1.25,"pixel_everywhere":true}"#.into()),
             Language::English,
-            false,
-        )
+        );
+        s.apply_appearance(&ctx);
+        assert!(ctx.style().visuals.dark_mode);
+        assert_eq!(s.scale, 1.25);
+        assert!(s.pixel_everywhere);
+        assert!(serde_json::to_value(s).unwrap().get("light").is_none());
     }
     #[test]
     fn legacy_partial_reset() {
-        let legacy = Settings::load(None, Language::Russian, true);
-        assert!(legacy.light && legacy.language == Language::Russian);
+        let legacy = Settings::load(None, Language::Russian);
+        assert!(legacy.language == Language::Russian);
         let mut s = Settings::load(
             Some(r#"{"unknown":7,"scale":2,"folder":"Мои сборки","reopen":true}"#.into()),
             Language::Russian,
-            true,
         );
         assert_eq!(s.scale, 1.5);
         assert!(s.ignore && !s.public && s.reopen);
@@ -718,6 +723,9 @@ mod tests {
                     }));
                 }
                 if tab == 0 {
+                    assert!(!output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text) if matches!(text.galley.text(),"Theme"|"Тема"|"Dark"|"Light"|"Тёмная"|"Светлая"))
+                    }));
                     assert!(output.shapes.iter().any(|shape| {
                         matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "100%")
                     }));
