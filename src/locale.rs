@@ -1248,7 +1248,6 @@ impl Text {
 pub struct QuestText {
     pub levels_task: &'static str,
     pub accept: &'static str,
-    pub lang_label: &'static str,
     pub file_settings: &'static str,
     pub stage_task: &'static str,
     pub custom_task: &'static str,
@@ -1414,7 +1413,6 @@ impl Text {
 const QUEST_RU: QuestText = QuestText {
     levels_task: "Уровни опыта",
     accept: "Применить",
-    lang_label: "язык",
     file_settings: "Свойства книги",
     stage_task: "Стадия",
     custom_task: "Своя задача",
@@ -1575,7 +1573,6 @@ const QUEST_RU: QuestText = QuestText {
 const QUEST_EN: QuestText = QuestText {
     levels_task: "XP Levels",
     accept: "Apply",
-    lang_label: "lang",
     file_settings: "Quest book settings",
     stage_task: "Stage",
     custom_task: "Custom",
@@ -4206,6 +4203,26 @@ impl Text {
 }
 
 impl Text {
+    pub fn tool_description(&self, tool: crate::config_editor::Tool) -> &'static str {
+        use crate::config_editor::{Tool::*, ToolScreen::*};
+        let (ru, en) = match tool {
+            Recipes => ("Рецепты и рабочие станции", "Recipes and workstations"),
+            Unifier => ("Замена дублей материалов", "Material replacements"),
+            Startup => ("Предметы и блоки", "Items and blocks"),
+            Viewer => ("Видимость и подсказки", "Visibility and tooltips"),
+            Tags => ("Состав тегов", "Tag membership"),
+            Worldgen => ("Мобы и генерация руд", "Mobs and ore generation"),
+            Quests => ("Главы, задания и награды", "Chapters, tasks and rewards"),
+            Stages => ("Условия доступа", "Unlock requirements"),
+            Dialog(Patchouli) => ("Разделы и страницы книг", "Book categories and pages"),
+            Dialog(Advancements) => ("Критерии и связи", "Criteria and dependencies"),
+            Dialog(WorldRules) => ("Сложность и правила игры", "Difficulty and game rules"),
+            Dialog(StarterKit) => ("Предметы при первом входе", "Items on first login"),
+            Dialog(Trades) => ("Профессии и сделки", "Professions and offers"),
+            Loot => ("Таблицы и правила добычи", "Loot tables and rules"),
+        };
+        if self.russian { ru } else { en }
+    }
     pub fn pack_language(&self) -> [&'static str; 3] {
         if self.russian {
             ["Язык текстов:", "Без перевода:", "Добавить"]

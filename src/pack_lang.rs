@@ -455,49 +455,106 @@ impl Panel {
             }
         }
         let [label, count, add] = t.pack_language();
-        let s = &mut self.settings;
         ui.horizontal_wrapped(|ui| {
             ui.label(label);
-            for code in &s.locales {
-                self.dirty |=
-                    crate::ui::mc_theme::choice(ui, &mut s.active_locale, code.clone(), code)
-                        .changed();
-            }
-            ui.menu_button("+", |ui| {
-                for code in [
-                    "ru_ru", "en_us", "uk_ua", "de_de", "fr_fr", "es_es", "pt_br", "pl_pl",
-                    "zh_cn", "ja_jp", "ko_kr", "it_it",
-                ] {
-                    if !s.locales.iter().any(|v| v == code) && ui.button(code).clicked() {
-                        self.code.clear();
-                        s.locales.push(code.into());
-                        s.active_locale = code.into();
-                        self.dirty = true;
-                        ui.close();
-                    }
-                }
-                ui.add(
-                    TextEdit::singleline(&mut self.code)
-                        .hint_text("xx_yy")
-                        .desired_width(80.),
-                );
-                self.code.make_ascii_lowercase();
-                if ui
-                    .add_enabled(
-                        valid(&self.code) && !s.locales.contains(&self.code),
-                        egui::Button::new(add),
-                    )
-                    .clicked()
-                {
-                    s.locales.push(self.code.clone());
-                    s.active_locale = std::mem::take(&mut self.code);
-                    self.dirty = true;
-                    ui.close();
-                }
-            });
-            ui.weak(format!("{count} {}", missing(&s.active_locale)));
+            self.choices(ui, false);
+            ui.menu_button("+", |ui| self.add_menu(ui, add));
+            ui.weak(format!("{count} {}", missing(&self.settings.active_locale)));
         });
-        Some(s.clone())
+        Some(self.settings.clone())
+    }
+    fn choices(&mut self, ui: &mut Ui, reveal: bool) {
+        let s = &mut self.settings;
+        for code in &s.locales {
+            let response =
+                crate::ui::mc_theme::choice(ui, &mut s.active_locale, code.clone(), code);
+            self.dirty |= response.changed();
+            if reveal && *code == s.active_locale {
+                response.scroll_to_me(Some(egui::Align::Center));
+            }
+        }
+    }
+    fn add_menu(&mut self, ui: &mut Ui, add: &str) {
+        let s = &mut self.settings;
+        for code in [
+            "ru_ru", "en_us", "uk_ua", "de_de", "fr_fr", "es_es", "pt_br", "pl_pl", "zh_cn",
+            "ja_jp", "ko_kr", "it_it",
+        ] {
+            if !s.locales.iter().any(|v| v == code) && ui.button(code).clicked() {
+                self.code.clear();
+                s.locales.push(code.into());
+                s.active_locale = code.into();
+                self.dirty = true;
+                ui.close();
+            }
+        }
+        ui.add(
+            TextEdit::singleline(&mut self.code)
+                .hint_text("xx_yy")
+                .desired_width(80.),
+        );
+        self.code.make_ascii_lowercase();
+        if ui
+            .add_enabled(
+                valid(&self.code) && !s.locales.contains(&self.code),
+                egui::Button::new(add),
+            )
+            .clicked()
+        {
+            s.locales.push(self.code.clone());
+            s.active_locale = std::mem::take(&mut self.code);
+            self.dirty = true;
+            ui.close();
+        }
+    }
+    /// Compact variant for the quest canvas. Keep add and count visible during horizontal scrolling.
+    pub fn compact(
+        &mut self,
+        ui: &mut Ui,
+        t: &crate::locale::Text,
+        missing: impl FnOnce(&str) -> usize,
+    ) -> Settings {
+        let [label, count, add] = t.pack_language();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            if ui.available_width() > 550. {
+                ui.label(label);
+            }
+            let width = (ui.available_width() - 166.).max(60.);
+            let id = ui.id().with("last_locale");
+            let reveal = ui.data_mut(|d| {
+                let changed =
+                    d.get_temp::<String>(id).as_ref() != Some(&self.settings.active_locale);
+                if changed {
+                    d.insert_temp(id, self.settings.active_locale.clone());
+                }
+                changed
+            });
+            egui::ScrollArea::horizontal()
+                .id_salt("locales")
+                .max_width(width)
+                .auto_shrink([true, true])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| self.choices(ui, reveal));
+                });
+            let button = ui
+                .add(crate::ui::mc_theme::mc_button("+").emerald())
+                .on_hover_text(add);
+            egui::Popup::menu(&button)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.add_menu(ui, add));
+            let n = missing(&self.settings.active_locale);
+            ui.label(
+                egui::RichText::new(format!("{count} {n}"))
+                    .size(13.)
+                    .color(if n == 0 {
+                        egui::Color32::LIGHT_GREEN
+                    } else {
+                        crate::ui::mc_theme::GOLD
+                    }),
+            );
+        });
+        self.settings.clone()
     }
 }
 impl Settings {

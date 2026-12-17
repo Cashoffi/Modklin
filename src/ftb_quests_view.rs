@@ -244,6 +244,7 @@ struct Editor {
     requests: HashSet<String>,
 }
 struct Resources<'a> {
+    locales: Vec<String>,
     stage_text: crate::locale::StageText,
     stages: &'a [String],
     l: &'a L,
@@ -683,6 +684,7 @@ impl QuestView {
         }
         let empty = Registry::default();
         let mut res = Resources {
+            locales: doc.settings.locales.clone(),
             stage_text: t.stages(),
             stages: self.stages.as_deref().unwrap_or_default(),
             l,
@@ -785,16 +787,6 @@ impl QuestView {
                     field(ui, l.shape, &mut doc.data.default_quest_shape);
                     tri(ui, l, l.lines, &mut doc.data.default_hide_dependency_lines);
                     tri(ui, l, l.consume, &mut doc.data.default_consume_items);
-                    if let Some(settings) = view
-                        .pack_language
-                        .show(ui, t, &self.root, |code| doc.missing(code))
-                    {
-                        if e.locale != settings.active_locale {
-                            e.renaming = None;
-                        }
-                        e.locale = settings.active_locale.clone();
-                        doc.settings = settings;
-                    }
                     ui.separator();
                     if !e.tables && doc.chapters.contains_key(&e.chapter) {
                         e.tools(ui, doc, &mut res);
@@ -845,9 +837,10 @@ impl QuestView {
         let area = area.with_max_x(bar.left());
         let left = area.with_max_x(area.left() + if e.folded { 20. } else { 248. });
         let right = e.picker.then(|| area.with_min_x(area.right() - 330.));
-        let center = area
+        let workspace = area
             .with_min_x(left.right())
             .with_max_x(right.map_or(area.right(), |r| r.left() - 4.));
+        let center = workspace.with_max_y(workspace.bottom() - 50.);
         #[cfg(test)]
         {
             self.rects = Some((left, center, right));
@@ -901,28 +894,22 @@ impl QuestView {
                 }
             });
         }
-        if !e.tables {
-            let mut lang = child(
-                ui,
-                "quest_lang",
-                center.with_min_y(center.bottom() - 44.).shrink(2.),
-            );
-            lang.horizontal(|ui| {
-                Frame::new().fill(CARD).inner_margin(3).show(ui, |ui| {
-                    ui.label(format!("{}:", l.lang_label));
-                    for code in ["ru_ru", "en_us"] {
-                        if crate::ui::mc_theme::choice(ui, &mut e.locale, code.to_owned(), code)
-                            .changed()
-                        {
-                            e.renaming = None;
-                        }
-                    }
-                    if !matches!(e.locale.as_str(), "ru_ru" | "en_us") {
-                        ui.label(&e.locale);
-                    }
-                });
+        let mut lang = child(
+            ui,
+            "quest_lang",
+            workspace.with_min_y(center.bottom()).shrink(2.),
+        );
+        Frame::new()
+            .fill(CARD)
+            .inner_margin(3)
+            .show(&mut lang, |ui| {
+                let settings = view.pack_language.compact(ui, t, |code| doc.missing(code));
+                if e.locale != settings.active_locale {
+                    e.renaming = None;
+                    e.locale = settings.active_locale.clone();
+                }
+                doc.settings = settings;
             });
-        }
         if self.saved {
             ui.painter().text(
                 center.right_bottom() - vec2(12., 12.),
@@ -1707,12 +1694,8 @@ mod tests {
             );
         }
     }
-    #[test]
-    fn chapter_menu_and_grid_creation() -> io::Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let t = Language::English.text();
-        let l = t.quests();
-        let mut s = Screen {
+    fn test_screen(game: &std::path::Path, t: &'static Text) -> Screen {
+        let s = Screen {
             ctx: Context::default(),
             registry: Default::default(),
             recipe: Default::default(),
@@ -1720,12 +1703,136 @@ mod tests {
             t,
             size: vec2(1200., 740.),
             assets: Source {
-                game: tmp.path().into(),
+                game: game.into(),
                 client: None,
                 asset_sources: Default::default(),
             },
         };
         design::apply_theme(&s.ctx, false);
+        s
+    }
+    #[test]
+    fn project_locales_and_untranslated_count() -> io::Result<()> {
+        for language in [Language::Russian, Language::English] {
+            let tmp = tempfile::tempdir()?;
+            let game = tmp.path();
+            let t = language.text();
+            let l = t.quests();
+            let mut s = test_screen(game, t);
+            s.click(l.create);
+            let chapter = s.view.editor.chapter.clone();
+            let key = format!(
+                "chapter.{}.title",
+                s.view.doc.as_ref().unwrap().chapters[&chapter].id
+            );
+            let [_, missing, add] = t.pack_language();
+            let check = |s: &mut Screen, locale: &str, n: usize| {
+                let out = s.frame(vec![]);
+                let doc = s.view.doc.as_ref().unwrap();
+                assert_eq!(doc.settings.active_locale, locale);
+                assert_eq!(s.view.editor.locale, locale);
+                assert_eq!(doc.missing(locale), n);
+                let caption = format!("{missing} {n}");
+                assert!(
+                    out.shapes.iter().any(|c| match &c.shape {
+                        Shape::Text(x) =>
+                            x.galley.text() == caption
+                                && c.clip_rect
+                                    .contains_rect(Rect::from_min_size(x.pos, x.galley.size())),
+                        _ => false,
+                    }),
+                    "missing or clipped {caption}"
+                );
+            };
+            check(&mut s, "ru_ru", 0);
+            s.click("+");
+            s.click("de_de");
+            check(&mut s, "de_de", 1);
+            s.view
+                .doc
+                .as_mut()
+                .unwrap()
+                .set_translation("de_de", &key, V::String("Anfang".into()));
+            check(&mut s, "de_de", 0);
+            s.click("+");
+            s.frame(vec![]);
+            s.frame(vec![]);
+            s.click("xx_yy");
+            s.frame(vec![Event::Text("NL_NL".into())]);
+            s.click(add);
+            check(&mut s, "nl_nl", 1);
+            s.view
+                .doc
+                .as_mut()
+                .unwrap()
+                .set_translation("nl_nl", &key, V::String("Begin".into()));
+            s.click("en_us");
+            check(&mut s, "en_us", 1);
+            s.view
+                .doc
+                .as_mut()
+                .unwrap()
+                .set_translation("en_us", &key, V::String("Start".into()));
+            s.click("ru_ru");
+            check(&mut s, "ru_ru", 0);
+            s.click("de_de");
+            check(&mut s, "de_de", 0);
+            assert!(!game.join("config").exists());
+            s.control(l.save);
+            for _ in 0..250 {
+                s.frame(vec![]);
+                if s.view.saved {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert!(s.view.saved, "{}", s.view.error);
+            let saved = FtbQuests::load(game, VersionProfile::default())?;
+            for (code, value) in [
+                ("ru_ru", format!("{} 1", l.chapter)),
+                ("en_us", "Start".into()),
+                ("de_de", "Anfang".into()),
+                ("nl_nl", "Begin".into()),
+            ] {
+                assert!(saved.settings.locales.iter().any(|v| v == code));
+                assert_eq!(saved.translation(code, &key), Some(&V::String(value)));
+                assert_eq!(saved.missing(code), 0);
+                assert!(
+                    game.join(format!("config/ftbquests/quests/lang/{code}.snbt"))
+                        .is_file()
+                );
+            }
+            for code in ["fr_fr", "es_es", "pt_br", "ja_jp", "ko_kr", "it_it"] {
+                s.view.doc.as_mut().unwrap().settings.include(code);
+            }
+            s.frame(vec![]);
+            s.frame(vec![]);
+            s.click("+");
+            s.click("zh_cn");
+            check(&mut s, "zh_cn", 1);
+            for _ in 0..40 {
+                s.frame(vec![]);
+            }
+            let out = s.frame(vec![]);
+            assert!(
+                out.shapes.iter().any(|c| match &c.shape {
+                    Shape::Text(x) =>
+                        x.galley.text() == "zh_cn"
+                            && c.clip_rect
+                                .contains_rect(Rect::from_min_size(x.pos, x.galley.size())),
+                    _ => false,
+                }),
+                "new active locale not scrolled into view"
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn chapter_menu_and_grid_creation() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let t = Language::English.text();
+        let l = t.quests();
+        let mut s = test_screen(tmp.path(), t);
         s.click(l.create);
         s.add(l.chapter);
         let key = s.view.editor.chapter.clone();

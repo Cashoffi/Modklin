@@ -15,6 +15,30 @@ pub(super) struct TestLayout {
     pub first_task: Option<Pos2>,
     pub first_reward: Option<Pos2>,
 }
+fn locale_choices(ui: &mut Ui, locale: &mut String, codes: &[String]) {
+    if codes.len() <= 3 {
+        for code in codes {
+            crate::ui::mc_theme::choice(
+                ui,
+                locale,
+                code.clone(),
+                match code.as_str() {
+                    "ru_ru" => "RU",
+                    "en_us" => "EN",
+                    _ => code,
+                },
+            );
+        }
+    } else {
+        ComboBox::from_id_salt("quest_form_locale")
+            .selected_text(locale.as_str())
+            .show_ui(ui, |ui| {
+                for code in codes {
+                    ui.selectable_value(locale, code.clone(), code);
+                }
+            });
+    }
+}
 fn reward_types(l: &L) -> [(RewardKind, &str); 11] {
     use RewardKind::*;
     [
@@ -534,12 +558,7 @@ impl Editor {
             {
                 self.png = Some(Target::Icon(id.into()))
             }
-            {
-                for (key, label) in [("ru_ru", "RU"), ("en_us", "EN")] {
-                    crate::ui::mc_theme::choice(ui, &mut self.locale, key.into(), label);
-                }
-            }
-            ui.weak(&self.locale);
+            locale_choices(ui, &mut self.locale, &res.locales);
         });
     }
 
@@ -1012,8 +1031,7 @@ impl Editor {
         lower.vertical_centered(|ui| {
             if self.editing {
                 ui.horizontal(|ui| {
-                    crate::ui::mc_theme::choice(ui, &mut self.locale, "ru_ru".into(), "RU");
-                    crate::ui::mc_theme::choice(ui, &mut self.locale, "en_us".into(), "EN");
+                    locale_choices(ui, &mut self.locale, &res.locales);
                     if ui.add(mc_button(l.properties)).clicked() {
                         self.properties = true
                     }

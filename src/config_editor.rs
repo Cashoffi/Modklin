@@ -187,7 +187,7 @@ fn entry_button(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolScreen {
+pub(crate) enum ToolScreen {
     WorldRules,
     StarterKit,
     Trades,
@@ -196,7 +196,7 @@ enum ToolScreen {
 }
 
 #[derive(Clone, Copy)]
-enum Tool {
+pub(crate) enum Tool {
     Recipes,
     Unifier,
     Startup,
@@ -209,6 +209,72 @@ enum Tool {
     Dialog(ToolScreen),
 }
 
+fn tool_card(ui: &mut Ui, t: &Text, tool: Tool, title: &str, width: f32) -> Response {
+    use crate::{design::*, ui::mc_theme as mc};
+    use Tool::*;
+    use ToolScreen::*;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 70.), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
+    let desc = t.tool_description(tool);
+    let p = ui.painter();
+    mc::button_face(p, rect, &response, mc::BG_CARD, false);
+    if response.hovered() {
+        p.rect_stroke(
+            rect,
+            0,
+            Stroke::new(2_f32, Color32::WHITE),
+            StrokeKind::Inside,
+        );
+    }
+    let slot = Rect::from_center_size(rect.left_center() + vec2(34., 0.), Vec2::splat(46.));
+    mc::mc_slot(p, slot, false, false);
+    let mint = Color32::from_rgb(125, 215, 154);
+    let sky = Color32::from_rgb(133, 202, 255);
+    let amber = Color32::from_rgb(250, 193, 96);
+    let (icon, color): (fn(&Painter, Rect, Color32), Color32) = match tool {
+        Recipes => (paint_grid, sky),
+        Unifier => (paint_copy, mint),
+        Startup => (paint_diamond, amber),
+        Viewer => (paint_search, sky),
+        Tags => (paint_folder, amber),
+        Worldgen => (paint_pin, mint),
+        Quests => (paint_book, amber),
+        Stages => (paint_lock, sky),
+        Dialog(Patchouli) => (paint_pencil, mint),
+        Dialog(Advancements) => (|p, r, c| paint_star(p, r, true, c), amber),
+        Dialog(WorldRules) => (paint_gear, sky),
+        Dialog(StarterKit) => (paint_archive, amber),
+        Dialog(Trades) => (paint_diamond, mint),
+        Loot => (paint_archive, sky),
+    };
+    icon(p, slot.shrink(10.), color);
+    let x = slot.right() + 11.;
+    let space = rect.right() - x - 9.;
+    let mut clipped = false;
+    for (text, dy, size, color) in [
+        (title, -11., 16., Color32::WHITE),
+        (desc, 11., 13., Color32::from_gray(202)),
+    ] {
+        let mut job =
+            text::LayoutJob::simple_singleline(text.into(), FontId::proportional(size), color);
+        job.wrap.max_width = space.max(1.);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = p.layout_job(job);
+        clipped |= galley.elided;
+        p.galley(
+            pos2(x, rect.center().y + dy - galley.size().y / 2.),
+            galley,
+            color,
+        );
+    }
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if clipped {
+        response.on_hover_text(format!("{title}\n{desc}"))
+    } else {
+        response
+    }
+}
 pub fn tool_header(ui: &mut Ui, t: &Text, title: &str, dirty: bool, enabled: bool) -> (bool, bool) {
     let mut back = false;
     let mut save = false;
@@ -1268,38 +1334,30 @@ impl ConfigEditor {
             ScrollArea::vertical()
                 .id_salt("tools_catalog")
                 .show(ui, |ui| {
-                    let width = ui.available_width().min(1020.);
-                    let cols = if width >= 810. {
-                        3
-                    } else if width >= 540. {
-                        2
-                    } else {
-                        1
-                    };
+                    let width = ui.available_width().min(1380.);
                     let gap = 12.;
+                    let cols = (((width + gap) / (270. + gap)) as usize).clamp(1, 4);
                     let card_width = (width - gap * (cols - 1) as f32) / cols as f32;
                     let mut group = |heading: &str, labels: &[(&str, Tool)]| {
-                        ui.add_space(10.);
-                        ui.label(
-                            RichText::new(heading)
-                                .size(13.)
-                                .color(ui.visuals().text_color()),
+                        ui.add_space(12.);
+                        let header = ui.label(RichText::new(heading).strong().size(16.));
+                        ui.painter().hline(
+                            header.rect.right() + 14. ..=header.rect.left() + width,
+                            header.rect.center().y,
+                            Stroke::new(1_f32, crate::ui::mc_theme::EDGE),
                         );
-                        ui.add_space(6.);
+                        ui.add_space(3.);
                         let mut clicked = None;
                         for row in labels.chunks(cols) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for &(label, tool) in row {
-                                    if ui
-                                        .add_sized([card_width, 44.], Button::new(label).wrap())
-                                        .clicked()
-                                    {
+                                    if tool_card(ui, t, tool, label, card_width).clicked() {
                                         clicked = Some(tool);
                                     }
                                 }
                             });
-                            ui.add_space(6.);
+                            ui.add_space(2.);
                         }
                         clicked
                     };
@@ -1818,6 +1876,13 @@ mod tests {
                 ] {
                     pos(&catalog, label);
                 }
+                let recipes = pos(&catalog, t.recipe_builder);
+                let fourth = pos(&catalog, t.viewer().title);
+                assert_eq!((recipes.y - fourth.y).abs() < 1., size.x > 1500.);
+                let summary = pos(&catalog, t.tool_description(Tool::Recipes));
+                assert!(summary.y > recipes.y && summary.y - recipes.y < 30.);
+                let hovered = frame(&mut editor, vec![Event::PointerMoved(summary)]);
+                assert!(hovered.shapes.iter().any(|s|matches!(&s.shape,Shape::Rect(r) if r.rect.contains(summary)&&r.rect.height()==70.&&r.stroke.color==Color32::WHITE)));
                 for (label, screen) in [
                     (t.gp_world_rules, ToolScreen::WorldRules),
                     (t.gp_starter_kit, ToolScreen::StarterKit),
