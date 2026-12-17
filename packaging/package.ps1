@@ -18,6 +18,18 @@ $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-J
 $version = $metadata.packages[0].version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version in Cargo.toml' }
 $exe = (Get-Item -LiteralPath $Binary).FullName
+function Assert-ModklinMetadata([string]$Path) {
+    $info = (Get-Item -LiteralPath $Path).VersionInfo
+    if ($info.ProductName.Trim() -ne 'Modklin' -or
+        $info.CompanyName.Trim() -ne 'Cashoffi' -or
+        $info.FileVersion.Trim() -ne "$version.0" -or
+        $info.ProductVersion.Trim() -ne $version -or
+        [string]::IsNullOrWhiteSpace($info.FileDescription) -or
+        [string]::IsNullOrWhiteSpace($info.LegalCopyright)) {
+        throw "Unexpected Windows version information in $Path"
+    }
+}
+Assert-ModklinMetadata $exe
 if ((Get-Item -LiteralPath $exe).Length -gt 128MB) { throw 'Executable exceeds the updater limit' }
 $out = (New-Item -ItemType Directory -Force -Path "target/dist/$version").FullName
 $stage = (New-Item -ItemType Directory -Path "target/portable-$([guid]::NewGuid())").FullName
@@ -30,4 +42,5 @@ Compress-Archive -Path "$stage/*" -DestinationPath "$out/Modklin-Portable-$versi
 Copy-Item -LiteralPath $exe -Destination "$out/Modklin-windows-x86_64.exe"
 & $compiler /Qp "/DAppVersion=$version" "/DBinary=$exe" "/O$out" "$root/packaging/Modklin.iss"
 if ($LASTEXITCODE) { throw 'Setup build failed' }
+Assert-ModklinMetadata "$out/Modklin-Setup-$version-x64.exe"
 Write-Host "Modklin $version packages: $out"
