@@ -245,6 +245,7 @@ kinds!(
     Interaction = "interaction",
     Stat = "stat",
     Gamestage = "gamestage",
+    Energy = "forge_energy",
     Custom = "custom"
 );
 kinds!(
@@ -1723,6 +1724,22 @@ mod tests {
             vec![("manual".into(), V::String("Ручной".into()))]
         );
         Ok(())
+    }
+    #[test]
+    fn energy_task_roundtrip() {
+        for profile in [Profile::V2001, Profile::V2101] {
+            let task = Task {
+                kind: TaskKind::Energy,
+                value: Some(12000),
+                id: "000000000000000A".into(),
+                ..Default::default()
+            };
+            let raw = task.write(profile);
+            let parsed = Task::read(&raw, profile).unwrap();
+            assert_eq!(parsed.kind.name(), "forge_energy");
+            assert_eq!(parsed.value, Some(12000));
+            assert_eq!(parsed.write(profile), raw);
+        }
     }
     #[test]
     fn page_breaks_are_standalone() {

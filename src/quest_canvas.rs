@@ -195,6 +195,20 @@ pub(super) const SHAPES: [&str; 11] = [
     "default", "circle", "square", "rsquare", "diamond", "pentagon", "hexagon", "octagon", "gear",
     "heart", "none",
 ];
+pub(super) fn grid(p: &Painter, r: Rect, origin: Pos2, step: f32) {
+    p.rect_filled(r, 0, CARD);
+    let stroke = Stroke::new(1_f32, Color32::from_rgb(43, 46, 52));
+    let mut x = r.left() + (origin.x - r.left()).rem_euclid(step);
+    while x < r.right() {
+        p.vline(x, r.y_range(), stroke);
+        x += step
+    }
+    let mut y = r.top() + (origin.y - r.top()).rem_euclid(step);
+    while y < r.bottom() {
+        p.hline(r.x_range(), y, stroke);
+        y += step
+    }
+}
 pub(super) fn shape(p: &Painter, r: Rect, name: &str, active: bool) {
     let stroke = Stroke::new(
         if active { 3. } else { 1.5_f32 },
@@ -414,7 +428,7 @@ impl Editor {
         let l = res.l;
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 8, CARD);
+
         let point = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
@@ -439,27 +453,18 @@ impl Editor {
         let s = self.camera.scale();
         let pos = |x: f64, y: f64| origin + vec2(x as f32, y as f32) * s;
         let ftb = self.assets.enabled;
-        if ftb {
-            self.surface(&p, rect, "background", self.camera.zoom);
-        }
-        if !ftb || self.camera.snap != 2 {
-            let grid = if ftb {
-                Color32::from_white_alpha(32)
+        grid(
+            &p,
+            rect,
+            origin,
+            if s < 32. {
+                s * 0.5
+            } else if s > 96. {
+                s / 8.
             } else {
-                LINE
-            };
-            let step = if s >= 42. { s * 0.5 } else { s };
-            let mut x = rect.left() + (origin.x - rect.left()).rem_euclid(step);
-            while x < rect.right() {
-                p.vline(x, rect.y_range(), Stroke::new(0.65_f32, grid));
-                x += step
-            }
-            let mut y = rect.top() + (origin.y - rect.top()).rem_euclid(step);
-            while y < rect.bottom() {
-                p.hline(rect.x_range(), y, Stroke::new(0.65_f32, grid));
-                y += step
-            }
-        }
+                s / 4.
+            },
+        );
         let mut hit = None;
         let mut targets = Vec::new();
         let mut hover = String::new();
@@ -821,7 +826,8 @@ impl Editor {
             }
         }
         let cam = &mut self.camera;
-        if self.dialog == Dialog::None
+        if self.creating.is_none()
+            && self.dialog == Dialog::None
             && ui.is_enabled()
             && !ui.ctx().wants_keyboard_input()
             && !response.context_menu_opened()
@@ -858,6 +864,7 @@ impl Editor {
         }
         let mut duplicate = false;
         let mut create = None;
+        let mut task = None;
         response.context_menu(|ui| {
             let Some((hit, at)) = self.camera.menu else {
                 return;
@@ -884,17 +891,67 @@ impl Editor {
             }
             match hit {
                 None => {
-                    if add(ui, l.here) {
-                        create = Some(at);
-                        ui.close()
-                    }
-                    if ui
-                        .add_enabled(res.writable, mc_button(l.insert).emerald())
-                        .clicked()
-                    {
-                        self.png = Some(Target::Insert(at));
-                        ui.close()
-                    }
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ScrollArea::vertical()
+                        .max_height((ui.ctx().content_rect().height() - 48.).min(480.))
+                        .show(ui, |ui| {
+                            for (kind, name) in forms::tasks(l) {
+                                let paint: Paint = match kind {
+                                    TaskKind::Checkmark => design::paint_check,
+                                    TaskKind::Item => design::paint_diamond,
+                                    TaskKind::Energy | TaskKind::Xp => design::paint_bolt,
+                                    TaskKind::Fluid => design::paint_bucket,
+                                    TaskKind::Observation => design::paint_search,
+                                    TaskKind::Kill => design::paint_clear,
+                                    TaskKind::Advancement => design::paint_book,
+                                    TaskKind::Custom => design::paint_gear,
+                                    TaskKind::Location => design::paint_pin,
+                                    TaskKind::Stat => design::paint_grid,
+                                    _ => design::paint_folder,
+                                };
+                                let color = match kind {
+                                    TaskKind::Energy | TaskKind::Kill => RED,
+                                    TaskKind::Xp | TaskKind::Checkmark => ACCENT,
+                                    TaskKind::Fluid | TaskKind::Item => Color32::LIGHT_BLUE,
+                                    _ => Color32::GOLD,
+                                };
+                                let icon = self.gui_icon(kind.name());
+                                if menu_row(ui, name, color, |p, r, c| {
+                                    if let Some(texture) = icon {
+                                        p.image(texture, r, UV, Color32::WHITE);
+                                    } else {
+                                        paint(p, r, c)
+                                    }
+                                })
+                                .clicked()
+                                {
+                                    create = Some(at);
+                                    task = Some(kind);
+                                    ui.close_kind(UiKind::Menu)
+                                }
+                            }
+                            if ui
+                                .add_enabled_ui(res.writable, |ui| {
+                                    menu_row(
+                                        ui,
+                                        l.image,
+                                        Color32::LIGHT_BLUE,
+                                        design::paint_archive,
+                                    )
+                                    .on_hover_text(l.insert)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                self.png = Some(Target::Insert(at));
+                                ui.close_kind(UiKind::Menu)
+                            }
+                            ui.separator();
+                            if add(ui, l.here) {
+                                create = Some(at);
+                                ui.close()
+                            }
+                        });
                     if add(ui, l.link) {
                         self.edit(Dialog::Links(at));
                         ui.close()
@@ -902,7 +959,13 @@ impl Editor {
                 }
                 Some(Hit::Quest(i)) if i < c.quests.len() => {
                     let id = c.quests[i].id.clone();
-                    if ui.add(mc_button(l.open)).clicked() {
+                    menu_title(
+                        ui,
+                        &label(&doc.lang, &self.locale, "quest", &id, &c.quests[i].title),
+                        &id,
+                        l,
+                    );
+                    if menu_row(ui, l.open, Color32::WHITE, design::paint_pencil).clicked() {
                         self.edit(Dialog::Quest(id.clone()));
                         ui.close()
                     }
@@ -963,7 +1026,23 @@ impl Editor {
             self.duplicate(doc, res)
         }
         if let Some(at) = create {
-            self.new_quest(doc, res, at)
+            self.new_quest(doc, res, at);
+            if let Some(kind) = task {
+                let q = doc
+                    .chapters
+                    .get_mut(&self.chapter)
+                    .unwrap()
+                    .quests
+                    .last_mut()
+                    .unwrap();
+                q.tasks.push(Task {
+                    id: res.id(),
+                    kind,
+                    ..Default::default()
+                });
+                self.edit(Dialog::Quest(q.id.clone()));
+                self.tile = Some(forms::Tile::Task(0));
+            }
         }
     }
 }

@@ -23,15 +23,76 @@ mod forms;
 #[path = "ftb_quests_ui_assets.rs"]
 mod ui_assets;
 use FtbQuestsProfile as Profile;
-const CARD: Color32 = Color32::from_rgb(27, 30, 38);
-const ACCENT: Color32 = crate::design::ACCENT;
-const LINE: Color32 = Color32::from_rgb(57, 62, 79);
+const CARD: Color32 = Color32::from_rgb(38, 41, 46);
+const ACCENT: Color32 = Color32::from_rgb(146, 208, 48);
+const LINE: Color32 = Color32::from_rgb(16, 18, 21);
 const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+const RED: Color32 = Color32::from_rgb(245, 68, 49);
+type Paint = fn(&Painter, Rect, Color32);
+fn square(ui: &mut Ui, name: &str, color: Color32, paint: Paint) -> Response {
+    let (r, response) = ui.allocate_exact_size(Vec2::splat(28.), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
+    let p = ui.painter();
+    p.rect_filled(
+        r,
+        0,
+        if response.hovered() {
+            Color32::from_gray(88)
+        } else {
+            CARD
+        },
+    );
+    crate::ui::mc_theme::bevel(p, r, Color32::from_gray(82), LINE);
+    paint(
+        p,
+        r.shrink(5.),
+        if response.hovered() {
+            Color32::WHITE
+        } else {
+            color
+        },
+    );
+    response
+        .on_hover_text(name)
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+fn menu_row(
+    ui: &mut Ui,
+    name: &str,
+    color: Color32,
+    paint: impl FnOnce(&Painter, Rect, Color32),
+) -> Response {
+    let (r, response) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(212.), 22.), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
+    let p = ui.painter();
+    canvas::grid(p, r, r.min, 11.);
+    if response.hovered() {
+        p.rect_filled(r, 0, Color32::from_gray(77));
+    }
+    paint(
+        p,
+        Rect::from_center_size(r.left_center() + vec2(12., 0.), Vec2::splat(16.)),
+        color,
+    );
+    p.text(
+        r.left_center() + vec2(26., 0.),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(14.),
+        if ui.is_enabled() {
+            Color32::WHITE
+        } else {
+            Color32::GRAY
+        },
+    );
+    response
+}
 fn card() -> Frame {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1_f32, LINE))
-        .corner_radius(8)
+        .corner_radius(0)
         .inner_margin(9)
 }
 fn add(ui: &mut Ui, label: &str) -> bool {
@@ -144,6 +205,7 @@ enum Dialog {
     Quest(String),
     Image(String),
     Chapter,
+    Group(String),
     Links([f64; 2]),
     Issues,
     Reload(usize),
@@ -151,6 +213,13 @@ enum Dialog {
 }
 #[derive(Default)]
 struct Editor {
+    folded: bool,
+    creating: Option<(bool, String)>,
+    pinned: bool,
+    editing: bool,
+    jump: Option<String>,
+    #[cfg(test)]
+    controls: HashMap<String, Pos2>,
     collapsed: HashSet<String>,
     active_group: Option<String>,
     renaming: Option<(String, String)>,
@@ -236,7 +305,7 @@ impl Editor {
         let active = response.hovered() || self.target.as_ref() == Some(&target);
         ui.painter().rect(
             r,
-            6,
+            0,
             Color32::from_gray(21),
             Stroke::new(1_f32, if active { ACCENT } else { LINE }),
             StrokeKind::Inside,
@@ -249,6 +318,8 @@ impl Editor {
     }
     fn edit(&mut self, d: Dialog) {
         self.dialog = d;
+        self.editing = false;
+        self.pinned = false;
         self.tile = None;
         self.properties = false;
         self.page = 0;
@@ -386,12 +457,36 @@ fn group_choices(
         }))
         .collect()
 }
+fn menu_title(ui: &mut Ui, name: &str, id: &str, l: &L) {
+    ui.strong(format!("\"{name}\""));
+    ui.separator();
+    if menu_row(ui, l.copy_id, Color32::LIGHT_BLUE, design::paint_copy).clicked() {
+        ui.ctx().copy_text(id.into());
+        ui.close()
+    }
+}
 fn order_menu(ui: &mut Ui, l: &L, i: usize, len: usize) -> Option<usize> {
-    if ui.add_enabled(i > 0, mc_button(l.up)).clicked() {
+    if ui
+        .add_enabled_ui(i > 0, |ui| {
+            menu_row(ui, l.up, ACCENT, |p, r, c| {
+                design::paint_chevron_down(p, r, false, c)
+            })
+        })
+        .inner
+        .clicked()
+    {
         ui.close();
         return Some(i - 1);
     }
-    if ui.add_enabled(i + 1 < len, mc_button(l.down)).clicked() {
+    if ui
+        .add_enabled_ui(i + 1 < len, |ui| {
+            menu_row(ui, l.down, ACCENT, |p, r, c| {
+                design::paint_chevron_down(p, r, true, c)
+            })
+        })
+        .inner
+        .clicked()
+    {
         ui.close();
         return Some(i + 1);
     }
@@ -545,32 +640,33 @@ impl QuestView {
         if self.saved && ui.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty()) {
             self.saved = false
         }
-        ui.horizontal_wrapped(|ui| {
-            close = crate::ui::mc_theme::back(ui, t, !waiting);
-            ui.heading(l.title);
-            if waiting {
-                ui.spinner();
-                ui.ctx().request_repaint_after(Duration::from_millis(60));
-            }
-            if self.saved {
-                ui.weak(t.config_saved);
-            }
-            if !mode.writable {
-                ui.weak(l.readonly);
-            }
-            if !self.error.is_empty() {
-                let status = self.error.split(" · ").next().unwrap_or_default();
-                ui.colored_label(ui.visuals().error_fg_color, status)
-                    .on_hover_text(&self.error);
-                if ui
-                    .add(mc_button(l.copy_error))
-                    .on_hover_text(&self.error)
-                    .clicked()
-                {
-                    ui.ctx().copy_text(self.error.clone())
+        if waiting || !self.error.is_empty() || self.doc.is_none() || !mode.writable {
+            ui.horizontal_wrapped(|ui| {
+                if self.doc.is_none() {
+                    close = crate::ui::mc_theme::back(ui, t, !waiting);
                 }
-            }
-        });
+                if waiting {
+                    ui.spinner();
+                    ui.ctx().request_repaint_after(Duration::from_millis(60));
+                }
+
+                if !mode.writable {
+                    ui.weak(l.readonly);
+                }
+                if !self.error.is_empty() {
+                    let status = self.error.split(" · ").next().unwrap_or_default();
+                    ui.colored_label(ui.visuals().error_fg_color, status)
+                        .on_hover_text(&self.error);
+                    if ui
+                        .add(mc_button(l.copy_error))
+                        .on_hover_text(&self.error)
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(self.error.clone())
+                    }
+                }
+            });
+        }
         if waiting {
             ui.disable()
         }
@@ -582,16 +678,6 @@ impl QuestView {
         };
         let e = &mut self.editor;
         view.pack_language.merge(&self.root, &doc.settings);
-        if let Some(settings) = view
-            .pack_language
-            .show(ui, t, &self.root, |code| doc.missing(code))
-        {
-            if e.locale != settings.active_locale {
-                e.renaming = None;
-            }
-            e.locale = settings.active_locale.clone();
-            doc.settings = settings;
-        }
         if self.saved {
             view.pack_language.dirty = false;
         }
@@ -611,7 +697,7 @@ impl QuestView {
             tables: vec![],
         };
         if matches!(e.dialog, Dialog::Links(_) | Dialog::Image(_))
-            || matches!(e.dialog, Dialog::Quest(_)) && e.properties
+            || matches!(e.dialog, Dialog::Quest(_))
         {
             // Index each locale once, including large quest books.
             let mut names = HashMap::new();
@@ -657,81 +743,144 @@ impl QuestView {
             }
         }
         let mut save = false;
-        ui.add_space(5.);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(10.);
-            if !e.tables && doc.chapters.contains_key(&e.chapter) {
-                e.tools(ui, doc, &mut res);
-                if e.assets.loaded() {
-                    crate::ui::mc_theme::choice(ui, &mut e.assets.enabled, true, l.ftb_theme);
-                    crate::ui::mc_theme::choice(ui, &mut e.assets.enabled, false, l.modklin_theme);
-                }
-            }
-            if ui.add(mc_button(l.picker).selected(e.picker)).clicked() {
-                e.picker = !e.picker
-            }
-            let actions = if self.profile == 0 { 370. } else { 440. };
-            let remaining = ui.available_rect_before_wrap().width();
-            if remaining > actions {
-                ui.add_space(remaining - actions);
-            }
-            let profiles = [l.auto, "1.21+ (2101)", "1.20.1 (2001)"];
-            ui.menu_button(profiles[self.profile], |ui| {
-                ui.weak(l.profile);
-                for (i, p) in profiles.iter().enumerate() {
-                    if ui.add(mc_button(*p).selected(i == self.profile)).clicked() {
-                        e.edit(Dialog::Reload(i));
+        let area = ui.available_rect_before_wrap();
+        let bar = area.with_min_x(area.right() - 32.);
+        let mut rail = child(ui, "quest_rail", bar.shrink(2.));
+        if e.creating.is_some() {
+            rail.disable();
+        }
+        rail.spacing_mut().item_spacing.y = 2.;
+        rail.painter().rect_filled(bar, 0, LINE);
+        let gold = Color32::from_rgb(255, 170, 0);
+        let tables = square(&mut rail, l.tables, gold, design::paint_archive);
+        #[cfg(test)]
+        e.controls.insert(l.tables.into(), tables.rect.center());
+        let snap = square(
+            &mut rail,
+            &format!("{} · {}", l.snap, ["0.5", "1.0", l.off][e.camera.snap]),
+            if e.camera.snap == 2 {
+                Color32::GRAY
+            } else {
+                ACCENT
+            },
+            design::paint_grid,
+        );
+        if snap.clicked() {
+            e.camera.snap = (e.camera.snap + 1) % 3;
+        }
+        if square(&mut rail, l.check, ACCENT, design::paint_check).clicked() {
+            e.edit(Dialog::Issues)
+        }
+        rail.with_layout(Layout::bottom_up(Align::Center), |ui| {
+            close = square(ui, t.tool_back, Color32::WHITE, design::paint_back).clicked();
+            let options = square(ui, l.file_settings, Color32::WHITE, design::paint_gear);
+            #[cfg(test)]
+            e.controls
+                .insert(l.file_settings.into(), options.rect.center());
+            Popup::menu(&options)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_width(350.);
+                    ui.strong(l.file_settings);
+                    field(ui, l.shape, &mut doc.data.default_quest_shape);
+                    tri(ui, l, l.lines, &mut doc.data.default_hide_dependency_lines);
+                    tri(ui, l, l.consume, &mut doc.data.default_consume_items);
+                    if let Some(settings) = view
+                        .pack_language
+                        .show(ui, t, &self.root, |code| doc.missing(code))
+                    {
+                        if e.locale != settings.active_locale {
+                            e.renaming = None;
+                        }
+                        e.locale = settings.active_locale.clone();
+                        doc.settings = settings;
+                    }
+                    ui.separator();
+                    if !e.tables && doc.chapters.contains_key(&e.chapter) {
+                        e.tools(ui, doc, &mut res);
+                    }
+                    if e.assets.loaded() {
+                        ui.horizontal(|ui| {
+                            crate::ui::mc_theme::choice(
+                                ui,
+                                &mut e.assets.enabled,
+                                true,
+                                l.ftb_theme,
+                            );
+                            crate::ui::mc_theme::choice(
+                                ui,
+                                &mut e.assets.enabled,
+                                false,
+                                l.modklin_theme,
+                            );
+                        });
+                    }
+                    if ui.add(mc_button(l.picker).selected(e.picker)).clicked() {
+                        e.picker = !e.picker;
                         ui.close()
                     }
-                }
+                    let profiles = [l.auto, "1.21+ (2101)", "1.20.1 (2001)"];
+                    ui.menu_button(profiles[self.profile], |ui| {
+                        ui.weak(l.profile);
+                        for (i, p) in profiles.iter().enumerate() {
+                            if ui.add(mc_button(*p).selected(i == self.profile)).clicked() {
+                                e.edit(Dialog::Reload(i));
+                                ui.close_kind(UiKind::Menu)
+                            }
+                        }
+                    });
+                });
+            ui.add_enabled_ui(mode.writable && !mode.busy, |ui| {
+                let response = square(ui, l.save, ACCENT, design::paint_save);
+                save = response.clicked();
+                #[cfg(test)]
+                e.controls.insert(l.save.into(), response.rect.center());
             });
-            if ui
-                .add(mc_button(&format!(
-                    "{} ({})",
-                    l.check,
-                    doc.validate().len() + e.assets.missing.len()
-                )))
-                .clicked()
-            {
-                e.edit(Dialog::Issues)
-            }
-            save = ui
-                .add_enabled(mode.writable && !mode.busy, mc_button(l.save).emerald())
-                .clicked();
         });
-        ui.add_space(5.);
-        let area = ui.available_rect_before_wrap().shrink2(vec2(10., 2.));
-        let left = area.with_max_x(area.left() + 248.);
+        if tables.clicked() {
+            e.tables = !e.tables;
+            e.folded = false;
+            e.edit(Dialog::None)
+        }
+        let area = area.with_max_x(bar.left());
+        let left = area.with_max_x(area.left() + if e.folded { 20. } else { 248. });
         let right = e.picker.then(|| area.with_min_x(area.right() - 330.));
         let center = area
-            .with_min_x(left.right() + 8.)
-            .with_max_x(right.map_or(area.right(), |r| r.left() - 8.));
+            .with_min_x(left.right())
+            .with_max_x(right.map_or(area.right(), |r| r.left() - 4.));
         #[cfg(test)]
         {
             self.rects = Some((left, center, right));
         }
         let mut a = child(ui, "quests_list", left);
-        card().show(&mut a, |ui| {
-            ui.set_min_height((ui.available_height() - 2.).max(0.));
-            e.list(ui, doc, &mut res)
-        });
+        canvas::grid(a.painter(), left, left.min, 14.);
+        if e.folded {
+            let r = Rect::from_center_size(left.center(), vec2(20., 50.));
+            design::paint_chevron(a.painter(), r.shrink2(vec2(2., 17.)), true, Color32::WHITE);
+            if a.interact(left, a.id(), Sense::click())
+                .on_hover_text(l.chapters)
+                .clicked()
+            {
+                e.folded = false
+            }
+        } else {
+            card().fill(Color32::TRANSPARENT).show(&mut a, |ui| {
+                ui.set_min_height((ui.available_height() - 2.).max(0.));
+                e.list(ui, doc, &mut res)
+            });
+        }
         let mut b = child(ui, "quests_canvas", center);
         if e.tables {
             e.table_editor(&mut b, doc, &mut res)
         } else if doc.chapters.contains_key(&e.chapter) {
             e.canvas(&mut b, doc, &mut res)
         } else {
-            b.painter().rect_filled(center, 8, CARD);
+            canvas::grid(b.painter(), center, center.center(), 16.);
             let initialized = self.files.initialized;
             let size = vec2(304., if initialized { 104. } else { 66. }).min(center.size());
             let panel = Rect::from_center_size(center.center(), size);
-            b.painter().rect(
-                panel,
-                10,
-                Color32::from_rgb(35, 39, 50),
-                Stroke::new(1_f32, LINE),
-                StrokeKind::Inside,
-            );
+            b.painter()
+                .rect(panel, 0, CARD, Stroke::new(1_f32, LINE), StrokeKind::Inside);
             let mut empty = child(&mut b, "empty_quests", panel.shrink(8.));
             empty.vertical_centered(|ui| {
                 ui.add_space(8.);
@@ -752,6 +901,48 @@ impl QuestView {
                 }
             });
         }
+        if !e.tables {
+            let mut lang = child(
+                ui,
+                "quest_lang",
+                center.with_min_y(center.bottom() - 44.).shrink(2.),
+            );
+            lang.horizontal(|ui| {
+                Frame::new().fill(CARD).inner_margin(3).show(ui, |ui| {
+                    ui.label(format!("{}:", l.lang_label));
+                    for code in ["ru_ru", "en_us"] {
+                        if crate::ui::mc_theme::choice(ui, &mut e.locale, code.to_owned(), code)
+                            .changed()
+                        {
+                            e.renaming = None;
+                        }
+                    }
+                    if !matches!(e.locale.as_str(), "ru_ru" | "en_us") {
+                        ui.label(&e.locale);
+                    }
+                });
+            });
+        }
+        if self.saved {
+            ui.painter().text(
+                center.right_bottom() - vec2(12., 12.),
+                Align2::RIGHT_BOTTOM,
+                t.config_saved,
+                FontId::proportional(14.),
+                ACCENT,
+            );
+        }
+        if e.creating.is_some() || matches!(e.dialog, Dialog::Quest(_)) {
+            let shade = area.with_max_x(center.right());
+            ui.painter()
+                .rect_filled(shade, 0, Color32::from_black_alpha(112));
+            ui.interact(
+                shade,
+                ui.id().with("quest_backdrop"),
+                Sense::click_and_drag(),
+            );
+        }
+        e.creation_dialog(ui, area, doc, l);
         let mut reset = None;
         if let Some(r) = right {
             let mut c = child(ui, "quest_picker", r);
@@ -858,15 +1049,80 @@ fn ready<T>(rx: &mut Option<Receiver<T>>) -> Option<T> {
 }
 
 impl Editor {
+    fn creation_dialog(&mut self, ui: &mut Ui, area: Rect, doc: &mut FtbQuests, l: &L) {
+        let Some((group, mut name)) = self.creating.take() else {
+            return;
+        };
+        let mut ok = false;
+        let mut cancel = false;
+        Window::new(if group { l.group } else { l.chapter })
+            .id(Id::new("new_chapter"))
+            .title_bar(false)
+            .resizable(false)
+            .fixed_pos(area.center() - vec2(165., 45.))
+            .frame(card())
+            .show(ui.ctx(), |ui| {
+                ui.strong(if group { l.group } else { l.chapter });
+                ui.horizontal(|ui| {
+                    let input = ui.add(TextEdit::singleline(&mut name).desired_width(230.));
+                    input.request_focus();
+                    let apply = square(ui, l.accept, ACCENT, design::paint_check);
+                    #[cfg(test)]
+                    self.controls.insert(l.accept.into(), apply.rect.center());
+                    ok = apply.clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                    cancel = square(ui, l.cancel, RED, design::paint_clear).clicked()
+                        || ui.input(|i| i.key_pressed(Key::Escape));
+                });
+            });
+        if cancel {
+            return;
+        }
+        if !ok || name.trim().is_empty() {
+            self.creating = Some((group, name));
+            return;
+        }
+        let key = if group {
+            let id = snbt::new_id(&mut doc.ids().map(str::to_owned).collect());
+            doc.groups.chapter_groups.push(ChapterGroup {
+                id: id.clone(),
+                order_index: doc.groups.chapter_groups.len() as i32,
+                ..Default::default()
+            });
+            self.active_group = Some(id.clone());
+            format!("chapter_group.{id}.title")
+        } else {
+            self.add_chapter(doc, l);
+            format!("chapter.{}.title", doc.chapters[&self.chapter].id)
+        };
+        doc.set_translation(&self.locale, &key, V::String(name.trim().into()));
+    }
     fn list(&mut self, ui: &mut Ui, doc: &mut FtbQuests, res: &mut Resources) {
         let l = res.l;
-        ui.horizontal_wrapped(|ui| {
-            if crate::ui::mc_theme::choice(ui, &mut self.tables, false, l.chapters).clicked() {
-                self.edit(Dialog::None)
-            }
-            if crate::ui::mc_theme::choice(ui, &mut self.tables, true, l.tables).clicked() {
-                self.edit(Dialog::None)
-            }
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+            design::paint_book(ui.painter(), r, Color32::GOLD);
+            ui.strong(if self.tables { l.tables } else { l.book });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let fold = square(ui, l.chapters, Color32::WHITE, design::paint_back);
+                #[cfg(test)]
+                self.controls.insert(l.chapters.into(), fold.rect.center());
+                if fold.clicked() {
+                    self.folded = true
+                }
+                if !self.tables {
+                    let add = square(ui, l.book, ACCENT, forms::plus);
+                    #[cfg(test)]
+                    self.controls.insert(l.book.into(), add.rect.center());
+                    Popup::menu(&add).show(|ui| {
+                        for (group, name) in [(false, l.chapter), (true, l.group)] {
+                            if menu_row(ui, name, ACCENT, forms::plus).clicked() {
+                                self.creating = Some((group, name.into()));
+                                ui.close()
+                            }
+                        }
+                    });
+                }
+            });
         });
         ui.separator();
         if self.tables {
@@ -901,27 +1157,6 @@ impl Editor {
             });
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            if add(ui, l.chapter) {
-                self.add_chapter(doc, l)
-            }
-            if add(ui, l.group) {
-                let id = res.id();
-                let g = ChapterGroup {
-                    id: id.clone(),
-                    order_index: doc.groups.chapter_groups.len() as i32,
-                    ..Default::default()
-                };
-                doc.set_translation(
-                    &self.locale,
-                    &format!("chapter_group.{id}.title"),
-                    V::String(l.group.into()),
-                );
-                self.active_group = Some(id);
-                doc.groups.chapter_groups.push(g)
-            }
-        });
-        ui.separator();
         doc.groups.chapter_groups.sort_by_key(|g| g.order_index);
         let choices = group_choices(&doc.groups.chapter_groups, &doc.lang, &self.locale, l);
         ScrollArea::vertical()
@@ -978,18 +1213,25 @@ impl Editor {
                                     !closed,
                                     ui.visuals().text_color(),
                                 );
-                                let w = (ui.available_width() - 62.).max(40.);
+                                let w = (ui.available_width() - 66.).max(40.);
                                 let header = ui
                                     .add_sized(
                                         [w, 24.],
-                                        mc_button(name)
-                                            .selected(self.active_group.as_ref() == Some(group))
-                                            .fit(w),
+                                        Label::new(RichText::new(name).strong().color(
+                                            if self.active_group.as_ref() == Some(group) {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::LIGHT_GRAY
+                                            },
+                                        ))
+                                        .truncate()
+                                        .sense(Sense::click()),
                                     )
                                     .on_hover_text(name);
                                 ui.weak(keys.len().to_string());
-                                create =
-                                    ui.small_button("+").on_hover_text(l.add_in_group).clicked();
+                                create = square(ui, l.add_in_group, ACCENT, forms::plus)
+                                    .on_hover_text(l.add_in_group)
+                                    .clicked();
                                 let mut rename = header.double_clicked();
                                 if arrow.clicked() || header.clicked() {
                                     self.active_group = Some(group.clone());
@@ -1000,16 +1242,42 @@ impl Editor {
                                     }
                                 }
                                 header.context_menu(|ui| {
-                                    if ui.add(mc_button(l.add_in_group).emerald()).clicked() {
+                                    menu_title(ui, name, group, l);
+                                    if menu_row(
+                                        ui,
+                                        l.properties,
+                                        Color32::WHITE,
+                                        design::paint_gear,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.edit(Dialog::Group(group.clone()));
+                                        ui.close()
+                                    }
+                                    if menu_row(ui, l.add_in_group, ACCENT, forms::plus).clicked() {
                                         create = true;
                                         ui.close()
                                     }
-                                    if ui.add(mc_button(l.rename_group)).clicked() {
+                                    if menu_row(
+                                        ui,
+                                        l.rename_group,
+                                        Color32::WHITE,
+                                        design::paint_pencil,
+                                    )
+                                    .clicked()
+                                    {
                                         rename = true;
                                         ui.close()
                                     }
                                     swap = order_menu(ui, l, i - 1, choices.len() - 1);
-                                    if ui.add(mc_button(l.delete_chapter_group).red()).clicked() {
+                                    if menu_row(
+                                        ui,
+                                        l.delete_chapter_group,
+                                        RED,
+                                        design::paint_trash,
+                                    )
+                                    .clicked()
+                                    {
                                         remove = true;
                                         ui.close()
                                     }
@@ -1029,7 +1297,7 @@ impl Editor {
                         });
                         if create {
                             self.active_group = Some(group.clone());
-                            self.add_chapter(doc, l);
+                            self.creating = Some((false, l.chapter.into()));
                             break;
                         }
                         if remove {
@@ -1063,15 +1331,38 @@ impl Editor {
                                 let (r, icon) =
                                     ui.allocate_exact_size(Vec2::splat(22.), Sense::click());
                                 self.icon(res, ui.painter(), r, c.icon.as_ref());
+                                let w = (ui.available_width() - 35.).max(20.);
                                 let row = ui
                                     .add_sized(
-                                        [ui.available_width(), 24.],
-                                        mc_button(&name)
-                                            .selected(self.chapter == *key)
-                                            .fit(ui.available_width()),
+                                        [w, 28.],
+                                        Label::new(&name).truncate().sense(Sense::click()),
                                     )
                                     .union(icon)
                                     .on_hover_text(&name);
+                                if row.hovered() || self.chapter == *key {
+                                    ui.painter().rect_stroke(
+                                        row.rect,
+                                        0,
+                                        Stroke::new(
+                                            2_f32,
+                                            if row.hovered() {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::GRAY
+                                            },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+                                if square(ui, l.delete_chapter, RED, design::paint_clear).clicked()
+                                {
+                                    if self.chapter != *key {
+                                        self.camera = Default::default();
+                                    }
+
+                                    self.chapter = key.clone();
+                                    self.edit(Dialog::Delete);
+                                }
                                 if row.clicked() || row.secondary_clicked() {
                                     self.active_group = None;
                                     if self.chapter != *key {
@@ -1081,7 +1372,17 @@ impl Editor {
                                     self.edit(Dialog::None)
                                 }
                                 row.context_menu(|ui| {
-                                    if ui.add(mc_button(l.settings)).clicked() {
+                                    menu_title(ui, &name, &c.id, l);
+                                    if menu_row(ui, l.edit, Color32::WHITE, design::paint_pencil)
+                                        .clicked()
+                                        || menu_row(
+                                            ui,
+                                            l.settings,
+                                            Color32::WHITE,
+                                            design::paint_gear,
+                                        )
+                                        .clicked()
+                                    {
                                         self.edit(Dialog::Chapter);
                                         ui.close()
                                     }
@@ -1094,7 +1395,9 @@ impl Editor {
                                         }
                                     });
                                     swap = order_menu(ui, l, n, keys.len());
-                                    if ui.add(mc_button(l.delete_chapter).red()).clicked() {
+                                    if menu_row(ui, l.delete_chapter, RED, design::paint_trash)
+                                        .clicked()
+                                    {
                                         self.edit(Dialog::Delete);
                                         ui.close()
                                     }
@@ -1134,7 +1437,8 @@ impl Editor {
             .clicked()
         {
             self.camera.linking = !self.camera.linking;
-            self.camera.parent = None
+            self.camera.parent = None;
+            ui.close()
         }
         if self.camera.linking {
             ui.weak(if self.camera.parent.is_some() {
@@ -1207,7 +1511,7 @@ mod tests {
                         );
                         if let Some((a, b, c)) = self.view.rects {
                             assert!(
-                                (240.0..=270.).contains(&a.width())
+                                (a.width() == 20. || (240.0..=270.).contains(&a.width()))
                                     && a.left() >= 240.
                                     && a.right() <= b.left()
                                     && b.width() > 250.,
@@ -1266,7 +1570,23 @@ mod tests {
                 }]);
             }
         }
+        fn control(&mut self, name: &str) {
+            self.frame(vec![]);
+            self.frame(vec![]);
+            self.click_at(self.view.editor.controls[name])
+        }
+        fn option(&mut self, name: &str) {
+            let l = self.t.quests();
+            self.control(l.file_settings);
+            self.click(name);
+            if name != l.connect {
+                self.control(l.file_settings);
+            }
+        }
         fn click(&mut self, name: &str) {
+            self.press_label(name, PointerButton::Primary);
+        }
+        fn press_label(&mut self, name: &str, button: PointerButton) -> FullOutput {
             for _ in 0..50 {
                 let out = self.frame(vec![]);
                 if let Some(p) = out.shapes.iter().rev().find_map(|s| match &s.shape {
@@ -1278,15 +1598,31 @@ mod tests {
                     }
                     _ => None,
                 }) {
-                    self.click_at(p);
-                    return;
+                    self.frame(vec![Event::PointerMoved(p)]);
+                    let event = |pressed| Event::PointerButton {
+                        pos: p,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    self.frame(vec![event(true)]);
+                    return self.frame(vec![event(false)]);
                 }
                 std::thread::sleep(Duration::from_millis(6));
             }
             panic!("missing {name}: {}", self.view.error)
         }
         fn add(&mut self, name: &str) {
-            self.click(&format!("+ {name}"))
+            let l = self.t.quests();
+            if name == l.chapter || name == l.group {
+                self.control(l.book);
+                self.click(name);
+                self.control(l.accept);
+            } else if name == l.quest {
+                self.option(&format!("+ {name}"))
+            } else {
+                self.click(&format!("+ {name}"))
+            }
         }
         fn mixed_selection(&mut self, chapter: &str) {
             let l = self.t.quests();
@@ -1372,6 +1708,71 @@ mod tests {
         }
     }
     #[test]
+    fn chapter_menu_and_grid_creation() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let t = Language::English.text();
+        let l = t.quests();
+        let mut s = Screen {
+            ctx: Context::default(),
+            registry: Default::default(),
+            recipe: Default::default(),
+            view: Default::default(),
+            t,
+            size: vec2(1200., 740.),
+            assets: Source {
+                game: tmp.path().into(),
+                client: None,
+                asset_sources: Default::default(),
+            },
+        };
+        design::apply_theme(&s.ctx, false);
+        s.click(l.create);
+        s.add(l.chapter);
+        let key = s.view.editor.chapter.clone();
+        let id = s.view.doc.as_ref().unwrap().chapters[&key].id.clone();
+        s.press_label(l.chapter, PointerButton::Secondary);
+        let out = s.press_label(l.copy_id, PointerButton::Primary);
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c,OutputCommand::CopyText(text) if text==&id))
+        );
+        s.press_label(l.chapter, PointerButton::Secondary);
+        s.click(l.up);
+        assert_eq!(s.view.doc.as_ref().unwrap().chapters[&key].order_index, 0);
+        s.press_label(l.chapter, PointerButton::Secondary);
+        s.click(l.down);
+        assert_eq!(s.view.doc.as_ref().unwrap().chapters[&key].order_index, 1);
+        s.press_label(l.chapter, PointerButton::Secondary);
+        s.click(l.delete_chapter);
+        assert!(s.view.doc.as_ref().unwrap().chapters.contains_key(&key));
+        s.click(l.confirm);
+        assert!(!s.view.doc.as_ref().unwrap().chapters.contains_key(&key));
+        s.frame(vec![]);
+        let pos = s.view.rects.unwrap().1.center() + vec2(64., -64.);
+        s.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            s.frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        for _ in 0..6 {
+            s.frame(vec![]);
+        }
+        s.click(l.energy);
+        let doc = s.view.doc.as_ref().unwrap();
+        let q = &doc.chapters[&s.view.editor.chapter].quests[0];
+        assert_eq!((q.x, q.y), (1., -1.));
+        assert_eq!(q.tasks[0].kind, TaskKind::Energy);
+        assert_eq!(s.view.editor.dialog, Dialog::Quest(q.id.clone()));
+        assert!(!tmp.path().join("config").exists());
+        Ok(())
+    }
+    #[test]
     fn editor_ru_en_roundtrip() -> io::Result<()> {
         for lang in [Language::Russian, Language::English] {
             for size in [vec2(1200., 740.), vec2(1920., 1080.)] {
@@ -1430,15 +1831,25 @@ mod tests {
                     },
                 };
                 s.click("en_us");
+                assert_eq!(s.view.doc.as_ref().unwrap().settings.active_locale, "en_us");
+                s.control(l.chapters);
+                assert!(s.view.editor.folded);
+                s.frame(vec![]);
+                let (left, center, _) = s.view.rects.unwrap();
+                assert_eq!(left.width(), 20.);
+                s.click_at(left.center());
+                assert!(!s.view.editor.folded);
+                s.frame(vec![]);
+                assert!(s.view.rects.unwrap().1.width() < center.width());
                 assert_eq!(s.view.editor.locale, "en_us");
                 s.click("ru_ru");
                 assert_eq!(s.view.editor.locale, "ru_ru");
                 s.click(l.create);
                 assert!(s.view.editor.assets.enabled);
                 assert!(s.view.editor.assets.shapes.contains_key("custom"));
-                s.click(l.modklin_theme);
+                s.option(l.modklin_theme);
                 assert!(!s.view.editor.assets.enabled);
-                s.click(l.ftb_theme);
+                s.option(l.ftb_theme);
                 assert!(s.view.editor.assets.enabled);
                 s.add(l.group);
                 s.add(l.chapter);
@@ -1514,7 +1925,7 @@ mod tests {
                         .iter()
                         .any(|s| matches!(&s.shape,Shape::Mesh(m) if m.texture_id==id))
                 );
-                s.click(l.connect);
+                s.option(l.connect);
                 s.frame(vec![]);
                 let center = s.view.rects.unwrap().1.center();
                 s.click_at(center);
@@ -1523,7 +1934,7 @@ mod tests {
                 let quests = &s.view.doc.as_ref().unwrap().chapters[&chapter].quests;
                 assert_eq!(quests[1].dependencies, vec![quests[0].id.clone()]);
                 let key = quests[0].id.clone();
-                s.click(l.connect);
+                s.option(l.connect);
                 s.frame(vec![]);
                 assert!(!s.view.editor.camera.linking);
                 for _ in 0..30 {
@@ -1552,9 +1963,9 @@ mod tests {
                     "{before:?} -> {after:?}"
                 );
                 assert_eq!(before.size(), after.size());
-                s.click(l.modklin_theme);
+                s.option(l.modklin_theme);
                 assert!(!themed_window(s.frame(vec![])));
-                s.click(l.ftb_theme);
+                s.option(l.ftb_theme);
                 assert!(themed_window(s.frame(vec![])));
                 let layout = s.view.editor.layout.as_ref().unwrap();
                 assert!(
@@ -1604,6 +2015,10 @@ mod tests {
                     s.click_at(p);
                     assert!(!s.view.editor.picker);
                 }
+                for _ in 0..6 {
+                    s.frame(vec![]);
+                }
+                s.click(&format!("     {}     ", l.edit));
                 for (locale, text) in [("ru_ru", "&aПривет"), ("en_us", "&aHello")] {
                     s.frame(vec![]);
                     s.frame(vec![]);
@@ -1642,11 +2057,11 @@ mod tests {
                 assert!(texture(game, &path).is_some());
                 s.mixed_selection(&chapter);
                 s.frame(vec![]);
-                s.click(l.tables);
+                s.control(l.tables);
                 s.add(l.table);
                 s.add(l.reward);
                 s.click(l.item);
-                s.click(l.save);
+                s.control(l.save);
                 for _ in 0..150 {
                     s.frame(vec![]);
                     if s.view.saved {

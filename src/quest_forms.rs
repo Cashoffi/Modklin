@@ -46,9 +46,9 @@ fn tile(
     let p = ui.painter();
     p.rect(
         r,
-        6,
+        0,
         if selected {
-            Color32::from_rgb(46, 45, 79)
+            Color32::from_rgb(54, 68, 51)
         } else {
             Color32::from_rgb(18, 21, 29)
         },
@@ -65,7 +65,9 @@ fn tile(
     if editor.assets.enabled {
         editor.surface(p, r.shrink(2.), "container_slot", 1.);
     }
-    if let Some(item) = item {
+    if kind.is_empty() {
+        plus(p, r.shrink(7.), ACCENT)
+    } else if let Some(item) = item {
         res.item(p, r.shrink(5.), &item.id)
     } else if let Some(id) = editor.gui_icon(kind) {
         p.image(id, r.shrink(5.), UV, Color32::WHITE);
@@ -90,7 +92,7 @@ fn tile(
         let at = r.right_bottom() - galley.size() - vec2(4., 2.);
         p.rect_filled(
             Rect::from_min_size(at, galley.size()).expand(1.),
-            3,
+            0,
             Color32::from_black_alpha(205),
         );
         p.galley(at, galley, Color32::WHITE);
@@ -99,9 +101,9 @@ fn tile(
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(name)
 }
-fn plus(p: &Painter, r: Rect, color: Color32) {
-    p.hline(r.x_range(), r.center().y, Stroke::new(2_f32, color));
-    p.vline(r.center().x, r.y_range(), Stroke::new(2_f32, color));
+pub(super) fn plus(p: &Painter, r: Rect, color: Color32) {
+    p.hline(r.x_range(), r.center().y, Stroke::new(4_f32, color));
+    p.vline(r.center().x, r.y_range(), Stroke::new(4_f32, color));
 }
 fn task_label<'a>(l: &'a L, t: &'a Task) -> &'a str {
     tasks(l)
@@ -272,6 +274,13 @@ impl Editor {
 
         if let Dialog::Quest(id) = &self.dialog {
             let id = id.clone();
+            let dependents: Vec<_> = doc
+                .chapters
+                .values()
+                .flat_map(|c| &c.quests)
+                .filter(|q| q.dependencies.contains(&id))
+                .map(|q| q.id.clone())
+                .collect();
             let Some(q) = doc
                 .chapters
                 .get_mut(&self.chapter)
@@ -281,13 +290,15 @@ impl Editor {
                 return None;
             };
             let max = (area.size() - Vec2::splat(28.)).max(vec2(300., 320.));
-            let size = vec2(718., 558.).min(max);
+            let compact = self.tile.is_none() && !self.editing && !self.properties && !self.picker;
+            let size = vec2(718., if compact { 366. } else { 558. }).min(max);
             let mut close = false;
             Window::new(l.quest)
-                .id(Id::new(("ftb_quest", self.picker)))
+                .id(Id::new(("ftb_quest", self.picker, compact)))
                 .title_bar(false)
                 .enabled(ui.is_enabled())
                 .collapsible(false)
+                .movable(!self.pinned)
                 .resizable(true)
                 .frame(if self.assets.enabled {
                     card()
@@ -298,7 +309,7 @@ impl Editor {
                 })
                 .default_pos(area.center() - size * 0.5 - Vec2::splat(10.))
                 .default_size(size)
-                .min_size(vec2(510., 420.).min(max))
+                .min_size(vec2(510., if compact { 340. } else { 420. }).min(max))
                 .max_size(max)
                 .constrain_to(area)
                 .show(ui.ctx(), |ui| {
@@ -308,11 +319,24 @@ impl Editor {
                         ui.visuals_mut().override_text_color =
                             Some(self.assets.color("text_color"));
                     }
+                    if !self.assets.enabled {
+                        canvas::grid(ui.painter(), bounds.expand(8.), bounds.min, 14.);
+                    }
                     ui.allocate_rect(bounds, Sense::hover());
-                    close = self.quest(ui, bounds, res, q, &mut doc.lang)
+                    close = self.quest(ui, bounds, res, q, &mut doc.lang, &dependents)
                         || (ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Escape)));
                 });
-            if close {
+            if let Some(next) = self.jump.take() {
+                if let Some((key, _)) = doc
+                    .chapters
+                    .iter()
+                    .find(|(_, c)| c.quests.iter().any(|q| q.id == next))
+                {
+                    self.chapter = key.clone();
+                    self.camera = Default::default();
+                    self.edit(Dialog::Quest(next));
+                }
+            } else if close {
                 self.edit(Dialog::None)
             }
             return None;
@@ -324,6 +348,7 @@ impl Editor {
         let caption = match &d {
             Dialog::Quest(_) => l.quest,
             Dialog::Chapter => l.settings,
+            Dialog::Group(_) => l.properties,
             Dialog::Image(_) => l.inspect,
             Dialog::Links(_) => l.link,
             Dialog::Issues => l.check,
@@ -356,6 +381,26 @@ impl Editor {
                     .auto_shrink([false, true])
                     .show(ui, |ui| match &d {
                         Dialog::Quest(_) => unreachable!(),
+                        Dialog::Group(id) => {
+                            ui.monospace(id);
+                            title(ui, l.name, "chapter_group", id, &mut doc.lang, &self.locale);
+                            let groups = &mut doc.groups.chapter_groups;
+                            if let Some(i) = groups.iter().position(|g| g.id == *id) {
+                                let mut order = i + 1;
+                                if ui
+                                    .add(
+                                        DragValue::new(&mut order)
+                                            .range(1..=groups.len())
+                                            .prefix(format!("{} #", l.group)),
+                                    )
+                                    .changed()
+                                {
+                                    let group = groups.remove(i);
+                                    groups.insert(order - 1, group);
+                                    doc.reindex();
+                                }
+                            }
+                        }
                         Dialog::Chapter => {
                             if let Some(c) = doc.chapters.get_mut(&self.chapter) {
                                 self.icon_row(ui, res, &c.id, c.icon.as_ref());
@@ -505,6 +550,7 @@ impl Editor {
         res: &mut Resources,
         q: &mut Quest,
         lang: &mut Lang,
+        dependents: &[String],
     ) -> bool {
         let l = res.l;
         let mut close = false;
@@ -519,7 +565,7 @@ impl Editor {
         };
         ui.painter().rect_filled(
             Rect::from_center_size(grip.center(), vec2(56., 4.)),
-            2,
+            0,
             color,
         );
         let mut header = child(
@@ -527,19 +573,19 @@ impl Editor {
             "quest_header",
             bounds
                 .with_min_y(grip.bottom())
-                .with_max_y(grip.bottom() + 58.),
+                .with_max_y(grip.bottom() + 38.),
         );
         if self.assets.enabled {
             header.visuals_mut().override_text_color = Some(self.assets.color("quest_view_title"));
         }
         header.horizontal_centered(|ui| {
-            let (r, icon) = ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
+            let (r, icon) = ui.allocate_exact_size(Vec2::splat(32.), Sense::click());
             if self.assets.enabled {
                 self.surface(ui.painter(), r, "widget_background", 1.);
             }
             ui.painter().rect(
                 r,
-                7,
+                0,
                 if self.assets.enabled {
                     Color32::TRANSPARENT
                 } else {
@@ -569,60 +615,46 @@ impl Editor {
                     ui.close()
                 }
             });
-            let width = (ui.available_width() - 224.).max(100.);
-            ui.allocate_ui_with_layout(vec2(width, 54.), Layout::top_down(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 1.;
-                for (field, placeholder, size) in [
-                    ("title", l.quest_title, 20.),
-                    ("quest_subtitle", l.sub, 14.),
-                ] {
-                    let key = format!("quest.{}.{field}", q.id);
-                    let mut s = string(localized(lang, &self.locale, &key));
-                    if ui
-                        .add(
-                            TextEdit::singleline(&mut s)
-                                .id_salt((&q.id, &self.locale, field))
-                                .font(FontId::proportional(size))
-                                .hint_text(hint(lang, &self.locale, &key, placeholder))
-                                .frame(false)
-                                .desired_width(width - 10.),
-                        )
-                        .changed()
-                    {
-                        translate(lang, &self.locale, key, V::String(s))
-                    }
-                }
-            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (r, response) = ui.allocate_exact_size(Vec2::splat(24.), Sense::click());
-                design::paint_clear(
-                    ui.painter(),
-                    r.shrink(3.),
-                    if response.hovered() {
-                        Color32::WHITE
-                    } else {
-                        Color32::LIGHT_GRAY
-                    },
-                );
-                close = response.on_hover_text(l.close).clicked();
-                if ui
-                    .add(mc_button(l.properties).selected(self.properties))
-                    .clicked()
+                close = square(ui, l.close, RED, design::paint_clear).clicked();
+                if square(
+                    ui,
+                    l.pin,
+                    if self.pinned { ACCENT } else { Color32::WHITE },
+                    design::paint_pin,
+                )
+                .clicked()
                 {
-                    self.properties = !self.properties
+                    self.pinned = !self.pinned
                 }
+                let key = format!("quest.{}.title", q.id);
+                let mut s = string(localized(lang, &self.locale, &key));
+                let width = (ui.available_width() - 36.).max(40.);
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut s)
+                            .id_salt((&q.id, &self.locale, "title"))
+                            .font(FontId::proportional(20.))
+                            .horizontal_align(Align::Center)
+                            .hint_text(hint(lang, &self.locale, &key, l.quest_title))
+                            .frame(false)
+                            .desired_width(width),
+                    )
+                    .changed()
                 {
-                    crate::ui::mc_theme::choice(ui, &mut self.locale, "en_us".into(), "EN");
-                    crate::ui::mc_theme::choice(ui, &mut self.locale, "ru_ru".into(), "RU");
+                    translate(lang, &self.locale, key, V::String(s))
                 }
             });
         });
-        let body = bounds.with_min_y(grip.bottom() + 64.);
+        let body = bounds.with_min_y(grip.bottom() + 44.);
         ui.painter()
             .hline(bounds.x_range(), body.top() - 4., Stroke::new(1_f32, LINE));
         if self.properties {
             let mut pane = child(ui, "quest_props", body);
             ScrollArea::vertical().show(&mut pane, |ui| {
+                if ui.add(mc_button(l.quest)).clicked() {
+                    self.properties = false;
+                }
                 ui.heading(l.props);
                 ui.horizontal(|ui| {
                     ui.monospace(&q.id);
@@ -695,8 +727,15 @@ impl Editor {
         ui.painter()
             .hline(bounds.x_range(), split, Stroke::new(1_f32, LINE));
         let rows = upper.with_max_y(upper.top() + 76.);
-        ui.painter()
-            .vline(rows.center().x, rows.y_range(), Stroke::new(1_f32, LINE));
+        ui.painter().vline(
+            rows.center().x,
+            if self.tile.is_none() {
+                upper.y_range()
+            } else {
+                rows.y_range()
+            },
+            Stroke::new(1_f32, LINE),
+        );
         #[cfg(test)]
         {
             self.layout = Some(TestLayout {
@@ -716,22 +755,72 @@ impl Editor {
             };
             let mut row = child(ui, if reward { "reward_tiles" } else { "task_tiles" }, rect);
             let label = if reward { l.rewards } else { l.tasks };
-            if self.assets.enabled {
-                row.colored_label(
-                    self.assets.color(if reward {
-                        "rewards_text_color"
-                    } else {
-                        "tasks_text_color"
-                    }),
+            let links = if reward { dependents } else { &q.dependencies };
+            row.horizontal(|ui| {
+                let width = ui.available_width();
+                let (head, _) = ui.allocate_exact_size(vec2(width, 23.), Sense::hover());
+                ui.painter().text(
+                    head.center(),
+                    Align2::CENTER_CENTER,
                     label,
+                    FontId::proportional(18.),
+                    if reward {
+                        Color32::from_rgb(255, 170, 0)
+                    } else {
+                        Color32::from_rgb(85, 85, 255)
+                    },
                 );
-            } else {
-                row.strong(label);
-            }
+                let r = Rect::from_center_size(
+                    if reward {
+                        head.right_center() - vec2(12., 0.)
+                    } else {
+                        head.left_center() + vec2(12., 0.)
+                    },
+                    Vec2::splat(22.),
+                );
+                let arrow = ui
+                    .interact(r, ui.id().with("links"), Sense::click())
+                    .on_hover_text(if reward { l.dependents } else { l.deps });
+                design::paint_chevron(
+                    ui.painter(),
+                    r,
+                    reward,
+                    if arrow.hovered() {
+                        Color32::WHITE
+                    } else {
+                        Color32::GRAY
+                    },
+                );
+                Popup::menu(&arrow).show(|ui| {
+                    for id in links {
+                        let name = res
+                            .quests
+                            .iter()
+                            .find(|(k, _)| k == id)
+                            .map_or(id, |(_, n)| n);
+                        if ui.button(name).on_hover_text(id).clicked() {
+                            self.jump = Some(id.clone());
+                            ui.close()
+                        }
+                    }
+                    if ui.add(mc_button(l.properties)).clicked() {
+                        self.properties = true;
+                        ui.close()
+                    }
+                });
+            });
             ScrollArea::horizontal()
                 .id_salt(("tiles", reward))
                 .show(&mut row, |ui| {
                     ui.horizontal(|ui| {
+                        let n = if reward {
+                            q.rewards.len()
+                        } else {
+                            q.tasks.len()
+                        };
+                        ui.add_space(
+                            ((ui.available_width() - ((n + 1) as f32) * 48.) / 2.).max(0.),
+                        );
                         if reward {
                             for (i, r) in q.rewards.iter().enumerate() {
                                 let key = Tile::Reward(i);
@@ -770,7 +859,8 @@ impl Editor {
                             for (i, t) in q.tasks.iter().enumerate() {
                                 let key = Tile::Task(i);
                                 let paint = match t.kind {
-                                    TaskKind::Xp => design::paint_bolt,
+                                    TaskKind::Xp | TaskKind::Energy => design::paint_bolt,
+                                    TaskKind::Checkmark => design::paint_check,
                                     TaskKind::Item => design::paint_diamond,
                                     TaskKind::Kill => design::paint_clear,
                                     TaskKind::Observation => design::paint_search,
@@ -917,7 +1007,76 @@ impl Editor {
             }
         }
         let mut lower = child(ui, "description", desc);
-        self.description_ui(&mut lower, res, q, lang);
+        let key = format!("quest.{}.quest_subtitle", q.id);
+        let mut sub = string(localized(lang, &self.locale, &key));
+        lower.vertical_centered(|ui| {
+            if self.editing {
+                ui.horizontal(|ui| {
+                    crate::ui::mc_theme::choice(ui, &mut self.locale, "ru_ru".into(), "RU");
+                    crate::ui::mc_theme::choice(ui, &mut self.locale, "en_us".into(), "EN");
+                    if ui.add(mc_button(l.properties)).clicked() {
+                        self.properties = true
+                    }
+                    if square(ui, l.accept, ACCENT, design::paint_check).clicked() {
+                        self.editing = false
+                    }
+                });
+                sub = string(localized(lang, &self.locale, &key));
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut sub)
+                            .hint_text(l.sub)
+                            .desired_width(f32::INFINITY)
+                            .id_salt((&key, &self.locale)),
+                    )
+                    .changed()
+                {
+                    translate(lang, &self.locale, key, V::String(sub))
+                }
+            } else {
+                if sub.is_empty() {
+                    ui.label(
+                        RichText::new(l.empty_sub)
+                            .italics()
+                            .color(Color32::LIGHT_GRAY),
+                    );
+                } else {
+                    ui.label(sub);
+                }
+                ScrollArea::vertical()
+                    .max_height((ui.available_height() - 44.).max(20.))
+                    .show(ui, |ui| {
+                        for line in description(q, lang, &self.locale).lines() {
+                            preview_text(ui, line)
+                        }
+                    });
+                let edit = ui.add(mc_button(&format!("     {}     ", l.edit)));
+                design::paint_gear(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        edit.rect.left_center() + vec2(15., 0.),
+                        Vec2::splat(14.),
+                    ),
+                    Color32::WHITE,
+                );
+                design::paint_chevron_down(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        edit.rect.right_center() - vec2(15., 0.),
+                        Vec2::splat(14.),
+                    ),
+                    true,
+                    Color32::WHITE,
+                );
+                if edit.clicked() {
+                    self.editing = true
+                }
+            }
+        });
+        if self.editing {
+            self.description_ui(&mut lower, res, q, lang);
+        }
+
         close
     }
     fn image_form(
@@ -1181,8 +1340,12 @@ impl Editor {
                 field(ui, l.stat, &mut t.stat);
                 count(ui, l, &mut t.value)
             }
+            Energy => count(ui, l, &mut t.value),
+            Custom => {
+                field(ui, l.custom_task, &mut t.custom_id);
+            }
             Gamestage => {
-                field(ui, "GameStage", &mut t.stage);
+                field(ui, l.stage_task, &mut t.stage);
             }
             _ => {}
         }
@@ -1556,23 +1719,25 @@ impl Editor {
         }
     }
 }
-fn tasks(l: &L) -> [(TaskKind, &str); 14] {
+pub(super) fn tasks(l: &L) -> [(TaskKind, &str); 16] {
     use TaskKind::*;
     [
         (Item, l.item),
         (Checkmark, l.mark),
+        (Xp, l.levels_task),
         (Kill, l.kill),
-        (Biome, l.biome),
-        (Dimension, l.dimension),
-        (Structure, l.structure),
         (Advancement, l.advancement),
-        (Xp, l.xp),
-        (Fluid, l.fluid),
         (Location, l.location),
+        (Dimension, l.dimension),
+        (Biome, l.biome),
+        (Structure, l.structure),
+        (Gamestage, l.stage_task),
+        (Fluid, l.fluid),
+        (Energy, l.energy),
+        (Stat, l.stat),
         (Observation, l.observe),
         (Interaction, l.interact),
-        (Stat, l.stat),
-        (Gamestage, "GameStage"),
+        (Custom, l.custom_task),
     ]
 }
 fn count(ui: &mut Ui, l: &L, value: &mut Option<i64>) {

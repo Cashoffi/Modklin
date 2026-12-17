@@ -722,3 +722,35 @@ pub fn small_icon_button(
     }
     resp
 }
+
+pub fn paint_grid(p: &Painter, r: Rect, c: Color32) {
+    for i in 0..=3 {
+        let d = r.width() * i as f32 / 3.;
+        p.vline(r.left() + d, r.y_range(), Stroke::new(1_f32, c));
+        p.hline(r.x_range(), r.top() + d, Stroke::new(1_f32, c));
+    }
+}
+pub fn paint_gear(p: &Painter, r: Rect, c: Color32) {
+    let o = r.center();
+    let d = r.width() / 2.;
+    p.circle_stroke(o, d * 0.62, Stroke::new(3_f32, c));
+    for i in 0..8 {
+        let v = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4) * d;
+        p.line_segment([o + v * 0.6, o + v], Stroke::new(3_f32, c));
+    }
+}
+pub fn paint_save(p: &Painter, r: Rect, c: Color32) {
+    p.rect_stroke(r, 0, Stroke::new(2_f32, c), StrokeKind::Inside);
+    p.rect_filled(r.shrink(4.).with_max_y(r.center().y - 1.), 0, c);
+    p.rect_filled(r.shrink(4.).with_min_y(r.center().y + 1.), 0, c);
+}
+pub fn paint_pin(p: &Painter, r: Rect, c: Color32) {
+    let o = r.center();
+    for (a, b, w) in [
+        ((-6., 6.), (4., -4.), 2.),
+        ((-5., -3.), (3., 5.), 3_f32),
+        ((1., -7.), (7., -1.), 4.),
+    ] {
+        p.line_segment([o + vec2(a.0, a.1), o + vec2(b.0, b.1)], Stroke::new(w, c));
+    }
+}
