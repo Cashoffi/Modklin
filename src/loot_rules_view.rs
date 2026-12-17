@@ -679,6 +679,13 @@ impl LootView {
             } else {
                 l.title.into()
             });
+            if view.profile.capabilities.supports_loot_scripts
+                && !view.profile.ct()
+                && !view.profile.disabled()
+                && !crate::recipe_export::installed(files, "lootjs")
+            {
+                ui.colored_label(ui.visuals().warn_fg_color, l.missing_lootjs);
+            }
             if self.loading.is_some() || self.saving.is_some() {
                 ui.spinner();
                 ui.ctx()

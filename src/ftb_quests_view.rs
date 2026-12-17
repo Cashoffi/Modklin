@@ -774,7 +774,12 @@ impl QuestView {
             e.edit(Dialog::Issues)
         }
         rail.with_layout(Layout::bottom_up(Align::Center), |ui| {
-            close = square(ui, t.tool_back, Color32::WHITE, design::paint_back).clicked();
+            close = crate::ui::mc_theme::back_response(square(
+                ui,
+                t.tool_back,
+                Color32::WHITE,
+                design::paint_back,
+            ));
             let options = square(ui, l.file_settings, Color32::WHITE, design::paint_gear);
             #[cfg(test)]
             e.controls
@@ -1315,17 +1320,36 @@ impl Editor {
                                 if i > 0 {
                                     ui.add_space(14.);
                                 }
-                                let (r, icon) =
-                                    ui.allocate_exact_size(Vec2::splat(22.), Sense::click());
-                                self.icon(res, ui.painter(), r, c.icon.as_ref());
-                                let w = (ui.available_width() - 35.).max(20.);
-                                let row = ui
-                                    .add_sized(
-                                        [w, 28.],
-                                        Label::new(&name).truncate().sense(Sense::click()),
-                                    )
-                                    .union(icon)
-                                    .on_hover_text(&name);
+                                let width =
+                                    (ui.available_width() - ui.spacing().item_spacing.x - 28.)
+                                        .max(40.);
+                                let (rect, row) =
+                                    ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+                                let icon = Rect::from_center_size(
+                                    rect.left_center() + vec2(16., 0.),
+                                    Vec2::splat(20.),
+                                );
+                                self.icon(res, ui.painter(), icon, c.icon.as_ref());
+                                let text = rect.with_min_x(icon.right() + 4.).shrink2(vec2(3., 0.));
+                                let color = ui.visuals().text_color();
+                                let mut job = text::LayoutJob::simple_singleline(
+                                    name.clone(),
+                                    TextStyle::Button.resolve(ui.style()),
+                                    color,
+                                );
+                                job.wrap.max_width = text.width();
+                                job.wrap.max_rows = 1;
+                                job.wrap.break_anywhere = true;
+                                let title = ui.painter().layout_job(job);
+                                ui.painter().galley(
+                                    text.center() - title.size() * 0.5,
+                                    title,
+                                    color,
+                                );
+                                row.widget_info(|| {
+                                    WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &name)
+                                });
+                                let row = row.on_hover_text(&name);
                                 if row.hovered() || self.chapter == *key {
                                     ui.painter().rect_stroke(
                                         row.rect,
@@ -1483,7 +1507,7 @@ mod tests {
                         .exact_width(240.)
                         .show(ctx, |_| {});
                     CentralPanel::default().show(ctx, |ui| {
-                        self.view.show(
+                        let close = self.view.show(
                             ui,
                             self.t,
                             &mut self.recipe,
@@ -1496,6 +1520,9 @@ mod tests {
                                 busy: false,
                             },
                         );
+                        if close {
+                            self.view.open = false;
+                        }
                         if let Some((a, b, c)) = self.view.rects {
                             assert!(
                                 (a.width() == 20. || (240.0..=270.).contains(&a.width()))
@@ -1824,6 +1851,22 @@ mod tests {
                 }),
                 "new active locale not scrolled into view"
             );
+        }
+        Ok(())
+    }
+    #[test]
+    fn quest_breadcrumb_closes_loaded_editor() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for lang in [Language::Russian, Language::English] {
+            let t = lang.text();
+            let mut s = test_screen(tmp.path(), t);
+            s.view.open = true;
+            s.click(t.quests().create);
+            s.frame(vec![]);
+            assert!(s.view.open);
+            crate::ui::mc_theme::request_back(&s.ctx);
+            s.frame(vec![]);
+            assert!(!s.view.open);
         }
         Ok(())
     }

@@ -106,7 +106,17 @@ pub fn load(game: &Path) -> Result<Option<Registries>, String> {
             if let Some(id) = t["id"].as_str() {
                 r.loot_tables.push(Table {
                     id: id.to_owned(),
-                    kind: serde_json::from_value(t["kind"].clone()).unwrap_or(LootKind::Other),
+                    // Bridge v1 can emit just id and raw_json. Use the same
+                    // ID convention as the local JAR and datapack index.
+                    kind: serde_json::from_value(t["kind"].clone()).unwrap_or_else(|_| {
+                        use crate::loot_tables::{Category, classify};
+                        match classify(id) {
+                            Category::Mobs => LootKind::Entity,
+                            Category::Blocks => LootKind::Block,
+                            Category::Chests => LootKind::Chest,
+                            Category::Other => LootKind::Other,
+                        }
+                    }),
                 })
             }
         }
@@ -146,4 +156,39 @@ fn optional_bridge_registries() {
     assert!(partial.loot_tables.is_empty());
     assert_eq!(partial.entities.len(), 1);
     assert!(matches!(r.loot_tables[0].kind, LootKind::Archaeology));
+}
+
+#[test]
+fn bridge_v1_tables_without_kind_use_resource_paths() -> std::io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join(".modklin/dump");
+    std::fs::create_dir_all(&root)?;
+    let mut manifest = serde_json::json!({"bridge_schema_version":1,"dump_id":"test","mc_version":"1.21.1","loader":{"id":"neoforge","version":"21.1"},"side":"integrated_server","tag_system":"registry_tags","mods":[],"capabilities":{"loot_tables":{"status":"complete"}}});
+    for key in [
+        "registries",
+        "tags",
+        "recipes",
+        "creative_tabs",
+        "names",
+        "icons",
+    ] {
+        manifest["capabilities"][key] = serde_json::json!({"status":"not_requested"});
+    }
+    std::fs::write(root.join("manifest.json"), manifest.to_string())?;
+    std::fs::write(
+        root.join("loot_tables.ndjson"),
+        r#"{"id":"minecraft:entities/zombie","raw_json":{"type":"minecraft:entity"}}
+{"id":"demo:blocks/ore","raw_json":{}}
+{"id":"minecraft:chests/test","raw_json":{}}
+{"id":"demo:other","raw_json":{}}
+{"id":"demo:entities/explicit","kind":"gameplay"}"#,
+    )?;
+    let data = load(tmp.path()).unwrap().unwrap();
+    let kinds: Vec<_> = data.loot_tables.iter().map(|t| &t.kind).collect();
+    use LootKind::*;
+    assert!(matches!(
+        kinds.as_slice(),
+        [Entity, Block, Chest, Other, Gameplay]
+    ));
+    Ok(())
 }

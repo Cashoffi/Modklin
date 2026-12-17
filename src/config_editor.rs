@@ -1381,15 +1381,16 @@ impl ConfigEditor {
                             (t.gp_advancements, Tool::Dialog(ToolScreen::Advancements)),
                         ],
                     );
-                    let economy = group(
-                        t.tools_economy,
-                        &[
-                            (t.gp_world_rules, Tool::Dialog(ToolScreen::WorldRules)),
-                            (t.gp_starter_kit, Tool::Dialog(ToolScreen::StarterKit)),
-                            (t.gp_villagers, Tool::Dialog(ToolScreen::Trades)),
-                            (t.loot.title, Tool::Loot),
-                        ],
-                    );
+                    const SHOW_WORLD_RULES: bool = false;
+                    let mut world = vec![
+                        (t.gp_starter_kit, Tool::Dialog(ToolScreen::StarterKit)),
+                        (t.gp_villagers, Tool::Dialog(ToolScreen::Trades)),
+                        (t.loot.title, Tool::Loot),
+                    ];
+                    if SHOW_WORLD_RULES {
+                        world.insert(0, (t.gp_world_rules, Tool::Dialog(ToolScreen::WorldRules)));
+                    }
+                    let economy = group(t.tools_economy, &world);
                     if let Some(tool) = content.or(progress).or(economy) {
                         match tool {
                             Tool::Recipes => self.recipe_visible = true,
@@ -1876,6 +1877,12 @@ mod tests {
                 ] {
                     pos(&catalog, label);
                 }
+                assert!(
+                    !catalog
+                        .shapes
+                        .iter()
+                        .any(|c| find(&c.shape, t.gp_world_rules).is_some())
+                );
                 let recipes = pos(&catalog, t.recipe_builder);
                 let fourth = pos(&catalog, t.viewer().title);
                 assert_eq!((recipes.y - fourth.y).abs() < 1., size.x > 1500.);
@@ -1884,7 +1891,6 @@ mod tests {
                 let hovered = frame(&mut editor, vec![Event::PointerMoved(summary)]);
                 assert!(hovered.shapes.iter().any(|s|matches!(&s.shape,Shape::Rect(r) if r.rect.contains(summary)&&r.rect.height()==70.&&r.stroke.color==Color32::WHITE)));
                 for (label, screen) in [
-                    (t.gp_world_rules, ToolScreen::WorldRules),
                     (t.gp_starter_kit, ToolScreen::StarterKit),
                     (t.gp_villagers, ToolScreen::Trades),
                     (t.gp_patchouli, ToolScreen::Patchouli),
@@ -2206,6 +2212,7 @@ mod tests {
             frame(vec![]);
             click!(l.title);
             click!(l.exclude);
+            assert!(pos(&frame(vec![]), l.missing_lootjs).is_some());
             assert!(pos(&frame(vec![]), "entities/mob, demo").is_some());
             if language == Language::Russian {
                 assert!(pos(&frame(vec![]), "Зомби").is_some());

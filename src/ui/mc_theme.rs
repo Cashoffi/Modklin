@@ -363,9 +363,14 @@ pub fn request_back(ctx: &Context) {
 pub fn back(ui: &mut Ui, t: &crate::Text, enabled: bool) -> bool {
     let mut button = mc_button(t.tool_back);
     button.back = true;
-    let response = ui.add_enabled(enabled, button);
-    let pass = ui.ctx().cumulative_pass_nr();
-    let requested = ui.data_mut(|d| d.remove_temp::<u64>(Id::new("tools_back"))) == Some(pass);
+    back_response(ui.add_enabled(enabled, button))
+}
+pub fn back_response(response: Response) -> bool {
+    let pass = response.ctx.cumulative_pass_nr();
+    let requested = response
+        .ctx
+        .data_mut(|d| d.remove_temp::<u64>(Id::new("tools_back")))
+        == Some(pass);
     response.clicked() || (response.enabled() && requested)
 }
 

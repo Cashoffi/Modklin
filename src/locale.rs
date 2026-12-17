@@ -1839,6 +1839,7 @@ pub struct LootText {
     pub code: &'static str,
     pub share: &'static str,
     pub no_rows: &'static str,
+    pub missing_lootjs: &'static str,
     pub kinds: [&'static str; 7],
     pub bounds: [&'static str; 2],
     pub bonuses: [&'static str; 2],
@@ -2899,6 +2900,7 @@ const ENGLISH: Text = Text {
         preserve_hint: "Keep the original stack size when replacing the item.",
         code: "Code",
         share: "Weight share",
+        missing_lootjs: "LootJS not detected. You can edit drops here, but the game needs LootJS to run the script.",
         no_rows: "No targets. Create a rule in General.",
         title: "Loot editor (LootJS)",
         kinds: [
@@ -3629,6 +3631,7 @@ const RUSSIAN: Text = Text {
         preserve_hint: "При замене оставить столько же предметов, сколько выпало изначально.",
         code: "Код",
         share: "Доля веса",
+        missing_lootjs: "LootJS не обнаружен. Дроп можно редактировать, но для выполнения скрипта в игре нужен LootJS.",
         no_rows: "Нет целей. Создайте правило на вкладке «Общие».",
         title: "Редактор лута (LootJS)",
         kinds: [
