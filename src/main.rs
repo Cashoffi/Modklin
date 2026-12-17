@@ -36,6 +36,8 @@ mod dump_registries;
 mod dumper;
 #[path = "app/dumper_releases.rs"]
 mod dumper_releases;
+#[path = "app/dumper_view.rs"]
+mod dumper_view;
 #[path = "mods/fabric.rs"]
 mod fabric;
 #[path = "project/folder_snapshot.rs"]
@@ -212,6 +214,7 @@ fn main() -> eframe::Result {
 }
 
 struct Modklin {
+    dumper: dumper_view::Manager,
     logo_texture: egui::TextureHandle,
     settings: settings::Settings,
     preferences: settings::Panel,
@@ -297,6 +300,7 @@ impl Modklin {
             home_query: String::new(),
             home_sort: home::SortOrder::Recent,
             project: None,
+            dumper: Default::default(),
             workspace: workspace::Workspace::default(),
             configs: config_editor::ConfigEditor::default(),
             pending: None,
@@ -414,6 +418,7 @@ impl Modklin {
                 }
                 home::remember(&mut self.recent, &project);
                 self.project_icons.invalidate();
+                self.dumper.project(&project);
                 self.project = Some(project);
                 if !watch
                     && self.page != Page::Settings
@@ -929,6 +934,9 @@ impl Modklin {
                         design::group(ui, text.navigation);
                         design::navigation(ui, &mut self.page, Page::Projects, text.projects);
                         project_navigation(ui, &mut self.page, text, self.project.as_ref());
+                        if self.project.is_some() {
+                            self.dumper.sidebar(ui, text);
+                        }
                     });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     let account = self
@@ -961,6 +969,10 @@ impl eframe::App for Modklin {
 
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_open();
+        self.dumper.poll(context);
+        if self.dumper.busy() && context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.configs.poll();
         self.preferences.poll(context);
         self.preferences
@@ -1078,6 +1090,7 @@ impl eframe::App for Modklin {
                                 &project.source,
                                 self.preferences.git_settings(&self.settings),
                                 self.configs.dirty()
+                                    || self.dumper.busy()
                                     || self.configs.busy()
                                     || self.pending.as_ref().is_some_and(|job| !job.watch),
                             );
@@ -1095,6 +1108,7 @@ impl eframe::App for Modklin {
                     Page::Tools => {
                         if let Some(project) = &mut self.project {
                             self.configs.profile_settings(ui, text, project);
+                            self.dumper.sync_profile(project);
                             self.configs.show_tools(ui, text, project);
                         }
                     }
@@ -1106,6 +1120,7 @@ impl eframe::App for Modklin {
                                 project,
                                 self.page == Page::Diagnostics,
                                 self.pending.is_none()
+                                    && !self.dumper.busy()
                                     && !self.configs.dirty()
                                     && !self.configs.busy(),
                             )
@@ -1121,6 +1136,13 @@ impl eframe::App for Modklin {
                     }
                 }
             });
+        if self.project.is_some() {
+            self.dumper.show(
+                context,
+                text,
+                self.git.busy() || self.pending.as_ref().is_some_and(|p| !p.watch),
+            );
+        }
         if !self.git.busy() {
             self.watch_folder(context);
         }

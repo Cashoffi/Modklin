@@ -1997,6 +1997,144 @@ impl Text {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DumperText {
+    Profile,
+    Check,
+    Checking,
+    Scanning,
+    Missing,
+    Installed,
+    Latest,
+    Current,
+    Available,
+    Install,
+    Update,
+    Remove,
+    Confirm,
+    Cancel,
+    Disabled,
+    Incompatible,
+    Unsupported,
+    Unknown,
+    Fabric,
+    Offline,
+    Rate,
+    Github,
+    Hash,
+    Invalid,
+    Conflict,
+    Io,
+    Downloading,
+    Verifying,
+    Success,
+    Removed,
+    Failed,
+    NoDump,
+    Dump,
+    Refresh,
+    Intro,
+    Guide,
+    Full,
+    Icons,
+    Copy,
+    Copied,
+    Removing,
+    Cached,
+}
+impl Text {
+    pub fn dumper(&self, key: DumperText) -> &'static str {
+        use DumperText::*;
+        let (ru, en) = match key {
+            Check => ("Проверить обновления", "Check for updates"),
+            Checking => ("Проверяем выпуски…", "Checking releases…"),
+            Scanning => ("Проверяем моды…", "Scanning mods…"),
+            Missing => ("Не установлен", "Not installed"),
+            Installed => ("Установлен", "Installed"),
+            Latest => ("Последняя версия", "Latest release"),
+            Current => ("Версия актуальна", "Up to date"),
+            Available => ("Есть обновление", "Update available"),
+            Install => ("Установить", "Install"),
+            Update => ("Обновить", "Update"),
+            Remove => ("Удалить", "Remove"),
+            Confirm => ("Удалить этот JAR?", "Remove this JAR?"),
+            Cancel => ("Отмена", "Cancel"),
+            Disabled => ("Мод отключён", "Mod disabled"),
+            Incompatible => ("Несовместим с профилем", "Incompatible with profile"),
+            Unsupported => (
+                "Нет выпуска для этой версии игры и загрузчика",
+                "No release for this Minecraft version and loader",
+            ),
+            Unknown => (
+                "Уточните версию игры и загрузчик в профиле сборки.",
+                "Set the Minecraft version and loader in the pack profile.",
+            ),
+            Fabric => (
+                "Не найден Fabric API. Установите его отдельно перед запуском.",
+                "Fabric API is missing. Install it separately before launching.",
+            ),
+            Offline => (
+                "Нет соединения с GitHub. Проверьте сеть и повторите попытку.",
+                "Cannot connect to GitHub. Check your connection and retry.",
+            ),
+            Rate => (
+                "Достигнут лимит запросов GitHub. Повторите позже.",
+                "GitHub request limit reached. Try again later.",
+            ),
+            Github => (
+                "Не удалось получить данные выпуска с GitHub.",
+                "Could not retrieve release data from GitHub.",
+            ),
+            Hash => (
+                "Контрольная сумма SHA-256 не совпадает.",
+                "SHA-256 checksum mismatch.",
+            ),
+            Invalid => (
+                "Повреждённый или несовместимый JAR.",
+                "Damaged or incompatible JAR.",
+            ),
+            Conflict => (
+                "Проверьте папку mods. Найдены дубликаты, изменённые или неопознанные файлы. Запись заблокирована.",
+                "Check mods for duplicates, changed or unrecognized files. Changes blocked.",
+            ),
+            Io => (
+                "Ошибка доступа к файлам. Проверьте права и закройте игру.",
+                "File access failed. Check permissions and close the game.",
+            ),
+            Downloading => ("Скачивание", "Downloading"),
+            Verifying => ("Проверяем файл…", "Verifying file…"),
+            Success => (
+                "Modklin Dumper установлен. Теперь создайте дамп.",
+                "Modklin Dumper installed. Create a dump now.",
+            ),
+            Removed => ("Modklin Dumper удалён.", "Modklin Dumper removed."),
+            Failed => ("Операция не выполнена", "Operation failed"),
+            NoDump => ("Дамп отсутствует", "No dump found"),
+            Dump => ("Дамп найден", "Dump found"),
+            Refresh => ("Создайте дамп заново", "Regenerate the dump"),
+            Intro => (
+                "Modklin Dumper экспортирует рецепты, теги, реестры и иконки для инструментов Modklin.",
+                "Modklin Dumper exports recipes, tags, registries and icons for Modklin tools.",
+            ),
+            Guide => (
+                "1. Запустите Minecraft через Prism Launcher.\n2. Откройте одиночный мир.\n3. Выполните /modklin dump в чате.\n4. Дождитесь окончания экспорта.\n5. Вернитесь в Modklin.",
+                "1. Start Minecraft in Prism Launcher.\n2. Open a singleplayer world.\n3. Run /modklin dump in chat.\n4. Wait for the export to finish.\n5. Return to Modklin.",
+            ),
+            Full => ("Полный экспорт данных", "Full data export"),
+            Icons => ("Обновить только иконки", "Refresh icons only"),
+            Copy => ("Скопировать команду", "Copy command"),
+            Copied => ("Скопировано", "Copied"),
+            Removing => ("Удаление…", "Removing…"),
+            Cached => ("Данные из кэша", "Cached results"),
+            Profile => (
+                "Профиль сборки не совпадает с Prism Launcher. Проверьте версию Minecraft и загрузчик в «Инструментах».",
+                "The pack profile differs from Prism Launcher. Check the Minecraft version and loader in Tools.",
+            ),
+        };
+        if self.russian { ru } else { en }
+    }
+}
+
 pub struct Text {
     pub wg: WorldgenText,
     pub loot: LootText,

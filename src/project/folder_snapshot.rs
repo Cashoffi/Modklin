@@ -25,6 +25,9 @@ impl Snapshot {
         for name in ["instance.cfg", "mmc-pack.json"] {
             add_file(&mut paths, source.join(name))?;
         }
+        for name in ["manifest.json", "meta.json"] {
+            add_file(&mut paths, game.join(".modklin/dump").join(name))?;
+        }
         paths.sort_unstable();
         Ok(Self { paths })
     }
