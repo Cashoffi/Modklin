@@ -111,8 +111,10 @@ fn decode_icon(bytes: &[u8]) -> Option<image::RgbaImage> {
 }
 
 fn builtin_icon(key: &str) -> Option<image::RgbaImage> {
-    let mut icons =
-        zip::ZipArchive::new(io::Cursor::new(include_bytes!("../assets/prism-icons.zip"))).ok()?;
+    let mut icons = zip::ZipArchive::new(io::Cursor::new(include_bytes!(
+        "../../assets/prism-icons.zip"
+    )))
+    .ok()?;
     let mut bytes = Vec::new();
     icons
         .by_name(&format!("{key}.png"))

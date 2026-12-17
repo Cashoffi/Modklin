@@ -2,7 +2,7 @@
 
 Локальный редактор сборок Minecraft Java для Prism Launcher под Windows.
 
-[English](README.md) · **Русский** · [Выпуски](https://github.com/Cashoffi/Modklin/releases) · [Лицензия](LICENSE.ru.md)
+[English](README.md) · **Русский** · [Выпуски](https://github.com/Cashoffi/Modklin/releases) · [Лицензия](LICENSE.ru.md) · [Карта проекта](https://github.com/Cashoffi/Modklin/blob/main/PROJECT_MAP.ru.md)
 
 - **Автор оригинального проекта Modklin** — Cashoffi
 - **Оригинальный проект** — https://github.com/Cashoffi/Modklin

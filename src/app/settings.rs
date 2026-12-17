@@ -14,8 +14,8 @@ use std::{
 
 fn license_text(language: Language) -> String {
     let document = match language {
-        Language::English => include_str!("../LICENSE.md"),
-        Language::Russian => include_str!("../LICENSE.ru.md"),
+        Language::English => include_str!("../../LICENSE.md"),
+        Language::Russian => include_str!("../../LICENSE.ru.md"),
     };
     document
         .lines()

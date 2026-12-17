@@ -2,7 +2,7 @@
 
 A local Minecraft Java modpack editor for Prism Launcher on Windows.
 
-**English** · [Русский](README.ru.md) · [Releases](https://github.com/Cashoffi/Modklin/releases) · [License](LICENSE.md)
+**English** · [Русский](README.ru.md) · [Releases](https://github.com/Cashoffi/Modklin/releases) · [License](LICENSE.md) · [Project map](https://github.com/Cashoffi/Modklin/blob/main/PROJECT_MAP.md)
 
 - **Original author of Modklin** — Cashoffi
 - **Original project** — https://github.com/Cashoffi/Modklin

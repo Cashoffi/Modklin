@@ -20,23 +20,23 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-#[path = "astages_view.rs"]
+#[path = "../scripts/astages_view.rs"]
 pub mod astages_view;
 #[path = "recipe_browser.rs"]
 mod browser;
-#[path = "ftb_quests_view.rs"]
+#[path = "../quests/ftb_quests_view.rs"]
 pub mod ftb_quests_view;
-#[path = "loot_rules_view.rs"]
+#[path = "../loot/loot_rules_view.rs"]
 pub mod loot_rules_view;
-#[path = "startup_content_view.rs"]
+#[path = "../scripts/startup_content_view.rs"]
 pub mod startup_content_view;
-#[path = "tag_view.rs"]
+#[path = "../scripts/tag_view.rs"]
 pub mod tag_view;
-#[path = "unifier_view.rs"]
+#[path = "../scripts/unifier_view.rs"]
 pub mod unifier_view;
-#[path = "viewer_tooltips_view.rs"]
+#[path = "../scripts/viewer_tooltips_view.rs"]
 pub mod viewer_tooltips_view;
-#[path = "worldgen_rules_view.rs"]
+#[path = "../world/worldgen_rules_view.rs"]
 pub mod worldgen_rules_view;
 type Icons = (String, Option<Icon>);
 type ImportedRecipe = std::io::Result<(String, String, bool)>;
@@ -4794,7 +4794,7 @@ mod tests {
         let root = game.join(".modklin/dump");
         std::fs::create_dir_all(&root)?;
         let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/bridge_112.json"))?;
+            serde_json::from_str(include_str!("../../tests/bridge_112.json"))?;
         for key in ["manifest", "registries", "names", "tags"] {
             std::fs::write(root.join(format!("{key}.json")), fixture[key].to_string())?;
         }

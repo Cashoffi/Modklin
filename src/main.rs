@@ -1,81 +1,152 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[path = "progression/advancements.rs"]
 mod advancements;
+#[path = "progression/advancements_view.rs"]
 mod advancements_view;
+#[path = "scripts/astages.rs"]
 mod astages;
+#[path = "bridge/bridge_v1.rs"]
 mod bridge_v1;
+#[path = "app/bulk.rs"]
 mod bulk;
+#[path = "config/config_editor.rs"]
 mod config_editor;
+#[path = "config/config_files.rs"]
 mod config_files;
+#[path = "config/config_text.rs"]
 mod config_text;
+#[path = "scripts/crafttweaker_gen.rs"]
 mod crafttweaker_gen;
+#[path = "diagnostics/crash_analyzer.rs"]
 mod crash_analyzer;
+#[path = "diagnostics/crash_view.rs"]
 mod crash_view;
+#[path = "ui/design.rs"]
 mod design;
 mod ui {
     pub mod mc_theme;
 }
+#[path = "diagnostics/diagnostics.rs"]
 mod diagnostics;
 #[allow(dead_code)]
+#[path = "bridge/dump_registries.rs"]
 mod dump_registries;
+#[path = "mods/fabric.rs"]
 mod fabric;
+#[path = "project/folder_snapshot.rs"]
 mod folder_snapshot;
 #[allow(dead_code)]
+#[path = "quests/ftb_quests.rs"]
 mod ftb_quests;
+#[path = "git/git_view.rs"]
 mod git_view;
+#[path = "git/github.rs"]
 mod github;
+#[path = "app/home.rs"]
 mod home;
+#[path = "resources/item_names.rs"]
 mod item_names;
+#[path = "resources/item_picker.rs"]
 mod item_picker;
+#[path = "resources/item_sort.rs"]
 mod item_sort;
+#[path = "mods/jar.rs"]
 mod jar;
+#[path = "diagnostics/launch_tuner.rs"]
 mod launch_tuner;
+#[path = "diagnostics/launch_view.rs"]
 mod launch_view;
+#[path = "ui/locale.rs"]
 mod locale;
+#[path = "loot/loot_export.rs"]
 mod loot_export;
+#[path = "loot/loot_rules.rs"]
 mod loot_rules;
+#[path = "loot/loot_tables.rs"]
 mod loot_tables;
+#[path = "mods/maven.rs"]
 mod maven;
+#[path = "resources/mc_icon_cache.rs"]
 mod mc_icon_cache;
+#[path = "resources/mc_model_renderer.rs"]
 mod mc_model_renderer;
+#[path = "project/mc_version_profile.rs"]
 mod mc_version_profile;
+#[path = "mods/neoforge.rs"]
 mod neoforge;
+#[path = "scripts/pack_lang.rs"]
 mod pack_lang;
+#[path = "progression/patchouli.rs"]
 mod patchouli;
+#[path = "progression/patchouli_view.rs"]
 mod patchouli_view;
+#[path = "project/prism.rs"]
 mod prism;
+#[path = "project/project.rs"]
 mod project;
+#[path = "git/project_git.rs"]
 mod project_git;
+#[path = "project/project_profile.rs"]
 mod project_profile;
+#[path = "resources/recipe_assets.rs"]
 mod recipe_assets;
+#[path = "bridge/recipe_dump.rs"]
 mod recipe_dump;
+#[path = "recipes/recipe_export.rs"]
 mod recipe_export;
+#[path = "recipes/recipe_ir.rs"]
 mod recipe_ir;
+#[path = "recipes/recipe_patch.rs"]
 mod recipe_patch;
+#[path = "recipes/recipe_view.rs"]
 mod recipe_view;
+#[path = "recipes/recipes.rs"]
 mod recipes;
+#[path = "resources/registry.rs"]
 mod registry;
+#[path = "resources/registry_view.rs"]
 mod registry_view;
+#[path = "diagnostics/report.rs"]
 mod report;
+#[path = "app/settings.rs"]
 mod settings;
 #[allow(dead_code)]
+#[path = "quests/snbt.rs"]
 mod snbt;
+#[path = "world/starter_kit.rs"]
 mod starter_kit;
+#[path = "world/starter_kit_view.rs"]
 mod starter_kit_view;
+#[path = "scripts/startup_content.rs"]
 mod startup_content;
+#[path = "recipes/station_layouts.rs"]
 mod station_layouts;
+#[path = "scripts/tags.rs"]
 mod tags;
+#[path = "scripts/tooltips.rs"]
 mod tooltips;
+#[path = "world/trade_view.rs"]
 mod trade_view;
+#[path = "world/trades.rs"]
 mod trades;
+#[path = "scripts/unifier.rs"]
 mod unifier;
+#[path = "app/updater.rs"]
 mod updater;
+#[path = "mods/versions.rs"]
 mod versions;
+#[path = "scripts/viewer_tooltips.rs"]
 mod viewer_tooltips;
+#[path = "app/workspace.rs"]
 mod workspace;
+#[path = "world/world_rules.rs"]
 mod world_rules;
+#[path = "world/world_rules_view.rs"]
 mod world_rules_view;
+#[path = "world/worldgen_export.rs"]
 mod worldgen_export;
+#[path = "world/worldgen_rules.rs"]
 mod worldgen_rules;
 
 use std::io;

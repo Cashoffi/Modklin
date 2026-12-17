@@ -897,7 +897,7 @@ impl Snapshot {
 }
 #[test]
 fn synthetic_furnace_requires_matching_stacks() {
-    let fixture: Value = serde_json::from_str(include_str!("../tests/bridge_112.json")).unwrap();
+    let fixture: Value = serde_json::from_str(include_str!("../../tests/bridge_112.json")).unwrap();
     let mut row = fixture["recipes"]
         .as_array()
         .unwrap()
