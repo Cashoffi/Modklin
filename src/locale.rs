@@ -685,6 +685,172 @@ pub enum Language {
     Russian,
 }
 
+pub struct GitText {
+    pub title: &'static str,
+    pub init: &'static str,
+    pub init_hint: &'static str,
+    pub refresh: &'static str,
+    pub branch: &'static str,
+    pub detached: &'static str,
+    pub none: &'static str,
+    pub link: &'static str,
+    pub list: &'static str,
+    pub create: &'static str,
+    pub repo: &'static str,
+    pub bind: &'static str,
+    pub replace: &'static str,
+    pub visibility: &'static str,
+    pub changes: &'static str,
+    pub message: &'static str,
+    pub commit: &'static str,
+    pub push: &'static str,
+    pub pull: &'static str,
+    pub revert: &'static str,
+    pub confirm: &'static str,
+    pub warn: &'static str,
+    pub stash: &'static str,
+    pub done: &'static str,
+    pub clean: &'static str,
+    pub busy: &'static str,
+    pub missing: &'static str,
+    pub io: &'static str,
+    pub git: &'static str,
+    pub empty: &'static str,
+    pub identity: &'static str,
+    pub no_message: &'static str,
+    pub conflict: &'static str,
+    pub dirty: &'static str,
+    pub network: &'static str,
+    pub remote: &'static str,
+    pub login: &'static str,
+    pub api: &'static str,
+    pub protected: &'static str,
+    pub head: &'static str,
+    pub changed: &'static str,
+    pub no_branch: &'static str,
+    pub new: &'static str,
+    pub removed: &'static str,
+    pub edited: &'static str,
+    pub renamed: &'static str,
+    pub no_repos: &'static str,
+    pub ignore: &'static str,
+}
+impl Text {
+    pub fn git(&self) -> GitText {
+        let pick = |ru, en| if self.russian { ru } else { en };
+        GitText {
+            title: pick("Git", "Git"),
+            init: pick("Создать репозиторий", "Initialize repository"),
+            init_hint: pick(
+                "Один репозиторий для папки проекта",
+                "One repository for this project folder",
+            ),
+            refresh: pick("Обновить", "Refresh"),
+            branch: pick("Ветка", "Branch"),
+            detached: pick("Ветка не выбрана", "Detached HEAD"),
+            none: pick("Нет origin", "No origin"),
+            link: pick("Привязать GitHub", "Connect GitHub"),
+            list: pick("Загрузить репозитории", "Load repositories"),
+            create: pick("Создать и привязать", "Create and link"),
+            repo: pick("Имя репозитория", "Repository name"),
+            bind: pick("Привязать как origin", "Link as origin"),
+            replace: pick("Заменить текущий origin?", "Replace the current origin?"),
+            visibility: pick("Видимость нового репозитория", "New repository visibility"),
+            changes: pick("Изменения", "Changes"),
+            message: pick("Сообщение коммита", "Commit message"),
+            commit: pick("Коммит всех изменений", "Commit all"),
+            push: pick("Push", "Push"),
+            pull: pick("Pull", "Pull"),
+            revert: pick("Откатить изменения", "Revert changes"),
+            confirm: pick("Подтвердить", "Confirm"),
+            warn: pick(
+                "Убрать все изменения, включая новые файлы, в git stash и восстановить последний коммит?",
+                "Move all changes, including new files, to git stash and restore HEAD?",
+            ),
+            stash: pick(
+                "Изменения сохранены в git stash. Вернуть их можно через git stash pop.",
+                "Changes saved in git stash. Restore with git stash pop.",
+            ),
+            done: pick("Готово", "Done"),
+            clean: pick("Изменений нет", "Working tree clean"),
+            busy: pick(
+                "Сначала сохраните или закройте правки.",
+                "Save or close open edits first.",
+            ),
+            missing: pick(
+                "Git не найден. Проверьте путь в настройках.",
+                "Git not found. Check the path in Settings.",
+            ),
+            io: pick(
+                "Ошибка чтения или записи. Проверьте доступ к файлам.",
+                "Cannot read or write project files. Check permissions.",
+            ),
+            git: pick(
+                "Ошибка Git. Проверьте состояние репозитория и доступ к файлам.",
+                "Git failed. Check the repository and file permissions.",
+            ),
+            empty: pick(
+                "Нет изменений для коммита или отката.",
+                "Nothing to commit or revert.",
+            ),
+            identity: pick(
+                "Укажите user.name и user.email в настройках.",
+                "Set user.name and user.email in Settings.",
+            ),
+            no_message: pick("Введите сообщение коммита.", "Enter a commit message."),
+            conflict: pick(
+                "Ветки разошлись или есть конфликт. Разрешите его в Git.",
+                "Cannot fast-forward or merge conflict detected. Resolve in Git.",
+            ),
+            dirty: pick(
+                "Перед Pull сделайте коммит или откатите изменения.",
+                "Commit or revert local changes before pulling.",
+            ),
+            network: pick(
+                "Ошибка обмена. Проверьте сеть, доступ, удалённую ветку и необходимость Pull.",
+                "Transfer failed. Check connection, access, remote branch and whether a pull is needed.",
+            ),
+            remote: pick(
+                "Проверьте origin и имя репозитория.",
+                "Check origin and the repository name.",
+            ),
+            login: pick(
+                "Войдите в GitHub в настройках.",
+                "Sign in to GitHub in Settings.",
+            ),
+            api: pick(
+                "GitHub отклонил запрос. Проверьте имя, доступ и аккаунт.",
+                "GitHub refused the request. Check name, access and account.",
+            ),
+            protected: pick(
+                "Затронуты миры, аккаунты, параметры запуска или служебные данные. Проверьте их в Git.",
+                "Changes affect worlds, accounts, launch settings or internal data. Review in Git.",
+            ),
+            head: pick(
+                "Сначала создайте первый коммит.",
+                "Create the first commit first.",
+            ),
+            changed: pick(
+                "Репозиторий изменился. Проверьте обновлённый список и повторите действие.",
+                "Repository changed. Review the refreshed list and try again.",
+            ),
+            no_branch: pick(
+                "Сначала выберите ветку в Git.",
+                "Select a branch in Git first.",
+            ),
+            new: pick("Новый", "New"),
+            removed: pick("Удалён", "Deleted"),
+            edited: pick("Изменён", "Modified"),
+            renamed: pick("Переименован", "Renamed"),
+            no_repos: pick("Репозитории не найдены.", "No repositories found."),
+            ignore: pick(
+                "Добавить правила Minecraft в .gitignore",
+                "Add Minecraft rules to .gitignore",
+            ),
+        }
+    }
+}
+
 pub struct SettingsText {
     pub general: &'static str,
     pub git: &'static str,

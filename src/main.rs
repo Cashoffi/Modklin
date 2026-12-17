@@ -19,6 +19,7 @@ mod fabric;
 mod folder_snapshot;
 #[allow(dead_code)]
 mod ftb_quests;
+mod git_view;
 mod github;
 mod home;
 mod item_names;
@@ -41,6 +42,7 @@ mod patchouli;
 mod patchouli_view;
 mod prism;
 mod project;
+mod project_git;
 mod project_profile;
 mod recipe_assets;
 mod recipe_dump;
@@ -133,6 +135,7 @@ struct Modklin {
     logo_texture: egui::TextureHandle,
     settings: settings::Settings,
     preferences: settings::Panel,
+    git: git_view::GitView,
     page: Page,
     recent: Vec<home::RecentProject>,
     home_query: String,
@@ -159,6 +162,7 @@ enum Page {
     Configs,
     Tools,
     Diagnostics,
+    Git,
     Settings,
 }
 
@@ -166,7 +170,7 @@ impl Page {
     fn is_workspace(self) -> bool {
         matches!(
             self,
-            Self::Files | Self::Configs | Self::Tools | Self::Diagnostics
+            Self::Files | Self::Configs | Self::Tools | Self::Diagnostics | Self::Git
         )
     }
 }
@@ -210,6 +214,7 @@ impl Modklin {
             logo_texture,
             settings,
             preferences: Default::default(),
+            git: Default::default(),
             page: Page::Projects,
             recent,
             home_query: String::new(),
@@ -309,6 +314,7 @@ impl Modklin {
                     .as_ref()
                     .is_none_or(|current| current.source != project.source);
                 if changed_project {
+                    self.git = Default::default();
                     self.workspace = workspace::Workspace::default();
                     self.configs = config_editor::ConfigEditor::default();
                     self.configs
@@ -758,6 +764,9 @@ impl Modklin {
                     ui.label(egui::RichText::new("Modklin").size(20.0).strong());
                 });
                 ui.add_space(20.0);
+                if self.git.busy() {
+                    ui.disable();
+                }
                 design::group(ui, text.navigation);
                 design::navigation(ui, &mut self.page, Page::Projects, text.projects);
                 project_navigation(ui, &mut self.page, text, self.project.as_ref());
@@ -779,6 +788,15 @@ impl eframe::App for Modklin {
         self.poll_open();
         self.configs.poll();
         self.preferences.poll(context);
+        if self.git.poll()
+            && let Some(project) = &self.project
+        {
+            self.configs.refresh_after_git();
+            self.open(context, project.source.clone());
+        }
+        if self.git.busy() && context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         self.configs
             .external_editor
             .clone_from(&self.settings.editor);
@@ -794,6 +812,9 @@ impl eframe::App for Modklin {
         }
         design::status_bar(context, self.project.as_ref(), text);
         self.show_sidebar(context, text);
+        if self.page != Page::Git {
+            self.git.leave();
+        }
         egui::TopBottomPanel::top("shell_gap")
             .exact_height(9.)
             .show_separator_line(false)
@@ -850,6 +871,19 @@ impl eframe::App for Modklin {
                     Page::Projects => {
                         self.show_projects(ui, context, text);
                     }
+                    Page::Git => {
+                        if let Some(project) = &self.project {
+                            self.git.show(
+                                ui,
+                                text,
+                                &project.source,
+                                self.preferences.git_settings(&self.settings),
+                                self.configs.dirty()
+                                    || self.configs.busy()
+                                    || self.pending.as_ref().is_some_and(|job| !job.watch),
+                            );
+                        }
+                    }
                     Page::Settings => {
                         ui.set_max_width(640.0);
                         self.show_settings(ui, text);
@@ -888,7 +922,9 @@ impl eframe::App for Modklin {
                     }
                 }
             });
-        self.watch_folder(context);
+        if !self.git.busy() {
+            self.watch_folder(context);
+        }
     }
 }
 
@@ -920,6 +956,9 @@ fn project_navigation(
             text.diagnostics.to_owned()
         };
         design::navigation(ui, page, Page::Diagnostics, &diagnostics);
+        if project.snapshot.is_some() {
+            design::navigation(ui, page, Page::Git, text.git().title);
+        }
     } else {
         ui.add_space(6.0);
         design::navigation_locked(ui, Page::Files, text.files, text.nav_no_pack);

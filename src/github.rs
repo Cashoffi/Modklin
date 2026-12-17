@@ -130,6 +130,41 @@ pub fn profile(token: &str) -> Result<User> {
     }
     Ok(user)
 }
+#[derive(Deserialize)]
+struct Repository {
+    full_name: String,
+}
+pub fn repositories() -> Result<Vec<String>> {
+    let token = vault::read()?.ok_or(Error::Denied)?;
+    let client = agent();
+    let mut names = Vec::new();
+    for page in 1..=100 {
+        let repos: Vec<Repository> = decode(
+            client
+                .get(format!(
+                    "https://api.github.com/user/repos?per_page=100&sort=updated&page={page}"
+                ))
+                .header("Authorization", format!("Bearer {token}"))
+                .call(),
+        )?;
+        let last = repos.len() < 100;
+        names.extend(repos.into_iter().map(|repo| repo.full_name));
+        if last {
+            break;
+        }
+    }
+    Ok(names)
+}
+pub fn create_repository(name: &str, private: bool) -> Result<String> {
+    let token = vault::read()?.ok_or(Error::Denied)?;
+    let repo: Repository = decode(
+        agent()
+            .post("https://api.github.com/user/repos")
+            .header("Authorization", format!("Bearer {token}"))
+            .send_json(serde_json::json!({"name":name,"private":private})),
+    )?;
+    Ok(repo.full_name)
+}
 pub enum Event {
     Code(String, String),
     Authorized(User, String),

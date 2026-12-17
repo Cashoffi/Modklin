@@ -17,7 +17,7 @@ pub struct Filters {
     pub hide_removed: bool,
     pub show_readonly: bool,
 }
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
@@ -26,11 +26,11 @@ pub struct Settings {
     pixel_everywhere: bool,
     folder: PathBuf,
     pub reopen: bool,
-    name: String,
-    email: String,
-    public: bool,
-    ignore: bool,
-    git: PathBuf,
+    pub name: String,
+    pub email: String,
+    pub public: bool,
+    pub ignore: bool,
+    pub git: PathBuf,
     pub editor: PathBuf,
     pub remember: bool,
     pub filters: Filters,
@@ -89,13 +89,16 @@ struct Git {
     name: String,
     email: String,
 }
-fn detect() -> Git {
-    let Some(path) = std::env::var_os("PATH").and_then(|v| {
+pub fn git_path() -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|v| {
         std::env::split_paths(&v)
             .filter(|p| p.is_absolute())
             .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
             .find(|p| p.is_file())
-    }) else {
+    })
+}
+fn detect() -> Git {
+    let Some(path) = git_path() else {
         return Git::default();
     };
     let get = |key: &str| {
@@ -183,6 +186,18 @@ impl Panel {
         self.job = None;
         self.cancel = None;
         self.code = None;
+    }
+    pub fn git_settings(&self, settings: &Settings) -> Settings {
+        let mut s = settings.clone();
+        if let Some(user) = &self.account {
+            if s.name.trim().is_empty() {
+                s.name = user.name.clone().unwrap_or_else(|| user.login.clone());
+            }
+            if s.email.trim().is_empty() {
+                s.email = user.email.clone().unwrap_or_default();
+            }
+        }
+        s
     }
     pub fn poll(&mut self, ctx: &Context) {
         if let Some(rx) = &self.detecting

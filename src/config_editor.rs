@@ -1028,6 +1028,15 @@ impl ConfigEditor {
         }
     }
 
+    pub fn refresh_after_git(&mut self) {
+        self.invalidate_screens();
+        self.reload = true;
+        if !self.dirty() && !self.busy() {
+            self.tabs.clear();
+            self.active = 0;
+            self.close_confirmation = None;
+        }
+    }
     pub fn invalidate_screens(&mut self) {
         self.rules.invalidate();
         self.starter_kit.invalidate();

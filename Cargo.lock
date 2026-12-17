@@ -1692,6 +1692,7 @@ dependencies = [
 name = "modklin"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "eframe",
  "image",
  "keyring",

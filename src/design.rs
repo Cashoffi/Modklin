@@ -184,6 +184,14 @@ fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
             ));
             line(pt(2., 7.), pt(15., 7.));
         }
+        Page::Git => {
+            line(pt(4., 5.), pt(4., 12.));
+            line(pt(4., 10.), pt(12., 6.));
+            line(pt(12., 6.), pt(12., 5.));
+            for (x, y) in [(4., 3.), (12., 3.), (4., 14.)] {
+                p.circle_stroke(pt(x, y), 2., s);
+            }
+        }
         Page::Diagnostics => {
             p.circle_stroke(pt(8., 8.), 6.6, s);
             line(pt(8., 4.), pt(8., 9.));
