@@ -14,6 +14,8 @@ For a new screen, look up the feature below. Files ending in `_view.rs` usually 
 - [`assets/`](assets/) — Fonts, icons, manifest and third-party credits
 - [`tests/bridge_112.json`](tests/bridge_112.json) — Bridge fixture for Rust tests
 - [`packaging/package.ps1`](packaging/package.ps1) — Build Setup and Portable packages
+- [`packaging/release-notes.ps1`](packaging/release-notes.ps1) — Read the Cargo version’s entries from [CHANGELOG.md](CHANGELOG.md) and [CHANGELOG.ru.md](CHANGELOG.ru.md) for GitHub Releases
+- [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) — Bilingual forms for bugs, suggestions, translations and questions
 - [`packaging/Modklin.iss`](packaging/Modklin.iss) — Inno Setup installer definition
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) — Manual GitHub release workflow
 

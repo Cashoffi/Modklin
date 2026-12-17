@@ -1,0 +1,20 @@
+name: Question / Вопрос
+description: Ask about using Modklin. / Задайте вопрос о работе с Modklin.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Russian. Remove tokens, account details and personal paths before sharing logs.
+        Можно писать на русском или английском. Удалите токены, данные аккаунта и личные пути из логов.
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question / Ваш вопрос
+      description: What have you tried so far? / Что вы уже пробовали?
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Minecraft, loader and Dumper versions / Версии Minecraft, загрузчика и Dumper
+      description: Include the loader name. If no snapshot was used, say so. / Укажите загрузчик и использовали ли вы снимок.

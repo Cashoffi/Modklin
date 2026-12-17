@@ -1,0 +1,39 @@
+name: Bug report / Ошибка
+description: Report unexpected behavior. / Сообщите о сбое или неверном результате.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Russian. Remove tokens, account details and personal paths before sharing logs.
+        Можно писать на русском или английском. Удалите токены, данные аккаунта и личные пути из логов.
+  - type: input
+    id: version
+    attributes:
+      label: Modklin version / Версия Modklin
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Minecraft, loader and Dumper versions / Версии Minecraft, загрузчика и Dumper
+      description: Include the loader name. If no snapshot was used, say so. / Укажите загрузчик и использовали ли вы снимок.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / Шаги для повторения
+      description: Which tool did you open and what did you do? / Какой инструмент вы открыли и что сделали?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result / Ожидаемый результат
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result / Что произошло
+      description: Include the exact error if available. / Приведите текст ошибки, если он есть.
+    validations:
+      required: true

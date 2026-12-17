@@ -1,0 +1,21 @@
+name: Feature request / Предложение
+description: Suggest a change to Modklin. / Предложите улучшение Modklin.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Russian. Remove tokens, account details and personal paths before sharing logs.
+        Можно писать на русском или английском. Удалите токены, данные аккаунта и личные пути из логов.
+  - type: textarea
+    id: task
+    attributes:
+      label: What are you trying to do? / Какую задачу вы решаете?
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: Proposed change / Предлагаемое изменение
+      description: Describe an example in your pack. / Приведите пример из своей сборки.
+    validations:
+      required: true

@@ -14,6 +14,8 @@
 - [`assets/`](assets/) — Шрифты, иконки, манифест и сведения об авторах ресурсов
 - [`tests/bridge_112.json`](tests/bridge_112.json) — Данные Bridge для тестов Rust
 - [`packaging/package.ps1`](packaging/package.ps1) — Сборка Setup и Portable
+- [`packaging/release-notes.ps1`](packaging/release-notes.ps1) — Подготовка описания выпуска по версии из Cargo.toml и записям в [CHANGELOG.md](CHANGELOG.md) и [CHANGELOG.ru.md](CHANGELOG.ru.md)
+- [`.github/ISSUE_TEMPLATE/`](.github/ISSUE_TEMPLATE/) — Двуязычные формы для ошибок, предложений, правок перевода и вопросов
 - [`packaging/Modklin.iss`](packaging/Modklin.iss) — Сценарий установщика Inno Setup
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) — Ручная публикация релиза на GitHub
 

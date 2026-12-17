@@ -1,0 +1,30 @@
+name: Translation / Перевод
+description: Correct interface text. / Предложите исправление текста интерфейса.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Write in English or Russian. Remove tokens, account details and personal paths before sharing logs.
+        Можно писать на русском или английском. Удалите токены, данные аккаунта и личные пути из логов.
+  - type: input
+    id: version
+    attributes:
+      label: Modklin version / Версия Modklin
+    validations:
+      required: true
+  - type: input
+    id: screen
+    attributes:
+      label: Language and screen / Язык и экран
+    validations:
+      required: true
+  - type: textarea
+    id: original
+    attributes:
+      label: Current text / Текущий текст
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested text / Предлагаемый текст
