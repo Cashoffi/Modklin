@@ -915,6 +915,10 @@ impl RecipeView {
                             .size(11.)
                             .color(ui.visuals().weak_text_color()),
                     );
+                    if self.browser.picking_output {
+                        ui.colored_label(mc::GOLD, t.recipe_pick_output);
+                        return;
+                    }
                     if let Some(id) = self.held.clone() {
                         let lookup = id.strip_prefix('#').unwrap_or(&id);
                         if let Some(Some(texture)) = self.textures.get(lookup) {
@@ -996,7 +1000,7 @@ impl RecipeView {
         if let Some(id) = picked_id {
             if self.browser.active {
                 if self.browser.editing {
-                    self.held = Some(id);
+                    self.pick_brush_item(id);
                 } else {
                     self.browser.pick = Some(id);
                 }
@@ -3354,6 +3358,10 @@ impl RecipeView {
                             .strong()
                             .color(ui.visuals().weak_text_color()),
                     );
+                    if self.browser.picking_output {
+                        ui.colored_label(mc::GOLD, t.recipe_pick_output);
+                        return;
+                    }
                     if let Some(id) = self.held.clone() {
                         let lookup = id.strip_prefix('#').unwrap_or(&id);
                         if let Some(Some(texture)) = self.textures.get(lookup) {
@@ -3401,6 +3409,54 @@ impl RecipeView {
             });
     }
 
+    fn pick_brush_item(&mut self, id: String) {
+        if !self.browser.picking_output {
+            self.held = Some(id);
+            return;
+        }
+        if !recipes::valid_id(&id) {
+            return;
+        }
+        self.browser.picking_output = false;
+        self.add_output_item(&id);
+    }
+
+    fn add_output_item(&mut self, id: &str) {
+        let b = &mut self.browser;
+        let Some(base) = b
+            .edit_base
+            .as_deref()
+            .or_else(|| b.current_recipe().map(|r| r.slots.as_slice()))
+        else {
+            return;
+        };
+        if b.slots
+            .iter()
+            .filter(|s| s.output() && !s.entries.is_empty())
+            .count()
+            >= 32
+        {
+            return;
+        }
+        let vacant = b
+            .slots
+            .iter()
+            .enumerate()
+            .skip(base.len())
+            .find_map(|(i, s)| (s.output() && s.entries.is_empty()).then_some(i));
+        b.selected = if let Some(i) = vacant {
+            let slot = &mut b.slots[i];
+            slot.entries = vec![id.to_owned()];
+            slot.count = 1;
+            slot.chance = 1.;
+            Some(i)
+        } else {
+            crate::recipe_patch::append_output(&mut b.slots, id)
+        };
+        b.bonus_slot = None;
+        self.sync_browser_slots();
+    }
+
     fn output_controls(&mut self, ui: &mut Ui, t: &Text) {
         let b = &mut self.browser;
         if b.grid.is_some() || !b.editing {
@@ -3429,37 +3485,26 @@ impl RecipeView {
                 .get(i)
                 .is_some_and(|s| s.output() && !s.entries.is_empty())
         });
-        let brush = self
-            .held
-            .as_deref()
-            .filter(|id| recipes::valid_id(id) && !id.starts_with('#'));
-        let vacant = b
-            .slots
-            .iter()
-            .enumerate()
-            .skip(base.len())
-            .find_map(|(i, s)| (s.output() && s.entries.is_empty()).then_some(i));
         let mut changed = false;
+        let mut add = None;
         ui.horizontal_wrapped(|ui| {
+            if b.picking_output {
+                if ui.add(mc_button(t.cancel)).clicked() {
+                    b.picking_output = false;
+                }
+                ui.colored_label(mc::GOLD, t.recipe_pick_output);
+                return;
+            }
             if ui
-                .add_enabled(
-                    brush.is_some() && filled < 32,
-                    mc_button(t.recipe_add_output).emerald(),
-                )
-                .on_disabled_hover_text(t.recipe_brush_hint)
+                .add_enabled(filled < 32, mc_button(t.recipe_add_output).emerald())
                 .clicked()
-                && let Some(id) = brush
             {
-                b.selected = if let Some(i) = vacant {
-                    let slot = &mut b.slots[i];
-                    slot.entries = vec![id.to_owned()];
-                    slot.count = 1;
-                    slot.chance = 1.;
-                    Some(i)
+                if let Some(id) = self.held.as_deref().filter(|id| recipes::valid_id(id)) {
+                    add = Some(id.to_owned());
                 } else {
-                    crate::recipe_patch::append_output(&mut b.slots, id)
-                };
-                changed = true;
+                    b.picking_output = true;
+                    ui.ctx().request_repaint();
+                }
             }
             if ui
                 .add_enabled(
@@ -3474,6 +3519,11 @@ impl RecipeView {
                 changed = true;
             }
         });
+        if let Some(id) = add {
+            self.add_output_item(&id);
+            ui.ctx().request_repaint();
+            return;
+        }
         if changed {
             b.bonus_slot = None;
             self.sync_browser_slots();
@@ -3960,7 +4010,10 @@ impl RecipeView {
                         ui.weak(t.recipe_archive_error);
                         return;
                     }
-                    if this.held.is_some() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if (this.held.is_some() || this.browser.picking_output)
+                        && ui.input(|i| i.key_pressed(Key::Escape))
+                    {
+                        this.browser.picking_output = false;
                         this.held = None;
                         ui.ctx().request_repaint();
                     }

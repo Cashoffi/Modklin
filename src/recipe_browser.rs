@@ -154,6 +154,7 @@ pub(super) struct Browser {
     pub editing: bool,
     pub(super) show_original: bool,
     pub(super) edit_base: Option<Vec<Slot>>,
+    pub(super) picking_output: bool,
     // One guaranteed item with zero bonus is numerically identical to 100%.
     pub(super) bonus_slot: Option<usize>,
     pub(super) craft_mode: Option<Kind>,
@@ -307,6 +308,7 @@ impl Browser {
     }
 
     pub fn bind_original(&mut self, draft: &Draft) {
+        self.picking_output = false;
         self.bonus_slot = None;
         self.edit_base = None;
         self.grid = None;
@@ -324,6 +326,7 @@ impl Browser {
         self.selected = None;
     }
     pub fn resume(&mut self) {
+        self.picking_output = false;
         self.bonus_slot = None;
         self.edit_base = None;
         self.grid = None;
@@ -1223,6 +1226,7 @@ impl RecipeView {
                         }
                     }
                     b.current = Some(key);
+                    b.picking_output = false;
                     b.bonus_slot = None;
                     b.selected = None;
                     b.pick = None;
@@ -1907,6 +1911,7 @@ impl RecipeView {
         b.craft_mode = crate::recipe_patch::craft_mode(raw);
         b.grid = None;
         b.patch_failed = false;
+        b.picking_output = false;
         b.bonus_slot = None;
         b.selected = None;
         b.pick = None;
@@ -2677,6 +2682,23 @@ mod tests {
             let parse = |view: &RecipeView| {
                 serde_json::from_str::<serde_json::Value>(&view.draft.custom).unwrap()
             };
+            click(&mut view, t.recipe_add_output);
+            assert!(view.browser.picking_output);
+            assert_eq!(parse(&view), raw);
+            click(&mut view, t.cancel);
+            assert!(!view.browser.picking_output);
+            click(&mut view, t.recipe_add_output);
+            view.pick_brush_item("#demo:ore".into());
+            assert!(view.browser.picking_output);
+            view.pick_brush_item("demo:iron".into());
+            assert!(!view.browser.picking_output);
+            assert_eq!(
+                parse(&view)["results"][3],
+                json!({"id":"demo:iron","count":1})
+            );
+            assert_eq!(view.browser.selected, Some(4));
+            view.discard_slot_edits();
+            view.browser.selected = Some(2);
             click(&mut view, t.recipe_remove_output);
             assert!(!view.browser.patch_failed);
             let mut expected = raw.clone();
