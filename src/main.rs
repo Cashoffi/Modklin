@@ -69,6 +69,7 @@ mod tooltips;
 mod trade_view;
 mod trades;
 mod unifier;
+mod updater;
 mod versions;
 mod viewer_tooltips;
 mod workspace;
@@ -110,6 +111,7 @@ fn load_logo_texture(context: &egui::Context) -> egui::TextureHandle {
 fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
+        persistence_path: settings::portable_data().map(|dir| dir.join("app.ron")),
         viewport: egui::ViewportBuilder::default()
             .with_icon(app_icon().clone())
             .with_inner_size([1200.0, 740.0])
@@ -896,6 +898,14 @@ impl eframe::App for Modklin {
         self.poll_open();
         self.configs.poll();
         self.preferences.poll(context);
+        self.preferences
+            .updates
+            .poll(context, self.settings.check_updates);
+        if self.preferences.updates.installing()
+            && context.input(|i| i.viewport().close_requested())
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if self.git.poll()
             && let Some(project) = &self.project
         {
@@ -948,6 +958,11 @@ impl eframe::App for Modklin {
             )
             .show(context, |ui| {
                 design::surface(ui);
+                if self.page != Page::Settings && self.preferences.updates.notify() {
+                    self.preferences
+                        .updates
+                        .show(ui, &self.settings.language.preferences(), true);
+                }
                 if self.pending.as_ref().is_some_and(|job| !job.watch) {
                     ui.horizontal(|ui| {
                         ui.spinner();

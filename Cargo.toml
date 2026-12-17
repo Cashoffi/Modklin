@@ -10,6 +10,8 @@ eframe = { version = "0.33.3", default-features = false, features = ["default_fo
 image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["meta", "syntax", "std", "nfa-pikevm", "hybrid", "unicode"] }
 rfd = { version = "0.15.4", default-features = false }
+ring = "0.17"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

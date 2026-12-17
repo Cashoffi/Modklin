@@ -22,14 +22,7 @@ impl IconCache {
         }
         #[cfg(not(test))]
         {
-            let root = PathBuf::from(std::env::var_os(if cfg!(windows) {
-                "LOCALAPPDATA"
-            } else {
-                "XDG_CACHE_HOME"
-            })?)
-            .join("Modklin")
-            .join("cache")
-            .join("minecraft-icons");
+            let root = crate::settings::cache_dir()?.join("minecraft-icons");
             Self::at(&root, source)
         }
     }

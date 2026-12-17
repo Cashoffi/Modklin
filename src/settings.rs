@@ -12,6 +12,34 @@ use std::{
     thread,
 };
 
+fn portable_dir(exe: &std::path::Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    dir.join("Modklin.portable")
+        .is_file()
+        .then(|| dir.join("Data"))
+}
+
+pub fn portable_data() -> Option<&'static std::path::Path> {
+    static DATA: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| portable_dir(&std::env::current_exe().ok()?))
+        .as_deref()
+}
+pub fn cache_dir() -> Option<PathBuf> {
+    if let Some(data) = portable_data() {
+        return Some(data.join("cache"));
+    }
+    let var = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "XDG_CACHE_HOME"
+    };
+    Some(
+        PathBuf::from(std::env::var_os(var)?)
+            .join("Modklin")
+            .join("cache"),
+    )
+}
+
 #[derive(Default, Serialize, Deserialize, PartialEq, Debug, Clone, Copy)]
 #[serde(default)]
 pub struct Filters {
@@ -27,6 +55,7 @@ pub struct Settings {
     pub pixel_everywhere: bool,
     folder: PathBuf,
     pub reopen: bool,
+    pub check_updates: bool,
     pub name: String,
     pub email: String,
     pub public: bool,
@@ -45,6 +74,7 @@ impl Default for Settings {
             pixel_everywhere: false,
             folder: Default::default(),
             reopen: false,
+            check_updates: true,
             name: String::new(),
             email: String::new(),
             public: false,
@@ -124,7 +154,130 @@ fn detect() -> Git {
 }
 
 #[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Current,
+    Unavailable,
+    Available(crate::updater::Update),
+    Installing,
+    Installed,
+    Failed,
+}
+#[derive(Default)]
+pub struct Updates {
+    started: bool,
+    dismissed: bool,
+    state: UpdateState,
+    job: Option<Receiver<UpdateState>>,
+}
+impl Updates {
+    fn run(&mut self, ctx: &Context, job: impl FnOnce() -> UpdateState + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(rx);
+        self.dismissed = false;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(job());
+            ctx.request_repaint();
+        });
+    }
+    fn check(&mut self, ctx: &Context) {
+        self.state = UpdateState::Idle;
+        self.run(ctx, || match crate::updater::check() {
+            Ok(Some(update)) => UpdateState::Available(update),
+            Ok(None) => UpdateState::Current,
+            Err(()) => UpdateState::Unavailable,
+        })
+    }
+    pub fn poll(&mut self, ctx: &Context, automatic: bool) {
+        if !self.started {
+            self.started = true;
+            if automatic && !cfg!(debug_assertions) {
+                self.check(ctx)
+            }
+        }
+        if let Some(rx) = &self.job {
+            match rx.try_recv() {
+                Ok(state) => self.state = state,
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    return;
+                }
+                Err(_) => self.state = UpdateState::Failed,
+            }
+            self.job = None;
+        }
+    }
+    pub fn installing(&self) -> bool {
+        matches!(self.state, UpdateState::Installing)
+    }
+    pub fn notify(&self) -> bool {
+        !self.dismissed
+            && matches!(
+                self.state,
+                UpdateState::Available(_)
+                    | UpdateState::Installing
+                    | UpdateState::Installed
+                    | UpdateState::Failed
+            )
+    }
+    pub fn show(&mut self, ui: &mut Ui, l: &SettingsText, banner: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(concat!("Modklin ", env!("CARGO_PKG_VERSION")));
+            if self.job.is_some() {
+                ui.spinner();
+                return;
+            }
+            match &self.state {
+                UpdateState::Available(update) => {
+                    ui.colored_label(crate::ui::mc_theme::GOLD, format!("v{}", update.version));
+                    if cfg!(all(windows, target_arch = "x86_64", not(debug_assertions)))
+                        && ui.add(mc_button(l.install).emerald()).clicked()
+                    {
+                        let UpdateState::Available(update) =
+                            std::mem::replace(&mut self.state, UpdateState::Installing)
+                        else {
+                            return;
+                        };
+                        self.run(ui.ctx(), move || match crate::updater::install(update) {
+                            Ok(()) => UpdateState::Installed,
+                            Err(()) => UpdateState::Failed,
+                        });
+                        return;
+                    }
+                }
+                UpdateState::Installed => {
+                    ui.label(l.installed);
+                }
+                UpdateState::Current => {
+                    ui.label(l.current);
+                }
+                UpdateState::Unavailable => {
+                    ui.weak(l.unavailable);
+                }
+                UpdateState::Failed => {
+                    ui.colored_label(ui.visuals().error_fg_color, l.update_failed);
+                }
+                _ => {}
+            }
+            if !banner
+                && !matches!(self.state, UpdateState::Installed)
+                && ui.add(mc_button(l.check_now)).clicked()
+            {
+                self.check(ui.ctx());
+            }
+            ui.hyperlink_to(l.releases, crate::updater::RELEASES);
+            if banner && ui.add(mc_button(l.later)).clicked() {
+                self.dismissed = true;
+            }
+        });
+    }
+}
+
+#[derive(Default)]
 pub struct Panel {
+    pub updates: Updates,
     tab: usize,
     started: bool,
     git: Git,
@@ -390,6 +543,9 @@ impl Panel {
                             ui.label(l.folder);
                             path_edit(ui, &mut s.folder, "", l.pick, true);
                             ui.checkbox(&mut s.reopen, l.last);
+                            ui.separator();
+                            ui.checkbox(&mut s.check_updates, l.auto_update);
+                            self.updates.show(ui, &l, false);
                         }
                         1 => self.github(ui, t, &l, s),
                         2 => {
@@ -403,13 +559,18 @@ impl Panel {
                             ui.heading(format!("Modklin {}", env!("CARGO_PKG_VERSION")));
                             ui.hyperlink("https://github.com/Cashoffi/Modklin");
                             ui.separator();
-                            if ui.add(mc_button(l.open)).clicked() {
-                                self.folder_error = eframe::storage_dir("Modklin")
-                                    .and_then(|p| {
-                                        std::fs::create_dir_all(&p).ok()?;
-                                        Command::new("explorer.exe").arg(p).spawn().ok()
-                                    })
-                                    .is_none();
+                            let data = portable_data()
+                                .map(PathBuf::from)
+                                .or_else(|| eframe::storage_dir("Modklin"));
+                            for (label, dir) in [(l.open, data), (l.open_cache, cache_dir())] {
+                                if ui.add(mc_button(label)).clicked() {
+                                    self.folder_error = dir
+                                        .and_then(|p| {
+                                            std::fs::create_dir_all(&p).ok()?;
+                                            Command::new("explorer.exe").arg(p).spawn().ok()
+                                        })
+                                        .is_none();
+                                }
                             }
                             if self.folder_error {
                                 ui.label(l.failed);
@@ -472,6 +633,14 @@ mod tests {
                 assert_eq!(restore(&s).filters, Filters::default());
             }
         }
+    }
+    #[test]
+    fn portable_data_requires_sibling_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Modklin.exe");
+        assert!(portable_dir(&exe).is_none());
+        std::fs::write(dir.path().join("Modklin.portable"), "").unwrap();
+        assert_eq!(portable_dir(&exe), Some(dir.path().join("Data")));
     }
     #[test]
     fn settings_tabs_both_languages() {
