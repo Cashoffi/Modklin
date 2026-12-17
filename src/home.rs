@@ -136,7 +136,7 @@ fn paint_pack_emblem(ui: &mut egui::Ui, entry: &RecentProject) {
         Color32::from_rgb(34, 54, 42)
     };
     let border = if is_create {
-        Color32::from_rgb(99, 102, 241)
+        crate::design::ACCENT
     } else if is_tech {
         Color32::from_rgb(90, 130, 180)
     } else {
@@ -369,14 +369,10 @@ pub fn show_recent(
                                     {
                                         action = Some(Action::Reveal(entry.source.clone()));
                                     }
-                                    let open_btn = egui::Button::new(
-                                        RichText::new(text.home_open_pack_btn)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(design::ACCENT)
-                                    .min_size(vec2(130., 30.));
+                                    let open_btn =
+                                        crate::ui::mc_theme::mc_button(text.home_open_pack_btn)
+                                            .emerald()
+                                            .min_size(egui::vec2(130., 32.));
                                     if ui.add_enabled(can_open, open_btn).clicked() {
                                         action = Some(Action::Open(entry.source.clone()));
                                     }

@@ -955,10 +955,7 @@ impl RecipeView {
                                 (true, t.recipe_view_original),
                             ] {
                                 if ui
-                                    .add(Button::selectable(
-                                        b.show_original == original,
-                                        RichText::new(label).size(11.5),
-                                    ))
+                                    .add(mc_button(label).selected(b.show_original == original))
                                     .clicked()
                                     && b.show_original != original
                                 {
@@ -980,26 +977,7 @@ impl RecipeView {
                         } else {
                             t.recipe_craft_shaped
                         };
-                        if ui
-                            .add(
-                                Button::new(RichText::new(mode_label).size(11.5).color(
-                                    if shapeless {
-                                        Color32::WHITE
-                                    } else {
-                                        ui.visuals().text_color()
-                                    },
-                                ))
-                                .fill(if shapeless {
-                                    crate::design::ACCENT
-                                } else if dark {
-                                    crate::design::BG_PANEL
-                                } else {
-                                    Color32::from_gray(225)
-                                })
-                                .min_size(vec2(0., 22.)),
-                            )
-                            .clicked()
-                        {
+                        if ui.add(mc_button(mode_label).selected(shapeless)).clicked() {
                             next_craft_kind = Some(if shapeless {
                                 Kind::Shaped
                             } else {
@@ -1037,14 +1015,7 @@ impl RecipeView {
                             {
                                 next_page = (b.page + page_count - 1) % page_count;
                             }
-                        } else if b.creating()
-                            && ui
-                                .add(
-                                    Button::new(RichText::new(t.recipe_clear).size(12.))
-                                        .min_size(vec2(0., 24.)),
-                                )
-                                .clicked()
-                        {
+                        } else if b.creating() && ui.add(mc_button(t.recipe_clear)).clicked() {
                             clear_requested = true;
                         }
                     });

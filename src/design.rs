@@ -30,9 +30,16 @@ pub fn group(ui: &mut Ui, label: &str) {
     });
 }
 
+pub fn paint_back(p: &Painter, r: Rect, color: Color32) {
+    let stroke = Stroke::new(2_f32, color);
+    p.line_segment([r.left_center(), r.right_center()], stroke);
+    p.line_segment([r.left_center(), r.center_top()], stroke);
+    p.line_segment([r.left_center(), r.center_bottom()], stroke);
+}
 pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
     let active = *page == target;
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+    let (r, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), mc::ROW_HEIGHT), Sense::click());
     response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, label));
     let v = ui.visuals();
     mc::button_face(
@@ -67,7 +74,8 @@ pub fn navigation(ui: &mut Ui, page: &mut Page, target: Page, label: &str) {
 }
 
 pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str) {
-    let (r, _response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let (r, _response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), mc::ROW_HEIGHT), Sense::hover());
     let muted = Color32::from_gray(174);
     let sub_color = Color32::from_gray(149);
     ui.painter().rect(
@@ -85,14 +93,14 @@ pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str)
         Stroke::new(1.2_f32, muted),
     );
     ui.painter().text(
-        pos2(r.left() + 38., r.top() + 13.),
+        pos2(r.left() + 38., r.top() + 10.),
         Align2::LEFT_CENTER,
         label,
         TextStyle::Button.resolve(ui.style()),
         muted,
     );
     ui.painter().text(
-        pos2(r.left() + 38., r.top() + 29.),
+        pos2(r.left() + 38., r.top() + 24.),
         Align2::LEFT_CENTER,
         subtitle,
         FontId::proportional(10.5),

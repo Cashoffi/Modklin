@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{launch_tuner::*, locale::Text, project::Project};
 use eframe::egui::*;
 use std::sync::mpsc::{self, Receiver};
@@ -27,7 +28,7 @@ fn combo(ui: &mut Ui, id: &str, i: &mut usize, labels: &[&str]) {
 fn value(n: u32) -> String {
     if n == 0 { "—".into() } else { n.to_string() }
 }
-const INDIGO: Color32 = Color32::from_rgb(99, 102, 241);
+const ACCENT: Color32 = crate::design::ACCENT;
 fn card(ui: &Ui) -> Frame {
     Frame::new()
         .inner_margin(10)
@@ -107,7 +108,7 @@ fn forecast(
                 if i == 3 {
                     ui.horizontal_wrapped(|ui| {
                         for (n, title) in l.quality.iter().enumerate() {
-                            ui.selectable_value(quality, n, *title);
+                            crate::ui::mc_theme::choice(ui, quality, n, *title);
                         }
                     });
                     if low_vram(pc.vram, *quality) {
@@ -175,7 +176,7 @@ fn forecast(
             ui.horizontal_wrapped(|ui| {
                 for id in &a.missing {
                     Frame::new()
-                        .fill(INDIGO.gamma_multiply(0.23))
+                        .fill(ACCENT.gamma_multiply(0.23))
                         .inner_margin(Margin::symmetric(7, 3))
                         .corner_radius(5)
                         .show(ui, |ui| {
@@ -211,7 +212,7 @@ impl View {
             ui.label(l.resolution);
             combo(ui, "resolution", &mut self.res, &["1080p", "1440p", "4K"]);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                *refresh = ui.button(t.logs().refresh).clicked();
+                *refresh = ui.add(mc_button(t.logs().refresh)).clicked();
             });
         });
         ui.separator();
@@ -360,7 +361,7 @@ impl View {
         ui.vertical(|ui| {
             for (i, name) in l.modes.iter().enumerate() {
                 ui.add_enabled_ui(i != 1 || zgc, |ui| {
-                    ui.selectable_value(&mut self.mode, i, *name);
+                    crate::ui::mc_theme::choice(ui, &mut self.mode, i, *name);
                 });
             }
         });
@@ -375,7 +376,7 @@ impl View {
         let values = changes(max, args, path);
         ui.add(Label::new(RichText::new(args).monospace()).wrap());
         ui.horizontal_wrapped(|ui| {
-            if ui.button(l.copy).clicked() {
+            if ui.add(mc_button(l.copy)).clicked() {
                 ui.ctx()
                     .copy_text(format!("-Xms{}M -Xmx{max}M {args}", values[1].1));
             }
@@ -391,8 +392,8 @@ impl View {
                 .add_enabled(
                     idle && heap == max
                         && (self.mode != 1 || path.is_some() || current == Some(ver)),
-                    Button::new(RichText::new(l.apply).color(Color32::WHITE))
-                        .fill(INDIGO)
+                    mc_button(l.apply)
+                        .emerald()
                         .min_size(vec2(ui.available_width(), 34.)),
                 )
                 .clicked()
@@ -457,7 +458,6 @@ impl View {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(8.);
-                ui.visuals_mut().selection.bg_fill = INDIGO;
                 card(ui).show(ui, |ui| self.hardware(ui, t, &mut refresh));
                 ui.add_space(6.);
                 let width = ui.available_width() - ui.spacing().item_spacing.x;

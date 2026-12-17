@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     config_files as files,
     config_text::{Command, Editor},
@@ -212,14 +213,16 @@ pub fn tool_header(ui: &mut Ui, t: &Text, title: &str, dirty: bool, enabled: boo
     let mut back = false;
     let mut save = false;
     ui.horizontal(|ui| {
-        let (arrow, response) = ui.allocate_exact_size(Vec2::splat(18.), Sense::click());
-        crate::design::paint_chevron(ui.painter(), arrow, false, ui.visuals().text_color());
-        back = ui.button(t.recipe_tools).clicked() || response.clicked();
-        ui.weak("/");
+        back = crate::ui::mc_theme::back(ui, t, true);
         ui.heading(title);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             save = ui
-                .add_enabled(enabled, Button::new(t.lt_save).min_size(vec2(110., 30.)))
+                .add_enabled(
+                    enabled,
+                    crate::ui::mc_theme::mc_button(t.lt_save)
+                        .emerald()
+                        .min_size(vec2(110., 32.)),
+                )
                 .clicked();
             if dirty {
                 ui.colored_label(ui.visuals().warn_fg_color, t.config_unsaved);
@@ -467,19 +470,20 @@ impl ConfigEditor {
             }
         }
         if let Some(index) = self.close_confirmation {
-            let modal = Modal::new(Id::new("config_close_tab")).show(ui.ctx(), |ui| {
-                ui.label(t.config_confirm_close);
-                ui.weak(&self.tabs[index].path);
-                ui.horizontal(|ui| {
-                    if ui.button(t.config_discard).clicked() {
-                        self.close_tab(index);
-                        self.close_confirmation = None;
-                    }
-                    if ui.button(t.cancel).clicked() {
-                        self.close_confirmation = None;
-                    }
+            let modal =
+                crate::ui::mc_theme::dialog(Id::new("config_close_tab")).show(ui.ctx(), |ui| {
+                    ui.label(t.config_confirm_close);
+                    ui.weak(&self.tabs[index].path);
+                    ui.horizontal(|ui| {
+                        if ui.add(mc_button(t.config_discard).red()).clicked() {
+                            self.close_tab(index);
+                            self.close_confirmation = None;
+                        }
+                        if ui.add(mc_button(t.cancel)).clicked() {
+                            self.close_confirmation = None;
+                        }
+                    });
                 });
-            });
             if modal.should_close() {
                 self.close_confirmation = None;
             }
@@ -726,10 +730,7 @@ impl ConfigEditor {
                     }
                 });
             });
-            if ui
-                .add_enabled(!busy, Button::new(t.config_refresh))
-                .clicked()
-            {
+            if ui.add_enabled(!busy, mc_button(t.config_refresh)).clicked() {
                 self.reload = true;
                 ui.ctx().request_repaint();
             }
@@ -765,39 +766,41 @@ impl ConfigEditor {
         }
         let mut create_action = None;
         if let Some(directory) = self.create {
-            let modal = Modal::new(Id::new("create_config")).show(ui.ctx(), |ui| {
-                ui.heading(if directory {
-                    t.config_folder
-                } else {
-                    t.config_file
+            let modal =
+                crate::ui::mc_theme::dialog(Id::new("create_config")).show(ui.ctx(), |ui| {
+                    ui.heading(if directory {
+                        t.config_folder
+                    } else {
+                        t.config_file
+                    });
+                    ui.label(format!(
+                        "{} · {}",
+                        t.config_path,
+                        self.folder.as_deref().unwrap_or(".")
+                    ));
+                    ui.add(TextEdit::singleline(&mut self.name).hint_text(t.config_name));
+                    ui.horizontal(|ui| {
+                        let name = self.name.trim();
+                        if ui
+                            .add_enabled(
+                                !name.is_empty() && !name.contains(['/', '\\']),
+                                mc_button(t.config_create).emerald(),
+                            )
+                            .clicked()
+                        {
+                            create_action = Some((
+                                directory,
+                                self.folder.as_ref().map_or_else(
+                                    || name.into(),
+                                    |folder| format!("{folder}/{name}"),
+                                ),
+                            ));
+                        }
+                        if ui.add(mc_button(t.cancel)).clicked() {
+                            self.create = None;
+                        }
+                    });
                 });
-                ui.label(format!(
-                    "{} · {}",
-                    t.config_path,
-                    self.folder.as_deref().unwrap_or(".")
-                ));
-                ui.add(TextEdit::singleline(&mut self.name).hint_text(t.config_name));
-                ui.horizontal(|ui| {
-                    let name = self.name.trim();
-                    if ui
-                        .add_enabled(
-                            !name.is_empty() && !name.contains(['/', '\\']),
-                            Button::new(t.config_create),
-                        )
-                        .clicked()
-                    {
-                        create_action = Some((
-                            directory,
-                            self.folder
-                                .as_ref()
-                                .map_or_else(|| name.into(), |folder| format!("{folder}/{name}")),
-                        ));
-                    }
-                    if ui.button(t.cancel).clicked() {
-                        self.create = None;
-                    }
-                });
-            });
             if modal.should_close() || create_action.is_some() {
                 self.create = None;
             }
@@ -847,13 +850,20 @@ impl ConfigEditor {
                         return;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.browser_tab, BrowserTab::Files, t.files);
-                        ui.selectable_value(
+                        crate::ui::mc_theme::choice(
+                            ui,
+                            &mut self.browser_tab,
+                            BrowserTab::Files,
+                            t.files,
+                        );
+                        crate::ui::mc_theme::choice(
+                            ui,
                             &mut self.browser_tab,
                             BrowserTab::Registry,
                             t.registry,
                         );
-                        ui.selectable_value(
+                        crate::ui::mc_theme::choice(
+                            ui,
                             &mut self.browser_tab,
                             BrowserTab::Search,
                             t.config_content,
@@ -881,7 +891,7 @@ impl ConfigEditor {
                             query.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
                         let enabled = !busy && !self.search_query.trim().is_empty();
                         search = ui
-                            .add_enabled(enabled, Button::new(t.config_content))
+                            .add_enabled(enabled, mc_button(t.config_content))
                             .clicked()
                             || enabled && enter;
                     } else {
@@ -1051,6 +1061,30 @@ impl ConfigEditor {
         self.recipe_visible = false;
         self.recipe_registry_requested = false;
     }
+    pub fn tool_title(&self, t: &Text) -> Option<&'static str> {
+        if let Some(screen) = self.screen {
+            return Some(match screen {
+                ToolScreen::WorldRules => t.wr_title,
+                ToolScreen::StarterKit => t.sk_title,
+                ToolScreen::Trades => t.gp_villagers,
+                ToolScreen::Patchouli => t.pb_title,
+                ToolScreen::Advancements => t.adv_title,
+            });
+        }
+        [
+            (self.recipe_visible, t.recipe_builder),
+            (self.tags.open, t.tag_editor),
+            (self.loot.open, t.loot.title),
+            (self.worldgen.open, t.wg.title),
+            (self.quests.open, t.quests().title),
+            (self.stages.open, t.stages().title),
+            (self.unifier.open, t.unifier().title),
+            (self.startup.open, t.startup().title),
+            (self.viewer.open, t.viewer().title),
+        ]
+        .into_iter()
+        .find_map(|(open, title)| open.then_some(title))
+    }
     pub fn recipes_open(&self) -> bool {
         self.recipe_visible
     }
@@ -1117,7 +1151,7 @@ impl ConfigEditor {
                     }
                     let next = VersionProfile::new(candidate.version, *l, Some(*b));
                     if ui
-                        .add_enabled(version.is_some(), Button::new(t.config_save))
+                        .add_enabled(version.is_some(), mc_button(t.config_save).emerald())
                         .clicked()
                     {
                         match crate::project_profile::save(game, v, next) {
@@ -1490,6 +1524,15 @@ impl ConfigEditor {
                 self.recipe_visible = false;
                 return;
             }
+            let mut back = false;
+            ui.horizontal_wrapped(|ui| {
+                back = crate::ui::mc_theme::back(ui, t, true);
+                ui.heading(t.recipe_builder);
+            });
+            if back {
+                self.leave_recipes();
+                return;
+            }
             self.recipe_view
                 .show_header(ui, t, self.registry.index.as_ref(), &assets);
             if let Some(error) = &self.error {
@@ -1787,7 +1830,7 @@ mod tests {
                     assert_eq!(editor.screen, Some(screen));
                     frame(&mut editor, vec![]);
                     let out = frame(&mut editor, vec![]);
-                    let back = pos(&out, t.recipe_tools);
+                    let back = pos(&out, t.tool_back);
                     assert!(back.y < 60. && back.x > 230.);
                     let title = pos(&out, label);
                     assert!(title.y < 60. && title.x > back.x);
@@ -2594,7 +2637,7 @@ mod tests {
                 frame(&mut editor, vec![]);
                 let output = frame(&mut editor, vec![]);
                 assert!(crate::item_picker::item_position(&output, "create:crushing").is_some());
-                assert!(position(&output, text.recipe_back).is_some());
+                assert!(position(&output, text.recipe_back).is_some(), "{size:?}");
                 click(&mut editor, position(&output, text.recipe_classic).unwrap());
                 frame(&mut editor, vec![]);
                 let output = frame(&mut editor, vec![]);
@@ -2682,7 +2725,7 @@ mod tests {
                 let output = frame(&mut editor, vec![]);
                 assert!(position(&output, text.config_close).is_none());
                 assert!(editor.recipes_open());
-                editor.leave_recipes();
+                click(&mut editor, position(&output, text.tool_back).unwrap());
                 assert!(!editor.recipe_visible);
             }
         }

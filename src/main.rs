@@ -391,14 +391,7 @@ impl Modklin {
                     .color(ui.visuals().strong_text_color()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let add_btn = egui::Button::new(
-                    egui::RichText::new(text.home_add_pack)
-                        .size(13.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(design::ACCENT)
-                .min_size(egui::vec2(0., 32.));
+                let add_btn = crate::ui::mc_theme::mc_button(text.home_add_pack).emerald();
                 if ui.add_enabled(can_open, add_btn).clicked()
                     && let Some(path) = self.settings.dialog().pick_folder()
                 {
@@ -744,13 +737,17 @@ impl Modklin {
     fn show_shell_header(&mut self, context: &egui::Context, t: &Text) {
         use crate::ui::mc_theme::{mc_button, slate};
         use egui::*;
+        let tool = if self.page == Page::Tools {
+            self.configs.tool_title(t)
+        } else {
+            None
+        };
         let recipes = self.page == Page::Tools && self.configs.recipes_open();
         let title = match self.page {
             Page::Projects => t.projects,
             Page::Files => t.files,
             Page::Configs => t.configs,
-            Page::Tools if recipes => t.recipe_builder,
-            Page::Tools => t.recipe_tools,
+            Page::Tools => tool.unwrap_or(t.recipe_tools),
             Page::Diagnostics => t.diagnostics,
             Page::Git => t.git().title,
             Page::Settings => t.settings,
@@ -778,9 +775,9 @@ impl Modklin {
                             ui.spacing_mut().item_spacing.y = 1.;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.;
-                                if recipes {
+                                if tool.is_some() {
                                     if ui.link(RichText::new(t.recipe_tools).size(12.)).clicked() {
-                                        self.configs.leave_recipes();
+                                        crate::ui::mc_theme::request_back(context);
                                     }
                                 } else if self.page != Page::Projects
                                     && ui
@@ -792,7 +789,7 @@ impl Modklin {
                                 {
                                     self.page = Page::Projects;
                                 }
-                                if recipes || self.page != Page::Projects {
+                                if tool.is_some() || self.page != Page::Projects {
                                     let (r, _) =
                                         ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
                                     design::paint_chevron(
@@ -831,20 +828,20 @@ impl Modklin {
                                 if ui
                                     .add_enabled(
                                         free && !self.configs.recipe_view.dump_pending(),
-                                        mc_button(t.shell_dump).emerald(),
+                                        mc_button(t.shell_dump).emerald().action(),
                                     )
                                     .clicked()
                                 {
                                     self.configs.load_dump(p.source.clone());
                                 }
                             } else if ui
-                                .add_enabled(free, mc_button(t.git().refresh).emerald())
+                                .add_enabled(free, mc_button(t.git().refresh).emerald().action())
                                 .clicked()
                             {
                                 refresh = true;
                             }
                             if ui
-                                .add_enabled(free, mc_button(t.shell_check).emerald())
+                                .add_enabled(free, mc_button(t.shell_check).emerald().action())
                                 .clicked()
                             {
                                 self.page = Page::Diagnostics;

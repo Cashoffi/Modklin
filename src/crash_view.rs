@@ -389,7 +389,7 @@ impl View {
                             } else {
                                 ui.visuals().faint_bg_color
                             })
-                            .stroke(Stroke::new(1_f32, Color32::from_rgb(99, 102, 241)))
+                            .stroke(Stroke::new(1_f32, crate::design::ACCENT))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if r.issues.len() > 1 {
@@ -473,7 +473,13 @@ impl View {
                                                 if self.confirm.as_ref() == Some(path) {
                                                     ui.label(format!("{action}?"));
                                                     if ui
-                                                        .add_enabled(idle, Button::new(l.confirm))
+                                                        .add_enabled(
+                                                            idle,
+                                                            crate::ui::mc_theme::mc_button(
+                                                                l.confirm,
+                                                            )
+                                                            .red(),
+                                                        )
                                                         .clicked()
                                                     {
                                                         edit = Some(Edit {
@@ -482,7 +488,12 @@ impl View {
                                                         });
                                                         self.confirm = None
                                                     }
-                                                    if ui.button(t.cancel).clicked() {
+                                                    if ui
+                                                        .add(crate::ui::mc_theme::mc_button(
+                                                            t.cancel,
+                                                        ))
+                                                        .clicked()
+                                                    {
                                                         self.confirm = None
                                                     }
                                                 } else if ui
@@ -500,7 +511,7 @@ impl View {
                 let old = self.page;
                 ui.horizontal_wrapped(|ui| {
                     for (i, label) in l.views.iter().enumerate() {
-                        ui.selectable_value(&mut self.page, i, *label);
+                        crate::ui::mc_theme::choice(ui, &mut self.page, i, *label);
                     }
                 });
                 let mut changed = false;

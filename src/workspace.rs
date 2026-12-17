@@ -11,9 +11,9 @@ use crate::project::{Project, ProjectFile};
 pub(crate) fn diagnostic_tabs(ui: &mut egui::Ui, text: &Text, tab: &mut usize) {
     let l = text.logs();
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(tab, 0, l.checks);
-        ui.selectable_value(tab, 1, l.tab);
-        ui.selectable_value(tab, 2, text.launch().tab);
+        crate::ui::mc_theme::choice(ui, tab, 0, l.checks);
+        crate::ui::mc_theme::choice(ui, tab, 1, l.tab);
+        crate::ui::mc_theme::choice(ui, tab, 2, text.launch().tab);
     });
 }
 
@@ -352,7 +352,7 @@ impl Workspace {
                     .size()
                     .x
                     .ceil()
-                    + 18.
+                    + 2. * crate::ui::mc_theme::BUTTON_PADDING.x
             });
             let segment_width = widths.iter().sum::<f32>() + 8.;
             let search_width =
@@ -390,28 +390,11 @@ impl Workspace {
                     .inner_margin(3)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 0.;
-                        ui.spacing_mut().interact_size.y = 24.;
-                        ui.spacing_mut().button_padding.y = 1.;
-                        for ((filter, label), width) in tabs.into_iter().zip(widths) {
-                            let active = self.filter == filter;
-                            let v = ui.visuals();
-                            let color = if active {
-                                v.strong_text_color()
-                            } else {
-                                v.weak_text_color()
-                            };
-                            let fill = if active {
-                                v.faint_bg_color
-                            } else {
-                                Color32::TRANSPARENT
-                            };
+                        for (filter, label) in tabs {
                             if ui
-                                .add_sized(
-                                    [width, 24.],
-                                    Button::new(RichText::new(label).color(color))
-                                        .fill(fill)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(6),
+                                .add(
+                                    crate::ui::mc_theme::mc_button(label)
+                                        .selected(self.filter == filter),
                                 )
                                 .clicked()
                             {

@@ -1,6 +1,7 @@
 use super::{
     Availability, ItemPickerWidget, ProjectFile, RecipeView, Registry, Source, VersionProfile,
 };
+use crate::ui::mc_theme::mc_button;
 use crate::{
     design,
     dump_registries::{self, Registries},
@@ -23,7 +24,7 @@ mod forms;
 mod ui_assets;
 use FtbQuestsProfile as Profile;
 const CARD: Color32 = Color32::from_rgb(27, 30, 38);
-const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+const ACCENT: Color32 = crate::design::ACCENT;
 const LINE: Color32 = Color32::from_rgb(57, 62, 79);
 const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
 fn card() -> Frame {
@@ -34,7 +35,7 @@ fn card() -> Frame {
         .inner_margin(9)
 }
 fn add(ui: &mut Ui, label: &str) -> bool {
-    ui.button(format!("+ {label}")).clicked()
+    ui.add(mc_button(&format!("+ {label}")).emerald()).clicked()
 }
 fn field(ui: &mut Ui, label: &str, s: &mut String) -> bool {
     ui.weak(label);
@@ -386,11 +387,11 @@ fn group_choices(
         .collect()
 }
 fn order_menu(ui: &mut Ui, l: &L, i: usize, len: usize) -> Option<usize> {
-    if ui.add_enabled(i > 0, Button::new(l.up)).clicked() {
+    if ui.add_enabled(i > 0, mc_button(l.up)).clicked() {
         ui.close();
         return Some(i - 1);
     }
-    if ui.add_enabled(i + 1 < len, Button::new(l.down)).clicked() {
+    if ui.add_enabled(i + 1 < len, mc_button(l.down)).clicked() {
         ui.close();
         return Some(i + 1);
     }
@@ -544,11 +545,8 @@ impl QuestView {
         if self.saved && ui.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty()) {
             self.saved = false
         }
-        ui.visuals_mut().selection.bg_fill = ACCENT;
         ui.horizontal_wrapped(|ui| {
-            close = ui
-                .add_enabled(!waiting, Button::new(t.recipe_tools))
-                .clicked();
+            close = crate::ui::mc_theme::back(ui, t, !waiting);
             ui.heading(l.title);
             if waiting {
                 ui.spinner();
@@ -564,7 +562,11 @@ impl QuestView {
                 let status = self.error.split(" · ").next().unwrap_or_default();
                 ui.colored_label(ui.visuals().error_fg_color, status)
                     .on_hover_text(&self.error);
-                if ui.button(l.copy_error).on_hover_text(&self.error).clicked() {
+                if ui
+                    .add(mc_button(l.copy_error))
+                    .on_hover_text(&self.error)
+                    .clicked()
+                {
                     ui.ctx().copy_text(self.error.clone())
                 }
             }
@@ -573,7 +575,7 @@ impl QuestView {
             ui.disable()
         }
         let Some(doc) = self.doc.as_mut() else {
-            if !waiting && ui.button(l.retry).clicked() {
+            if !waiting && ui.add(mc_button(l.retry)).clicked() {
                 self.start(ui.ctx(), assets.game.clone(), view.profile, self.profile)
             }
             return close;
@@ -661,11 +663,11 @@ impl QuestView {
             if !e.tables && doc.chapters.contains_key(&e.chapter) {
                 e.tools(ui, doc, &mut res);
                 if e.assets.loaded() {
-                    ui.selectable_value(&mut e.assets.enabled, true, l.ftb_theme);
-                    ui.selectable_value(&mut e.assets.enabled, false, l.modklin_theme);
+                    crate::ui::mc_theme::choice(ui, &mut e.assets.enabled, true, l.ftb_theme);
+                    crate::ui::mc_theme::choice(ui, &mut e.assets.enabled, false, l.modklin_theme);
                 }
             }
-            if ui.selectable_label(e.picker, l.picker).clicked() {
+            if ui.add(mc_button(l.picker).selected(e.picker)).clicked() {
                 e.picker = !e.picker
             }
             let actions = if self.profile == 0 { 370. } else { 440. };
@@ -677,27 +679,24 @@ impl QuestView {
             ui.menu_button(profiles[self.profile], |ui| {
                 ui.weak(l.profile);
                 for (i, p) in profiles.iter().enumerate() {
-                    if ui.selectable_label(i == self.profile, *p).clicked() {
+                    if ui.add(mc_button(*p).selected(i == self.profile)).clicked() {
                         e.edit(Dialog::Reload(i));
                         ui.close()
                     }
                 }
             });
             if ui
-                .button(format!(
+                .add(mc_button(&format!(
                     "{} ({})",
                     l.check,
                     doc.validate().len() + e.assets.missing.len()
-                ))
+                )))
                 .clicked()
             {
                 e.edit(Dialog::Issues)
             }
             save = ui
-                .add_enabled(
-                    mode.writable && !mode.busy,
-                    Button::new(RichText::new(l.save).strong().color(Color32::WHITE)).fill(ACCENT),
-                )
+                .add_enabled(mode.writable && !mode.busy, mc_button(l.save).emerald())
                 .clicked();
         });
         ui.add_space(5.);
@@ -746,11 +745,7 @@ impl QuestView {
                     l.create
                 };
                 if ui
-                    .add(
-                        Button::new(RichText::new(label).color(Color32::WHITE))
-                            .fill(ACCENT)
-                            .min_size(vec2(0., 30.)),
-                    )
+                    .add(mc_button(label).emerald().min_size(vec2(0., 30.)))
                     .clicked()
                 {
                     e.add_chapter(doc, l);
@@ -762,7 +757,7 @@ impl QuestView {
             let mut c = child(ui, "quest_picker", r);
             c.horizontal(|ui| {
                 ui.heading(l.picker);
-                if ui.button(l.close).clicked() {
+                if ui.add(mc_button(l.close)).clicked() {
                     e.picker = false
                 }
             });
@@ -866,16 +861,10 @@ impl Editor {
     fn list(&mut self, ui: &mut Ui, doc: &mut FtbQuests, res: &mut Resources) {
         let l = res.l;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_value(&mut self.tables, false, l.chapters)
-                .clicked()
-            {
+            if crate::ui::mc_theme::choice(ui, &mut self.tables, false, l.chapters).clicked() {
                 self.edit(Dialog::None)
             }
-            if ui
-                .selectable_value(&mut self.tables, true, l.tables)
-                .clicked()
-            {
+            if crate::ui::mc_theme::choice(ui, &mut self.tables, true, l.tables).clicked() {
                 self.edit(Dialog::None)
             }
         });
@@ -897,7 +886,14 @@ impl Editor {
             ScrollArea::vertical().show(ui, |ui| {
                 for (key, t) in &doc.reward_tables {
                     let text = label(&doc.lang, &self.locale, "reward_table", &t.id, &t.title);
-                    if ui.selectable_label(self.table == *key, text).clicked() {
+                    if ui
+                        .add(
+                            mc_button(&text)
+                                .selected(self.table == *key)
+                                .fit(ui.available_width()),
+                        )
+                        .clicked()
+                    {
                         self.table = key.clone();
                         self.target = None
                     }
@@ -986,11 +982,9 @@ impl Editor {
                                 let header = ui
                                     .add_sized(
                                         [w, 24.],
-                                        Button::selectable(
-                                            self.active_group.as_ref() == Some(group),
-                                            RichText::new(name).strong(),
-                                        )
-                                        .truncate(),
+                                        mc_button(name)
+                                            .selected(self.active_group.as_ref() == Some(group))
+                                            .fit(w),
                                     )
                                     .on_hover_text(name);
                                 ui.weak(keys.len().to_string());
@@ -1006,16 +1000,16 @@ impl Editor {
                                     }
                                 }
                                 header.context_menu(|ui| {
-                                    if ui.button(l.add_in_group).clicked() {
+                                    if ui.add(mc_button(l.add_in_group).emerald()).clicked() {
                                         create = true;
                                         ui.close()
                                     }
-                                    if ui.button(l.rename_group).clicked() {
+                                    if ui.add(mc_button(l.rename_group)).clicked() {
                                         rename = true;
                                         ui.close()
                                     }
                                     swap = order_menu(ui, l, i - 1, choices.len() - 1);
-                                    if ui.button(l.delete_chapter_group).clicked() {
+                                    if ui.add(mc_button(l.delete_chapter_group).red()).clicked() {
                                         remove = true;
                                         ui.close()
                                     }
@@ -1072,7 +1066,9 @@ impl Editor {
                                 let row = ui
                                     .add_sized(
                                         [ui.available_width(), 24.],
-                                        Button::selectable(self.chapter == *key, &name).truncate(),
+                                        mc_button(&name)
+                                            .selected(self.chapter == *key)
+                                            .fit(ui.available_width()),
                                     )
                                     .union(icon)
                                     .on_hover_text(&name);
@@ -1085,7 +1081,7 @@ impl Editor {
                                     self.edit(Dialog::None)
                                 }
                                 row.context_menu(|ui| {
-                                    if ui.button(l.settings).clicked() {
+                                    if ui.add(mc_button(l.settings)).clicked() {
                                         self.edit(Dialog::Chapter);
                                         ui.close()
                                     }
@@ -1098,7 +1094,7 @@ impl Editor {
                                         }
                                     });
                                     swap = order_menu(ui, l, n, keys.len());
-                                    if ui.button(l.delete_chapter).clicked() {
+                                    if ui.add(mc_button(l.delete_chapter).red()).clicked() {
                                         self.edit(Dialog::Delete);
                                         ui.close()
                                     }
@@ -1128,13 +1124,13 @@ impl Editor {
             self.new_quest(doc, res, pos)
         }
         if ui
-            .add_enabled(res.writable, Button::new(format!("+ {}", l.image)))
+            .add_enabled(res.writable, mc_button(&format!("+ {}", l.image)).emerald())
             .clicked()
         {
             self.png = Some(Target::Insert(pos))
         }
         if ui
-            .selectable_label(self.camera.linking, l.connect)
+            .add(mc_button(l.connect).selected(self.camera.linking))
             .clicked()
         {
             self.camera.linking = !self.camera.linking;
@@ -1157,7 +1153,7 @@ impl Editor {
                 }
             },
         );
-        if ui.button(l.center).clicked() {
+        if ui.add(mc_button(l.center)).clicked() {
             self.camera.pan = Vec2::ZERO;
             self.camera.zoom = 1.;
         }

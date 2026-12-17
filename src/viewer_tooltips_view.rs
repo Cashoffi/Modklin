@@ -1,4 +1,5 @@
 use super::{ItemPickerWidget, ProjectFile, RecipeView, Registry, Source};
+use crate::ui::mc_theme::mc_button;
 use crate::{
     locale::{Text, ViewerText as L},
     viewer_tooltips::*,
@@ -9,7 +10,7 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 const CARD: Color32 = Color32::from_rgb(27, 30, 38);
-const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+const ACCENT: Color32 = crate::design::ACCENT;
 type Loaded = Result<(Document, Catalog), String>;
 #[derive(Default)]
 pub struct ViewerView {
@@ -83,9 +84,8 @@ impl ViewerView {
         if dirty {
             self.done = false
         }
-        ui.visuals_mut().selection.bg_fill = ACCENT;
         ui.horizontal_wrapped(|ui| {
-            back = ui.button(t.recipe_tools).clicked();
+            back = crate::ui::mc_theme::back(ui, t, true);
             ui.heading(l.title);
             if dirty {
                 ui.colored_label(Color32::GOLD, t.config_unsaved);
@@ -146,13 +146,10 @@ impl ViewerView {
         let result = self.doc.generate(view.profile, &self.catalog);
         ui.horizontal_wrapped(|ui| {
             for (i, label) in l.tabs.iter().enumerate() {
-                ui.selectable_value(&mut self.tab, i, *label);
+                crate::ui::mc_theme::choice(ui, &mut self.tab, i, *label);
             }
             if ui
-                .add_enabled(
-                    writable && result.is_ok(),
-                    Button::new(common.save).fill(ACCENT),
-                )
+                .add_enabled(writable && result.is_ok(), mc_button(common.save).emerald())
                 .clicked()
             {
                 match self
@@ -195,7 +192,8 @@ impl ViewerView {
         ui.separator();
         if self.tab == 3 {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(
+                crate::ui::mc_theme::choice(
+                    ui,
                     &mut self.tips,
                     false,
                     if view.profile.ct() {
@@ -204,7 +202,8 @@ impl ViewerView {
                         "modklin-viewer.js"
                     },
                 );
-                ui.selectable_value(
+                crate::ui::mc_theme::choice(
+                    ui,
                     &mut self.tips,
                     true,
                     if view.profile.ct() {
@@ -239,7 +238,7 @@ impl ViewerView {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(248.);
-                    if ui.button(l.add).clicked() {
+                    if ui.add(mc_button(l.add).emerald()).clicked() {
                         *selected = match tab {
                             0 => {
                                 doc.hide.push(HideEntryRule {
@@ -389,7 +388,7 @@ impl ViewerView {
                                                     })
                                                     .inner
                                                 });
-                                                if ui.button(l.index).clicked() {
+                                                if ui.add(mc_button(l.index)).clicked() {
                                                     r.remove_lines.push(1)
                                                 }
                                             }
@@ -409,7 +408,7 @@ impl ViewerView {
 fn choose<T: Copy + PartialEq>(ui: &mut Ui, v: &mut T, values: &[T], labels: &[&str]) {
     ui.horizontal_wrapped(|ui| {
         for (x, label) in values.iter().zip(labels) {
-            ui.selectable_value(v, *x, *label);
+            crate::ui::mc_theme::choice(ui, v, *x, *label);
         }
     });
 }
@@ -425,9 +424,7 @@ fn list<T>(
         let (enabled, title) = row(r);
         ui.horizontal(|ui| {
             ui.checkbox(enabled, "");
-            let response = ui
-                .add_sized([22., 22.], Button::new(""))
-                .on_hover_text(l.del);
+            let response = ui.add(mc_button("").red().fit(32.)).on_hover_text(l.del);
             crate::design::paint_trash(
                 ui.painter(),
                 response.rect.shrink(3.),
@@ -437,7 +434,11 @@ fn list<T>(
                 del = Some(i)
             }
             if ui
-                .add(Button::selectable(*selected == i, format!("{}. {title}", i + 1)).truncate())
+                .add(
+                    mc_button(&format!("{}. {title}", i + 1))
+                        .selected(*selected == i)
+                        .fit(ui.available_width()),
+                )
                 .on_hover_text(title)
                 .clicked()
             {
@@ -544,8 +545,8 @@ impl Picker<'_> {
         }
         if kind == Kind::Item {
             ui.horizontal(|ui| {
-                ui.selectable_value(self.tag_mode, false, l.kinds[0]);
-                ui.selectable_value(self.tag_mode, true, l.modes[1]);
+                crate::ui::mc_theme::choice(ui, self.tag_mode, false, l.kinds[0]);
+                crate::ui::mc_theme::choice(ui, self.tag_mode, true, l.modes[1]);
             });
         }
         if let Some(id) = self.show(ui, l, kind, kind == Kind::Item && *self.tag_mode)
@@ -593,12 +594,12 @@ fn lines(ui: &mut Ui, lang: &crate::pack_lang::Settings, l: &L, rows: &mut Vec<T
     if let Some(i) = del {
         rows.remove(i);
     }
-    if ui.button(l.line).clicked() {
+    if ui.add(mc_button(l.line)).clicked() {
         rows.push(TooltipLine::default())
     }
     ui.weak(l.preview);
     Frame::new()
-        .fill(Color32::from_rgb(16, 0, 16))
+        .fill(crate::design::BG_DEEP)
         .stroke(Stroke::new(1_f32, ACCENT))
         .inner_margin(10)
         .show(ui, |ui| {

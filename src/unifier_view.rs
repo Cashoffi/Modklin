@@ -1,4 +1,5 @@
 use super::{RecipeView, Source};
+use crate::ui::mc_theme::mc_button;
 use crate::{
     locale::{Text, UnifierText},
     unifier::*,
@@ -84,9 +85,8 @@ impl UnifierView {
         let mut back = false;
         let mut reload = false;
         let dirty = self.scan.as_ref().is_some_and(|s| s.config != self.saved);
-        ui.visuals_mut().selection.bg_fill = Color32::from_rgb(99, 102, 241);
         ui.horizontal_wrapped(|ui| {
-            back = ui.button(t.recipe_tools).clicked();
+            back = crate::ui::mc_theme::back(ui, t, true);
             ui.heading(l.title);
             if dirty {
                 ui.colored_label(Color32::GOLD, t.config_unsaved);
@@ -96,10 +96,10 @@ impl UnifierView {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.preview, false, common.editor);
-            ui.selectable_value(&mut self.preview, true, common.preview);
+            crate::ui::mc_theme::choice(ui, &mut self.preview, false, common.editor);
+            crate::ui::mc_theme::choice(ui, &mut self.preview, true, common.preview);
             if ui
-                .add_enabled(self.loading.is_none(), Button::new(l.rescan))
+                .add_enabled(self.loading.is_none(), mc_button(l.rescan))
                 .clicked()
             {
                 self.confirm = dirty;
@@ -109,7 +109,7 @@ impl UnifierView {
                 let active =
                     !scan.config.groups.is_empty() && scan.config.groups.iter().all(|g| g.enabled);
                 if ui
-                    .button(if active { l.disable } else { l.enable })
+                    .add(mc_button(if active { l.disable } else { l.enable }).selected(active))
                     .clicked()
                 {
                     for g in &mut scan.config.groups {
@@ -119,7 +119,7 @@ impl UnifierView {
                 if ui
                     .add_enabled(
                         writable && self.loading.is_none() && scan.profile == view.profile,
-                        Button::new(common.save).fill(Color32::from_rgb(99, 102, 241)),
+                        mc_button(common.save).emerald(),
                     )
                     .clicked()
                 {
@@ -137,8 +137,8 @@ impl UnifierView {
         });
         if self.confirm {
             ui.horizontal_wrapped(|ui| {
-                reload = ui.button(l.discard).clicked();
-                if ui.button(l.cancel).clicked() {
+                reload = ui.add(mc_button(l.discard).red()).clicked();
+                if ui.add(mc_button(l.cancel)).clicked() {
                     self.confirm = false
                 }
             });
@@ -188,8 +188,8 @@ impl UnifierView {
                     ui.monospace("unify.zs");
                     return;
                 }
-                ui.selectable_value(&mut self.client, false, "server_scripts");
-                ui.selectable_value(&mut self.client, true, "client_scripts");
+                crate::ui::mc_theme::choice(ui, &mut self.client, false, "server_scripts");
+                crate::ui::mc_theme::choice(ui, &mut self.client, true, "client_scripts");
             });
             let scripts = scan.generate();
             let js = if self.client {
@@ -232,12 +232,12 @@ impl UnifierView {
                         .selected_text(l.categories[self.category])
                         .show_ui(ui, |ui| {
                             for (i, label) in l.categories.iter().enumerate() {
-                                ui.selectable_value(&mut self.category, i, *label);
+                                crate::ui::mc_theme::choice(ui, &mut self.category, i, *label);
                             }
                         });
                     ui.separator();
                     ui.strong(l.priority);
-                    if ui.button(l.apply).clicked() {
+                    if ui.add(mc_button(l.apply).emerald()).clicked() {
                         scan.apply()
                     }
                     priority(ui, &mut scan.config.mod_priority, &l);

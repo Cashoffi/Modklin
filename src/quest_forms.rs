@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::mc_theme::mc_button;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Tile {
@@ -334,6 +335,7 @@ impl Editor {
         let h = (area.height() - 82.).min(760.);
         let start = pos2(area.center().x - w * 0.5 - 8., area.top() + 8.);
         Window::new(caption)
+            .frame(crate::ui::mc_theme::dialog_frame())
             .enabled(ui.is_enabled())
             .id(Id::new("ftb_dialog"))
             .open(&mut open)
@@ -449,16 +451,16 @@ impl Editor {
                             }
                         }
                         Dialog::Reload(i) => {
-                            if ui.button(l.reload).clicked() {
+                            if ui.add(mc_button(l.reload)).clicked() {
                                 reset = Some(*i);
                                 done = true
                             }
-                            if ui.button(l.cancel).clicked() {
+                            if ui.add(mc_button(l.cancel)).clicked() {
                                 done = true
                             }
                         }
                         Dialog::Delete => {
-                            if ui.button(l.confirm).clicked() {
+                            if ui.add(mc_button(l.confirm).red()).clicked() {
                                 doc.chapters.remove(&self.chapter);
                                 doc.reindex();
                                 self.chapter =
@@ -466,7 +468,7 @@ impl Editor {
                                 self.camera = Default::default();
                                 done = true
                             }
-                            if ui.button(l.cancel).clicked() {
+                            if ui.add(mc_button(l.cancel)).clicked() {
                                 done = true
                             }
                         }
@@ -489,7 +491,7 @@ impl Editor {
             }
             {
                 for (key, label) in [("ru_ru", "RU"), ("en_us", "EN")] {
-                    ui.selectable_value(&mut self.locale, key.into(), label);
+                    crate::ui::mc_theme::choice(ui, &mut self.locale, key.into(), label);
                 }
             }
             ui.weak(&self.locale);
@@ -557,7 +559,7 @@ impl Editor {
             );
             self.icon(res, ui.painter(), r.shrink(5.), q.icon.as_ref());
             Popup::menu(&icon.on_hover_text(l.icon)).show(|ui| {
-                if ui.button(l.item).clicked() {
+                if ui.add(mc_button(l.item)).clicked() {
                     self.picker = true;
                     self.target = Some(Target::Icon(q.id.clone()));
                     ui.close()
@@ -603,12 +605,15 @@ impl Editor {
                     },
                 );
                 close = response.on_hover_text(l.close).clicked();
-                if ui.selectable_label(self.properties, l.properties).clicked() {
+                if ui
+                    .add(mc_button(l.properties).selected(self.properties))
+                    .clicked()
+                {
                     self.properties = !self.properties
                 }
                 {
-                    ui.selectable_value(&mut self.locale, "en_us".into(), "EN");
-                    ui.selectable_value(&mut self.locale, "ru_ru".into(), "RU");
+                    crate::ui::mc_theme::choice(ui, &mut self.locale, "en_us".into(), "EN");
+                    crate::ui::mc_theme::choice(ui, &mut self.locale, "ru_ru".into(), "RU");
                 }
             });
         });
@@ -621,7 +626,7 @@ impl Editor {
                 ui.heading(l.props);
                 ui.horizontal(|ui| {
                     ui.monospace(&q.id);
-                    if ui.button(l.copy_id).clicked() {
+                    if ui.add(mc_button(l.copy_id)).clicked() {
                         ui.ctx().copy_text(q.id.clone())
                     }
                 });
@@ -636,7 +641,7 @@ impl Editor {
                 q.dependencies.retain_mut(|id| {
                     ui.horizontal_wrapped(|ui| {
                         quest_combo(ui, res, id, &q.id);
-                        !ui.button(l.remove).clicked()
+                        !ui.add(mc_button(l.remove).red()).clicked()
                     })
                     .inner
                         && !id.is_empty()
@@ -924,10 +929,7 @@ impl Editor {
     ) {
         let l = res.l;
         self.thumbnail(ui, &im.image);
-        if ui
-            .add_enabled(res.writable, Button::new(l.replace))
-            .clicked()
-        {
+        if ui.add_enabled(res.writable, mc_button(l.replace)).clicked() {
             self.png = Some(Target::Picture(im.id.clone()))
         }
         title(ui, l.name, "image", &im.id, lang, &self.locale);
@@ -1352,8 +1354,8 @@ impl Editor {
                 let mut raw = ui.data(|d| d.get_temp::<bool>(raw_id).unwrap_or(false));
                 if let Some((mut cmd, suffix)) = StageCommand::parse(&r.command) {
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut raw, false, labels.preset);
-                        ui.selectable_value(&mut raw, true, labels.raw);
+                        crate::ui::mc_theme::choice(ui, &mut raw, false, labels.preset);
+                        crate::ui::mc_theme::choice(ui, &mut raw, true, labels.raw);
                     });
                     ui.data_mut(|d| d.insert_temp(raw_id, raw));
                     if !raw {
@@ -1366,8 +1368,8 @@ impl Editor {
                             cmd.stage = draft
                         }
                         ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut cmd.remove, false, labels.grant);
-                            ui.selectable_value(&mut cmd.remove, true, labels.revoke);
+                            crate::ui::mc_theme::choice(ui, &mut cmd.remove, false, labels.grant);
+                            crate::ui::mc_theme::choice(ui, &mut cmd.remove, true, labels.revoke);
                             ui.checkbox(&mut cmd.silent, labels.quiet);
                         });
                         super::super::astages_view::stage_selector(
@@ -1424,7 +1426,7 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4., 3.);
             for (i, name) in [(1, l.preview), (0, l.editor), (2, l.both)] {
-                ui.selectable_value(&mut self.preview, i, name);
+                crate::ui::mc_theme::choice(ui, &mut self.preview, i, name);
             }
             if self.preview != 1 {
                 for s in [
@@ -1441,7 +1443,7 @@ impl Editor {
                     }
                 }
                 if ui
-                    .add_enabled(res.writable, Button::new(format!("+ {}", l.embed)))
+                    .add_enabled(res.writable, mc_button(&format!("+ {}", l.embed)).emerald())
                     .clicked()
                 {
                     self.png = Some(Target::Description(q.id.clone(), self.locale.clone()))

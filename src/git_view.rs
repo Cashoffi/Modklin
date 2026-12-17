@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     github::Invitation,
     locale::{GitText, Language, Text},
@@ -96,11 +97,11 @@ impl History {
                         }
                     }
                 });
-            if self.offset > 0 && ui.button(l.previous).clicked() {
+            if self.offset > 0 && ui.add(mc_button(l.previous)).clicked() {
                 self.offset -= 50;
                 page = true;
             }
-            if self.rows.len() > 50 && ui.button(l.next).clicked() {
+            if self.rows.len() > 50 && ui.add(mc_button(l.next)).clicked() {
                 self.offset += 50;
                 page = true;
             }
@@ -225,7 +226,7 @@ impl Picker {
                     if ui
                         .add_enabled(
                             !self.name.trim().is_empty(),
-                            egui::Button::new(l.create_branch),
+                            mc_button(l.create_branch).emerald(),
                         )
                         .clicked()
                     {
@@ -425,7 +426,7 @@ impl GitView {
         let free = self.job.is_none() && self.confirm.is_none();
         ui.horizontal_wrapped(|ui| {
             ui.heading(egui::RichText::new(l.title).size(27.));
-            if ui.add_enabled(free, egui::Button::new(l.refresh)).clicked() {
+            if ui.add_enabled(free, mc_button(l.refresh)).clicked() {
                 next = Some(Action::Status);
             }
             if self.job.is_some() {
@@ -463,7 +464,7 @@ impl GitView {
                     if settings.ignore {
                         ui.weak(l.ignore);
                     }
-                    if ui.button(l.init).clicked() {
+                    if ui.add(mc_button(l.init).emerald()).clicked() {
                         next = Some(Action::Init)
                     }
                     return;
@@ -473,19 +474,19 @@ impl GitView {
                     ui.separator();
                     ui.label(state.origin.as_deref().unwrap_or(l.none));
                     if ui
-                        .add_enabled(state.origin.is_some(), egui::Button::new(l.fetch))
+                        .add_enabled(state.origin.is_some(), mc_button(l.fetch))
                         .clicked()
                     {
                         next = Some(Action::Fetch);
                     }
                     if ui
-                        .add_enabled(state.origin.is_some(), egui::Button::new(l.push))
+                        .add_enabled(state.origin.is_some(), mc_button(l.push))
                         .clicked()
                     {
                         next = Some(Action::Push);
                     }
                     if ui
-                        .add_enabled(state.origin.is_some(), egui::Button::new(l.pull))
+                        .add_enabled(state.origin.is_some(), mc_button(l.pull))
                         .clicked()
                     {
                         next = Some(Action::Pull);
@@ -509,7 +510,7 @@ impl GitView {
                             .strip_prefix('@')
                             .unwrap_or(self.login.trim());
                         if ui
-                            .add_enabled(!login.is_empty(), egui::Button::new(l.invite))
+                            .add_enabled(!login.is_empty(), mc_button(l.invite))
                             .clicked()
                         {
                             if valid_login(login) {
@@ -518,7 +519,7 @@ impl GitView {
                                 self.error = Some(Error::InvalidLogin);
                             }
                         }
-                        if ui.button(l.copy_url).clicked() {
+                        if ui.add(mc_button(l.copy_url)).clicked() {
                             ui.ctx().copy_text(format!("https://github.com/{repo}.git"));
                         }
                     });
@@ -539,14 +540,17 @@ impl GitView {
                                 .desired_width(200.),
                         );
                         if ui
-                            .add_enabled(!self.name.trim().is_empty(), egui::Button::new(l.create))
+                            .add_enabled(
+                                !self.name.trim().is_empty(),
+                                mc_button(l.create).emerald(),
+                            )
                             .clicked()
                         {
                             self.confirm = Some(Action::Create(self.name.trim().to_owned()));
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button(l.list).clicked() {
+                        if ui.add(mc_button(l.list)).clicked() {
                             next = Some(Action::List);
                         }
                         if let Some(repos) = &self.repos {
@@ -564,7 +568,7 @@ impl GitView {
                                             );
                                         }
                                     });
-                                if ui.button(l.bind).clicked() {
+                                if ui.add(mc_button(l.bind)).clicked() {
                                     self.confirm = Some(Action::Bind(self.selected.clone()));
                                 }
                             }
@@ -573,12 +577,13 @@ impl GitView {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.selectable_value(
+                    crate::ui::mc_theme::choice(
+                        ui,
                         &mut self.show_history,
                         false,
                         format!("{} ({})", l.changes, state.changes.len()),
                     );
-                    ui.selectable_value(&mut self.show_history, true, l.history);
+                    crate::ui::mc_theme::choice(ui, &mut self.show_history, true, l.history);
                 });
                 if self.show_history {
                     return;
@@ -589,11 +594,11 @@ impl GitView {
                         .desired_width(ui.available_width()),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(l.commit).clicked() {
+                    if ui.add(mc_button(l.commit).emerald()).clicked() {
                         next = Some(Action::Commit(self.message.clone()));
                     }
                     if ui
-                        .add_enabled(!state.changes.is_empty(), egui::Button::new(l.revert))
+                        .add_enabled(!state.changes.is_empty(), mc_button(l.revert).red())
                         .clicked()
                     {
                         self.confirm = Some(Action::Revert);
@@ -620,12 +625,12 @@ impl GitView {
                     }
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!blocked, egui::Button::new(l.confirm))
+                            .add_enabled(!blocked, mc_button(l.confirm).emerald())
                             .clicked()
                         {
                             next = self.confirm.take();
                         }
-                        if ui.button(t.cancel).clicked() {
+                        if ui.add(mc_button(t.cancel)).clicked() {
                             self.confirm = None;
                         }
                     });

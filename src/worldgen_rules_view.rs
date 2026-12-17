@@ -1,4 +1,5 @@
 use super::{Availability, ItemPickerWidget, ProjectFile, RecipeView, Registry, Source};
+use crate::ui::mc_theme::mc_button;
 use crate::{
     design,
     dump_registries::Registries,
@@ -23,7 +24,7 @@ use std::{
     },
 };
 
-const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+const ACCENT: Color32 = crate::design::ACCENT;
 const AMBER: Color32 = Color32::from_rgb(255, 205, 112);
 const OVER: &str = "minecraft:is_overworld";
 fn card() -> Frame {
@@ -33,10 +34,8 @@ fn card() -> Frame {
         .corner_radius(8)
         .inner_margin(9)
 }
-fn primary(label: &str) -> Button<'_> {
-    Button::new(RichText::new(label).color(Color32::WHITE))
-        .fill(ACCENT)
-        .min_size(vec2(0., 28.))
+fn primary(label: &str) -> crate::ui::mc_theme::McButton<'_> {
+    mc_button(label).emerald()
 }
 fn clear(ui: &mut Ui) -> bool {
     design::small_icon_button(ui, true, design::paint_clear).clicked()
@@ -185,7 +184,7 @@ impl WorldgenView {
         let mut close = false;
         let busy = self.loading.is_some() || self.saving.is_some();
         ui.horizontal(|ui| {
-            close = ui.button(t.recipe_tools).clicked();
+            close = crate::ui::mc_theme::back(ui, t, true);
             ui.heading(l.title);
             if busy {
                 ui.spinner();
@@ -209,17 +208,16 @@ impl WorldgenView {
         if busy {
             ui.disable()
         }
-        ui.visuals_mut().selection.bg_fill = ACCENT;
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.ores, false, l.mobs);
-            ui.selectable_value(&mut self.ores, true, l.ores);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            crate::ui::mc_theme::choice(ui, &mut self.ores, false, l.mobs);
+            crate::ui::mc_theme::choice(ui, &mut self.ores, true, l.ores);
+            ui.horizontal_wrapped(|ui| {
                 for (v, s) in [
                     (Backend::ForgeDatapack, l.backend_forge),
                     (Backend::NeoForgeDatapack, l.backend_neo),
                     (Backend::Auto, t.loot.auto),
                 ] {
-                    ui.selectable_value(&mut self.backend, v, s);
+                    crate::ui::mc_theme::choice(ui, &mut self.backend, v, s);
                 }
             });
         });
@@ -443,7 +441,12 @@ impl WorldgenView {
             .any(|w| matches!(w, Warning::InvalidRule(_) | Warning::UnsupportedProfile));
         ui.separator();
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut self.expanded, l.preview);
+            if ui
+                .add(mc_button(l.preview).selected(self.expanded))
+                .clicked()
+            {
+                self.expanded = !self.expanded;
+            }
             ui.weak(pack::output_root(&self.catalog));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
@@ -484,7 +487,7 @@ impl WorldgenView {
                     }
                 });
             if ui
-                .add_enabled(!self.file.is_empty(), Button::new(l.copy))
+                .add_enabled(!self.file.is_empty(), mc_button(l.copy))
                 .clicked()
             {
                 ui.ctx().copy_text(plan.files[&self.file].clone())
@@ -582,9 +585,14 @@ fn filters(ui: &mut Ui, t: &Text, b: &mut Browser, hint: &str, labels: &[&str], 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.;
         for (i, s) in labels.iter().enumerate() {
-            ui.selectable_value(&mut b.filter, i, *s);
+            crate::ui::mc_theme::choice(ui, &mut b.filter, i, *s);
         }
-        ui.selectable_value(&mut b.filter, labels.len(), format!("{} ({n})", t.wg.edits));
+        crate::ui::mc_theme::choice(
+            ui,
+            &mut b.filter,
+            labels.len(),
+            format!("{} ({n})", t.wg.edits),
+        );
     });
 }
 fn manual_id(ui: &mut Ui, l: &Labels, b: &mut Browser, hint: &str) {
@@ -682,7 +690,10 @@ fn mob_list(
             .unwrap_or_default()
             .trim_start_matches('#');
         if ui
-            .add_enabled(crate::recipes::valid_id(tag), Button::new(l.tag_add))
+            .add_enabled(
+                crate::recipes::valid_id(tag),
+                mc_button(l.tag_add).emerald(),
+            )
             .clicked()
         {
             b.selected = format!("#{tag}");
@@ -866,7 +877,7 @@ fn mob_form(
     ui.heading(translated.unwrap_or(name));
     ui.horizontal_wrapped(|ui| {
         ui.weak(selected);
-        if ui.button(l.reset).clicked() {
+        if ui.add(mc_button(l.reset)).clicked() {
             rules.retain_mut(|r| {
                 if let M::RemoveSpawn {
                     entity_ids,
@@ -890,7 +901,7 @@ fn mob_form(
                     max_count: 4,
                 })
             }
-            if ui.button(l.replace).clicked() {
+            if ui.add(mc_button(l.replace)).clicked() {
                 add = Some(M::ReplaceSpawn {
                     entity_id: selected.into(),
                     weight: 10,
@@ -899,7 +910,7 @@ fn mob_form(
                 })
             }
         }
-        if ui.button(l.remove).clicked() {
+        if ui.add(mc_button(l.remove).red()).clicked() {
             add = Some(remove_mob(selected))
         }
     });
@@ -963,21 +974,21 @@ fn biomes(ui: &mut Ui, l: &Labels, value: &mut BiomeSelector, reg: Option<&Regis
     ui.horizontal_wrapped(|ui| {
         ui.strong(l.biomes);
         if ui
-            .selectable_label(matches!(value, BiomeSelector::Tag(_)), l.tag)
+            .add(mc_button(l.tag).selected(matches!(value, BiomeSelector::Tag(_))))
             .clicked()
             && !matches!(value, BiomeSelector::Tag(_))
         {
             *value = scope()
         }
         if ui
-            .selectable_label(matches!(value, BiomeSelector::Ids(_)), l.ids)
+            .add(mc_button(l.ids).selected(matches!(value, BiomeSelector::Ids(_))))
             .clicked()
             && !matches!(value, BiomeSelector::Ids(_))
         {
             *value = BiomeSelector::Ids(vec![])
         }
         if ui
-            .selectable_label(matches!(value, BiomeSelector::All), l.all)
+            .add(mc_button(l.all).selected(matches!(value, BiomeSelector::All)))
             .clicked()
         {
             *value = BiomeSelector::All
@@ -1234,7 +1245,7 @@ fn ore_form(
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button(l.disable).clicked() {
+            if ui.add(mc_button(l.disable)).clicked() {
                 add = Some(O::RemoveFeature {
                     feature_ids: vec![selected.into()],
                 })
@@ -1246,7 +1257,7 @@ fn ore_form(
                         ore: defaults(Some(p)),
                     })
                 }
-            } else if ui.button(l.raw).clicked() {
+            } else if ui.add(mc_button(l.raw)).clicked() {
                 add = Some(O::RawFeatureOverride {
                     target_feature_id: selected.into(),
                     configured_json: None,
@@ -1409,8 +1420,8 @@ fn ore_fields(ui: &mut Ui, l: &Labels, key: &str, ore: &mut StandardOre, slots: 
         ComboBox::from_id_salt("count")
             .selected_text(if rare { l.rarity } else { l.count })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut rare, false, l.count);
-                ui.selectable_value(&mut rare, true, l.rarity);
+                crate::ui::mc_theme::choice(ui, &mut rare, false, l.count);
+                crate::ui::mc_theme::choice(ui, &mut rare, true, l.rarity);
             });
         ui.add(DragValue::new(&mut n).range(1..=if rare { i32::MAX } else { 256 }));
         ore.count = if rare {
@@ -1427,12 +1438,18 @@ fn ore_fields(ui: &mut Ui, l: &Labels, key: &str, ore: &mut StandardOre, slots: 
     });
     ui.label(l.distribution);
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(
+        crate::ui::mc_theme::choice(
+            ui,
             &mut ore.distribution,
             HeightDistribution::Uniform,
             l.uniform,
         );
-        ui.selectable_value(&mut ore.distribution, HeightDistribution::Trapezoid, l.trap);
+        crate::ui::mc_theme::choice(
+            ui,
+            &mut ore.distribution,
+            HeightDistribution::Trapezoid,
+            l.trap,
+        );
     });
     ui.horizontal_wrapped(|ui| {
         ui.label(l.air);

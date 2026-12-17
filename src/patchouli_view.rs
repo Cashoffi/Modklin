@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     design,
     item_picker::ItemPickerWidget,
@@ -331,7 +332,9 @@ impl PatchouliView {
             if ui
                 .add_enabled(
                     can_create,
-                    Button::new(t.pb_create_book).min_size(vec2(btn_w, 28.)),
+                    mc_button(t.pb_create_book)
+                        .emerald()
+                        .min_size(vec2(btn_w, 28.)),
                 )
                 .clicked()
             {
@@ -476,13 +479,9 @@ impl PatchouliView {
             .max_height(tree_h)
             .show(ui, |ui| {
                 let settings_active = self.selection == Selection::BookSettings;
-                let settings_btn = Button::new(RichText::new(t.pb_book_settings).size(12.5))
-                    .fill(if settings_active {
-                        ui.visuals().faint_bg_color
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .min_size(vec2(ui.available_width(), 28.));
+                let settings_btn = mc_button(t.pb_book_settings)
+                    .selected(settings_active)
+                    .fit(ui.available_width());
                 if ui.add(settings_btn).clicked() {
                     self.selection = Selection::BookSettings;
                     self.pick_target = None;
@@ -516,8 +515,7 @@ impl PatchouliView {
                                 let label_w = (ui.available_width() - 28.).max(40.);
                                 let resp = ui.add_sized(
                                     vec2(label_w, 20.),
-                                    Button::new(RichText::new(&cat.name).size(12.5))
-                                        .fill(Color32::TRANSPARENT),
+                                    mc_button(&cat.name).selected(cat_active).fit(label_w),
                                 );
                                 if resp.clicked() {
                                     self.selection = Selection::Category(c_idx);
@@ -542,13 +540,9 @@ impl PatchouliView {
                             ui.add_space(16.);
                             let tex = self.textures.get(&entry.icon).and_then(Option::as_ref);
                             mini_icon(ui, tex, 16.);
-                            let btn = Button::new(RichText::new(&entry.name).size(12.))
-                                .fill(if entry_active {
-                                    ui.visuals().faint_bg_color
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .min_size(vec2((ui.available_width() - 4.).max(40.), 22.));
+                            let btn = mc_button(&entry.name)
+                                .selected(entry_active)
+                                .fit(ui.available_width());
                             if ui.add(btn).clicked() {
                                 self.selection = Selection::Entry(e_idx);
                                 self.pick_target = Some(PickTarget::EntryIcon(e_idx));
@@ -564,7 +558,7 @@ impl PatchouliView {
         }
 
         ui.add_space(6.);
-        if ui.button(t.pb_add_category).clicked() {
+        if ui.add(mc_button(t.pb_add_category).emerald()).clicked() {
             self.add_category(t);
         }
         ui.add_space(6.);
@@ -776,10 +770,7 @@ impl PatchouliView {
         }
 
         ui.add_space(10.);
-        if ui
-            .button(RichText::new(t.pb_delete_book).color(ui.visuals().error_fg_color))
-            .clicked()
-        {
+        if ui.add(mc_button(t.pb_delete_book).red()).clicked() {
             delete_book = true;
         }
 
@@ -855,13 +846,10 @@ impl PatchouliView {
             ui.add_space(12.);
 
             ui.horizontal(|ui| {
-                if ui.button(t.pb_add_entry).clicked() {
+                if ui.add(mc_button(t.pb_add_entry).emerald()).clicked() {
                     add_entry = true;
                 }
-                if ui
-                    .button(RichText::new(t.pb_delete_category).color(ui.visuals().error_fg_color))
-                    .clicked()
-                {
+                if ui.add(mc_button(t.pb_delete_category).red()).clicked() {
                     delete_cat = true;
                 }
             });
@@ -933,7 +921,7 @@ impl PatchouliView {
             ui.horizontal(|ui| {
                 ui.strong(RichText::new(t.pb_pages).size(12.5));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button(t.pb_add_page).clicked() {
+                    if ui.add(mc_button(t.pb_add_page).emerald()).clicked() {
                         entry.pages.push(BookPage::default());
                         self.dirty = true;
                     }
@@ -1087,10 +1075,7 @@ impl PatchouliView {
             }
 
             ui.add_space(8.);
-            if ui
-                .button(RichText::new(t.pb_delete_entry).color(ui.visuals().error_fg_color))
-                .clicked()
-            {
+            if ui.add(mc_button(t.pb_delete_entry).red()).clicked() {
                 delete_entry = true;
             }
         }

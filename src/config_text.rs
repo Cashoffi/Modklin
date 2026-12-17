@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     config_files::Document,
     locale::Text,
@@ -79,7 +80,7 @@ impl Editor {
             && ui.memory(|m| m.has_focus(id))
             && ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Space));
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t.config_find).clicked() || find_pressed {
+            if ui.add(mc_button(t.config_find)).clicked() || find_pressed {
                 self.find_open = true;
                 self.focus_find = true;
             }
@@ -88,7 +89,7 @@ impl Editor {
             } else {
                 if can_suggest
                     && (ui
-                        .button(t.registry_suggest)
+                        .add(mc_button(t.registry_suggest))
                         .on_hover_text("Ctrl+Space")
                         .clicked()
                         || suggest_pressed)
@@ -96,7 +97,10 @@ impl Editor {
                     self.suggest = !self.suggest;
                 }
                 let save = ui
-                    .add_enabled(writable && !busy && dirty, Button::new(t.config_save))
+                    .add_enabled(
+                        writable && !busy && dirty,
+                        mc_button(t.config_save).emerald(),
+                    )
                     .clicked()
                     || writable
                         && !busy
@@ -106,7 +110,7 @@ impl Editor {
                     command = Some(Command::Save);
                 }
                 if ui
-                    .add_enabled(!busy && dirty, Button::new(t.config_discard))
+                    .add_enabled(!busy && dirty, mc_button(t.config_discard).red())
                     .clicked()
                 {
                     command = Some(Command::Discard);

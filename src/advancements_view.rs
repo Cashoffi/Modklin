@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     advancements::{self, AdvDoc, AdvScan, CriterionEdit, CriterionKind, FrameType},
     design,
@@ -314,19 +315,20 @@ impl AdvancementsView {
         }
 
         if let Some(id) = self.confirm_tab.clone() {
-            let response = Modal::new(Id::new("confirm_delete_adv_tab")).show(ctx, |ui| {
-                ui.strong(t.adv_confirm);
-                ui.label(&id);
-                ui.horizontal(|ui| {
-                    if ui.button(t.adv_delete_tab).clicked() {
-                        self.remove_custom(&id);
-                        self.confirm_tab = None;
-                    }
-                    if ui.button(t.cancel).clicked() {
-                        self.confirm_tab = None;
-                    }
+            let response =
+                crate::ui::mc_theme::dialog(Id::new("confirm_delete_adv_tab")).show(ctx, |ui| {
+                    ui.strong(t.adv_confirm);
+                    ui.label(&id);
+                    ui.horizontal(|ui| {
+                        if ui.add(mc_button(t.adv_delete_tab).red()).clicked() {
+                            self.remove_custom(&id);
+                            self.confirm_tab = None;
+                        }
+                        if ui.add(mc_button(t.cancel)).clicked() {
+                            self.confirm_tab = None;
+                        }
+                    });
                 });
-            });
             if response.should_close() {
                 self.confirm_tab = None;
             }
@@ -448,7 +450,7 @@ impl AdvancementsView {
 
         if let Some(id) = &self.active_tab
             && self.scan.docs.get(id).is_some_and(|d| d.is_custom)
-            && ui.button(t.adv_delete_tab).clicked()
+            && ui.add(mc_button(t.adv_delete_tab).red()).clicked()
         {
             self.confirm_tab = Some(id.clone());
         }
@@ -530,7 +532,7 @@ impl AdvancementsView {
         let Some(root_id) = self.active_tab.clone() else {
             return;
         };
-        if ui.button(t.adv_auto).clicked() {
+        if ui.add(mc_button(t.adv_auto)).clicked() {
             self.auto_layout(&root_id);
         }
         let max_height = (max_height - 30.).max(60.);
@@ -712,7 +714,7 @@ impl AdvancementsView {
         }
         let mut create = None;
         canvas_resp.context_menu(|ui| {
-            if ui.button(t.adv_here).clicked() {
+            if ui.add(mc_button(t.adv_here)).clicked() {
                 create = self.create_point.take();
                 ui.close();
             }
@@ -817,10 +819,10 @@ impl AdvancementsView {
                     }
                     if doc.is_custom {
                         if is_root {
-                            if ui.button(t.adv_delete_tab).clicked() {
+                            if ui.add(mc_button(t.adv_delete_tab).red()).clicked() {
                                 self.confirm_tab = Some(selected_id.clone());
                             }
-                        } else if ui.button(t.adv_delete_node).clicked() {
+                        } else if ui.add(mc_button(t.adv_delete_node).red()).clicked() {
                             delete = true;
                         }
                     }
@@ -956,7 +958,7 @@ impl AdvancementsView {
                                 .size(12.5),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(t.adv_add_criterion).clicked() {
+                            if ui.add(mc_button(t.adv_add_criterion).emerald()).clicked() {
                                 let n = doc.criteria.len() + 1;
                                 doc.criteria.push(CriterionEdit {
                                     key: format!("req_{n}"),
@@ -1195,7 +1197,7 @@ impl AdvancementsView {
                     let can_revert = !doc.is_custom
                         && self.scan.originals.contains_key(&selected_id)
                         && (doc.is_override || self.modified.contains(&selected_id));
-                    if can_revert && ui.button(t.adv_revert).clicked() {
+                    if can_revert && ui.add(mc_button(t.adv_revert)).clicked() {
                         revert = true;
                     }
                     ui.horizontal(|ui| {

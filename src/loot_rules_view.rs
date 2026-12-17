@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     item_names,
     loot_tables::{self, EntryKind, ParsedTable},
@@ -26,7 +27,7 @@ use std::{
 };
 
 const CARD: Color32 = Color32::from_rgb(27, 30, 38);
-const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+const ACCENT: Color32 = crate::design::ACCENT;
 const LINE: Color32 = Color32::from_rgb(55, 59, 73);
 fn card() -> Frame {
     Frame::new()
@@ -35,10 +36,8 @@ fn card() -> Frame {
         .corner_radius(8)
         .inner_margin(10)
 }
-fn accent(s: &str) -> Button<'_> {
-    Button::new(RichText::new(s).color(Color32::WHITE))
-        .fill(ACCENT)
-        .min_size(vec2(0., 28.))
+fn accent(s: &str) -> crate::ui::mc_theme::McButton<'_> {
+    mc_button(s).emerald()
 }
 fn clear(ui: &mut Ui) -> bool {
     design::small_icon_button(ui, true, design::paint_clear).clicked()
@@ -66,7 +65,7 @@ fn segments(ui: &mut Ui, value: &mut bool, labels: &[&str; 2]) -> bool {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.;
         for (i, label) in labels.iter().enumerate() {
-            ui.selectable_value(value, i == 1, *label);
+            crate::ui::mc_theme::choice(ui, value, i == 1, *label);
         }
     });
     before != *value
@@ -554,7 +553,7 @@ impl LootView {
                 } else {
                     label.to_string()
                 };
-                if ui.selectable_value(&mut self.status, i, label).changed() {
+                if crate::ui::mc_theme::choice(ui, &mut self.status, i, label).changed() {
                     self.focus(None, None);
                     self.query.clear();
                 }
@@ -563,7 +562,7 @@ impl LootView {
         if self.status == 5 {
             ui.menu_button(l.new_rule, |ui| {
                 for (i, label) in l.starters.iter().enumerate() {
-                    if ui.button(*label).clicked() {
+                    if ui.add(mc_button(*label)).clicked() {
                         self.goal = None;
                         self.append(LootRule {
                             id: String::new(),
@@ -674,7 +673,7 @@ impl LootView {
         let l = &t.loot;
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            close = ui.button(t.recipe_tools).clicked();
+            close = crate::ui::mc_theme::back(ui, t, true);
             ui.heading(if view.profile.ct() {
                 l.title.replace("LootJS", "CraftTweaker")
             } else {
@@ -700,8 +699,6 @@ impl LootView {
         if self.saving.is_some() {
             ui.disable()
         }
-        ui.visuals_mut().selection.bg_fill = ACCENT;
-        ui.visuals_mut().widgets.active.bg_fill = ACCENT;
         ui.add_space(6.);
         let previous = self.saved.then(|| (self.project.clone(), self.version));
         let mut visible = vec![];
@@ -849,7 +846,7 @@ impl LootView {
                                 }
                             }
                             if !matches.is_empty() {
-                                reset = ui.button(l.reset).clicked();
+                                reset = ui.add(mc_button(l.reset)).clicked();
                             }
                         });
                     });
@@ -911,8 +908,8 @@ impl LootView {
                             ui.horizontal_wrapped(|ui| {
                                 ui.strong(l.target);
                                 ui.checkbox(&mut r.enabled, l.statuses[1]);
-                                duplicate = ui.button(l.duplicate).clicked();
-                                delete = ui.button(l.remove).clicked();
+                                duplicate = ui.add(mc_button(l.duplicate)).clicked();
+                                delete = ui.add(mc_button(l.remove).red()).clicked();
                             });
                             ui.add(
                                 TextEdit::singleline(&mut r.name)
@@ -1000,7 +997,7 @@ impl LootView {
                     (Some(Version::V3), "LootJS 3 (1.21+)"),
                     (Some(Version::V2), "LootJS 2 (1.20.1)"),
                 ] {
-                    ui.selectable_value(&mut self.version, v, name);
+                    crate::ui::mc_theme::choice(ui, &mut self.version, v, name);
                 }
             });
             let out = exporter(&profile, self.version).export(&self.project);
@@ -1046,7 +1043,7 @@ impl LootView {
                         });
                 });
             ui.horizontal_wrapped(|ui| {
-                if ui.button(l.copy).clicked() {
+                if ui.add(mc_button(l.copy)).clicked() {
                     ui.ctx().copy_text(out.script.clone())
                 }
                 if ui.add_enabled(writable, accent(l.save)).clicked() {
@@ -1260,14 +1257,18 @@ impl Form<'_> {
                         });
                     }
                     remove = ui
-                        .button(if removed { l.undo } else { l.exclude })
+                        .add(if removed {
+                            mc_button(l.undo)
+                        } else {
+                            mc_button(l.exclude).red()
+                        })
                         .clicked();
                     if !removed && replacement.is_none() && r.mode == LootMode::Modifier {
-                        swap = ui.button(l.swap).clicked();
+                        swap = ui.add(mc_button(l.swap)).clicked();
                     }
                     if modified {
                         ui.colored_label(Color32::LIGHT_BLUE, l.modified);
-                        reset = ui.button(l.row_reset).clicked();
+                        reset = ui.add(mc_button(l.row_reset)).clicked();
                     }
                 });
                 if shared {
@@ -1545,7 +1546,7 @@ impl Form<'_> {
                     && ui.input(|i| i.pointer.any_down() || i.pointer.any_released()));
             ui.data_mut(|d| d.insert_temp(key.with("open"), focus));
             submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            submit |= ui.button(self.l.add).clicked();
+            submit |= ui.add(mc_button(self.l.add).emerald()).clicked();
         });
         if focus
             && !submit
@@ -1661,7 +1662,7 @@ impl Form<'_> {
                 if ui
                     .add_enabled(
                         i == 2 || r.mode == LootMode::Modifier,
-                        Button::selectable(kind(&r.target) == i, *s),
+                        mc_button(*s).selected(kind(&r.target) == i),
                     )
                     .clicked()
                     && kind(&r.target) != i
@@ -1850,7 +1851,7 @@ impl Form<'_> {
                 ui.strong(l.conditions);
                 ui.menu_button(l.add_condition, |ui| {
                     for (i, s) in l.condition.iter().enumerate() {
-                        if ui.button(*s).clicked() {
+                        if ui.add(mc_button(*s)).clicked() {
                             let condition = match i {
                                 0 => C::RandomChance { probability: 0.5 },
                                 1 => C::RandomChanceWithLooting {
@@ -2146,14 +2147,14 @@ impl Form<'_> {
                     *self.slot = None;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(l.plus_entry).clicked() {
+                    if ui.add(mc_button(l.plus_entry)).clicked() {
                         *self.slot = Some(Slot::Entry(i, Some(entries.len())));
                         entries.push(WeightedLootEntry {
                             entry: item(String::new()),
                             weight: 1,
                         })
                     }
-                    if ui.button(l.empty).clicked() {
+                    if ui.add(mc_button(l.empty)).clicked() {
                         entries.push(WeightedLootEntry {
                             entry: E::Empty,
                             weight: 1,
@@ -2208,10 +2209,10 @@ impl Form<'_> {
                         continue;
                     }
                     let button = if matches!(i, 2 | 3) {
-                        ui.button(l.filter_buttons[i - 2])
+                        ui.add(mc_button(l.filter_buttons[i - 2]))
                             .on_hover_text(l.filter_hint)
                     } else {
-                        ui.button(format!("+ {s}"))
+                        ui.add(mc_button(&format!("+ {s}")).emerald())
                     };
                     if button.clicked() {
                         let action = match i {

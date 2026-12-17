@@ -1,5 +1,9 @@
 use eframe::egui::*;
 
+pub const BUTTON_HEIGHT: f32 = 32.;
+pub const ACTION_HEIGHT: f32 = 36.;
+pub const ROW_HEIGHT: f32 = 34.;
+pub const BUTTON_PADDING: Vec2 = vec2(12., 7.);
 pub const ACCENT: Color32 = Color32::from_rgb(82, 165, 53);
 pub const GOLD: Color32 = Color32::from_rgb(217, 180, 58);
 pub const BG_DEEP: Color32 = Color32::from_rgb(18, 20, 23);
@@ -86,7 +90,7 @@ pub fn apply(ctx: &Context, light: bool, all: bool) {
         s.text_styles
             .insert(TextStyle::Heading, FontId::new(22., pixel()));
         s.spacing.item_spacing = vec2(8., 5.);
-        s.spacing.button_padding = vec2(10., 5.);
+        s.spacing.button_padding = BUTTON_PADDING;
     });
 }
 
@@ -205,6 +209,8 @@ pub struct McButton<'a> {
     color: Color32,
     min: Vec2,
     selected: bool,
+    back: bool,
+    fit: bool,
 }
 pub fn mc_button(label: &str) -> McButton<'_> {
     McButton {
@@ -212,9 +218,19 @@ pub fn mc_button(label: &str) -> McButton<'_> {
         color: GRAY,
         min: Vec2::ZERO,
         selected: false,
+        back: false,
+        fit: false,
     }
 }
 impl McButton<'_> {
+    pub fn action(self) -> Self {
+        self.min_size(vec2(0., ACTION_HEIGHT))
+    }
+    pub fn fit(mut self, width: f32) -> Self {
+        self.fit = true;
+        self.min = vec2(width, ACTION_HEIGHT);
+        self
+    }
     pub fn emerald(mut self) -> Self {
         self.color = GREEN;
         self
@@ -237,27 +253,73 @@ impl McButton<'_> {
 }
 impl Widget for McButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let padding = ui.spacing().button_padding;
-        let width = if ui.wrap_mode() == TextWrapMode::Wrap {
-            (ui.available_width() - 2. * padding.x).max(1.)
+        let padding = if self.fit {
+            vec2(5., 2.)
+        } else {
+            BUTTON_PADDING
+        };
+        let icon = if self.back { 20. } else { 0. };
+        let width = if self.fit {
+            (self.min.x - 2. * padding.x).max(1.)
+        } else if ui.wrap_mode() == TextWrapMode::Wrap {
+            (ui.available_width() - 2. * padding.x - icon).max(1.)
         } else {
             f32::INFINITY
         };
-        let text = ui.painter().layout(
+        let mut job = epaint::text::LayoutJob::simple(
             self.label.into(),
             TextStyle::Button.resolve(ui.style()),
             Color32::WHITE,
             width,
         );
-        let (r, response) =
-            ui.allocate_at_least((text.size() + padding * 2.).max(self.min), Sense::click());
+        if self.fit {
+            // Preserve a second line for long actions in narrow recipe columns.
+            if ui
+                .painter()
+                .layout_no_wrap(
+                    self.label.into(),
+                    TextStyle::Button.resolve(ui.style()),
+                    Color32::WHITE,
+                )
+                .size()
+                .x
+                > width
+            {
+                job.sections[0].format.font_id.size = 12.;
+                job.wrap.max_rows = 2;
+            } else {
+                job.wrap.max_rows = 1;
+            }
+            job.wrap.break_anywhere = false;
+        }
+        let text = ui.painter().layout_job(job);
+        let size = if self.fit {
+            self.min
+        } else {
+            (text.size() + padding * 2. + vec2(icon, 0.))
+                .max(self.min)
+                .max(vec2(0., BUTTON_HEIGHT))
+        };
+        let (r, response) = ui.allocate_at_least(size, Sense::click());
+        let response = if text.elided {
+            response.on_hover_text(self.label)
+        } else {
+            response
+        };
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
         });
         if ui.is_rect_visible(r) {
             let p = ui.painter();
             button_face(p, r, &response, self.color, self.selected);
-            let pos = r.center() - text.size() / 2.
+            if self.back {
+                crate::design::paint_back(
+                    p,
+                    Rect::from_center_size(r.left_center() + vec2(19., 0.), Vec2::splat(14.)),
+                    Color32::WHITE,
+                );
+            }
+            let pos = r.center() + vec2(icon / 2., 0.) - text.size() / 2.
                 + Vec2::splat(if response.is_pointer_button_down_on() {
                     1.
                 } else {
@@ -269,12 +331,42 @@ impl Widget for McButton<'_> {
         response
     }
 }
-pub fn choice<T: PartialEq>(ui: &mut Ui, value: &mut T, target: T, label: &str) {
-    let mut response = ui.add(mc_button(label).selected(*value == target));
+pub fn choice<T: PartialEq>(
+    ui: &mut Ui,
+    value: &mut T,
+    target: T,
+    label: impl AsRef<str>,
+) -> Response {
+    let mut response = ui.add(mc_button(label.as_ref()).selected(*value == target));
     if response.clicked() && *value != target {
         *value = target;
         response.mark_changed();
     }
+    response
+}
+
+pub fn dialog_frame() -> Frame {
+    Frame::new()
+        .fill(BG_PANEL)
+        .stroke(Stroke::new(2_f32, BORDER_DARK))
+        .inner_margin(16)
+}
+pub fn dialog(id: Id) -> Modal {
+    Modal::new(id).frame(dialog_frame())
+}
+
+// Route the breadcrumb through the tool's own back handler, including dirty checks.
+pub fn request_back(ctx: &Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new("tools_back"), pass));
+}
+pub fn back(ui: &mut Ui, t: &crate::Text, enabled: bool) -> bool {
+    let mut button = mc_button(t.tool_back);
+    button.back = true;
+    let response = ui.add_enabled(enabled, button);
+    let pass = ui.ctx().cumulative_pass_nr();
+    let requested = ui.data_mut(|d| d.remove_temp::<u64>(Id::new("tools_back"))) == Some(pass);
+    response.clicked() || (response.enabled() && requested)
 }
 
 // egui paints built-in popups and text edits itself. Decorate their backgrounds
@@ -342,6 +434,26 @@ pub fn install(ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn button_dimensions() {
+        let ctx = Context::default();
+        apply(&ctx, false, false);
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(ui.spacing().button_padding, vec2(12., 7.));
+                let normal = ui.add(mc_button("Кнопка")).rect;
+                assert!((30.0..=34.0).contains(&normal.height()));
+                assert_eq!(ui.add(mc_button("Verify").action()).rect.height(), 36.);
+                assert_eq!(
+                    ui.add(mc_button("Удалить рецепт из игры").fit(100.))
+                        .rect
+                        .size(),
+                    vec2(100., 36.)
+                );
+                assert_eq!(ROW_HEIGHT, 34.);
+            });
+        });
+    }
     #[test]
     fn palette() {
         let v = visuals(false);

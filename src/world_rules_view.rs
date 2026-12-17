@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     locale::Text,
     loot_tables::{self, SaveMode},
@@ -873,20 +874,7 @@ impl WorldRulesView {
 }
 
 fn mode_tab(ui: &mut Ui, label: &str, active: bool) -> bool {
-    let text_color = if active {
-        ui.visuals().text_color()
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    let fill = if active {
-        ui.visuals().faint_bg_color
-    } else {
-        Color32::TRANSPARENT
-    };
-    let btn = Button::new(RichText::new(label).size(12.5).color(text_color))
-        .fill(fill)
-        .corner_radius(6)
-        .min_size(vec2(170., 26.));
+    let btn = mc_button(label).selected(active).min_size(vec2(170., 32.));
     ui.add(btn).clicked()
 }
 

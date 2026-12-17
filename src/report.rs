@@ -18,7 +18,7 @@ pub fn show(ui: &mut Ui, t: &Text, project: &Project, idle: bool) -> Option<Comm
     ui.add_space(5.);
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(idle, Button::new(t.recheck).min_size(vec2(0., 32.)))
+            .add_enabled(idle, crate::ui::mc_theme::mc_button(t.recheck).emerald())
             .clicked()
         {
             command = Some(Command::Check)
@@ -92,17 +92,19 @@ pub fn show(ui: &mut Ui, t: &Text, project: &Project, idle: bool) -> Option<Comm
                         ui.add(Label::new(detail).wrap());
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(t.open_file).color(Color32::from_gray(20)),
-                                    )
-                                    .fill(crate::design::ACCENT),
-                                )
+                                .add(crate::ui::mc_theme::mc_button(t.open_file).emerald())
                                 .clicked()
                             {
                                 command = Some(Command::Open(path.into()));
                             }
-                            if editable && ui.add_enabled(idle, Button::new(t.disable)).clicked() {
+                            if editable
+                                && ui
+                                    .add_enabled(
+                                        idle,
+                                        crate::ui::mc_theme::mc_button(t.disable).red(),
+                                    )
+                                    .clicked()
+                            {
                                 command = Some(Command::Disable(path.into()));
                             }
                             ui.add(Label::new(RichText::new(path).weak().size(12.)).truncate())

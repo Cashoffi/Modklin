@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::mc_theme::mc_button;
 use std::f32::consts::{PI, TAU};
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
@@ -757,7 +758,7 @@ impl Editor {
                     p.rect(
                         region,
                         2,
-                        Color32::from_rgba_unmultiplied(99, 102, 241, 38),
+                        crate::design::ACCENT.gamma_multiply(0.15),
                         Stroke::new(1.5_f32, ACCENT),
                         StrokeKind::Inside,
                     );
@@ -863,19 +864,19 @@ impl Editor {
             };
             if hit.is_some() && self.camera.selection.len() > 1 {
                 let sel = &mut self.camera.selection;
-                if ui.button(l.align_y).clicked() {
+                if ui.add(mc_button(l.align_y)).clicked() {
                     sel.align(c, 1);
                     ui.close()
                 }
-                if ui.button(l.align_x).clicked() {
+                if ui.add(mc_button(l.align_x)).clicked() {
                     sel.align(c, 0);
                     ui.close()
                 }
-                if ui.button(l.duplicate_group).clicked() {
+                if ui.add(mc_button(l.duplicate_group)).clicked() {
                     duplicate = true;
                     ui.close()
                 }
-                if ui.button(l.delete_group).clicked() {
+                if ui.add(mc_button(l.delete_group).red()).clicked() {
                     sel.delete(c);
                     ui.close()
                 }
@@ -888,7 +889,7 @@ impl Editor {
                         ui.close()
                     }
                     if ui
-                        .add_enabled(res.writable, Button::new(l.insert))
+                        .add_enabled(res.writable, mc_button(l.insert).emerald())
                         .clicked()
                     {
                         self.png = Some(Target::Insert(at));
@@ -901,36 +902,36 @@ impl Editor {
                 }
                 Some(Hit::Quest(i)) if i < c.quests.len() => {
                     let id = c.quests[i].id.clone();
-                    if ui.button(l.open).clicked() {
+                    if ui.add(mc_button(l.open)).clicked() {
                         self.edit(Dialog::Quest(id.clone()));
                         ui.close()
                     }
-                    if ui.button(l.dep).clicked() {
+                    if ui.add(mc_button(l.dep)).clicked() {
                         self.camera.linking = true;
                         self.camera.parent = Some(id);
                         ui.close()
                     }
-                    if ui.button(l.copy).clicked() {
+                    if ui.add(mc_button(l.copy)).clicked() {
                         duplicate = true;
                         ui.close()
                     }
-                    if ui.button(l.remove).clicked() {
+                    if ui.add(mc_button(l.remove).red()).clicked() {
                         self.camera.selection.delete(c);
                         ui.close()
                     }
                 }
                 Some(Hit::Link(i)) if i < c.quest_links.len() => {
-                    if ui.button(l.remove).clicked() {
+                    if ui.add(mc_button(l.remove).red()).clicked() {
                         self.camera.selection.delete(c);
                         ui.close()
                     }
                 }
                 Some(Hit::Image(i) | Hit::Resize(i)) if i < c.images.len() => {
-                    if ui.button(l.inspect).clicked() {
+                    if ui.add(mc_button(l.inspect)).clicked() {
                         self.edit(Dialog::Image(c.images[i].id.clone()));
                         ui.close()
                     }
-                    if ui.button(l.front).clicked() {
+                    if ui.add(mc_button(l.front)).clicked() {
                         c.images[i].order = c
                             .images
                             .iter()
@@ -940,7 +941,7 @@ impl Editor {
                             .saturating_add(1);
                         ui.close()
                     }
-                    if ui.button(l.back).clicked() {
+                    if ui.add(mc_button(l.back)).clicked() {
                         c.images[i].order = c
                             .images
                             .iter()
@@ -950,7 +951,7 @@ impl Editor {
                             .saturating_sub(1);
                         ui.close()
                     }
-                    if ui.button(l.remove).clicked() {
+                    if ui.add(mc_button(l.remove).red()).clicked() {
                         self.camera.selection.delete(c);
                         ui.close()
                     }

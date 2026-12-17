@@ -1,4 +1,5 @@
 use super::{ItemPickerWidget, ProjectFile, RecipeView, Registry, ResourceKind, Source};
+use crate::ui::mc_theme::mc_button;
 use crate::{
     locale::{StartupText, Text},
     mc_version_profile::{McVersion, VersionProfile},
@@ -122,7 +123,7 @@ impl Form<'_> {
             if ui
                 .add_enabled(
                     self.can_import,
-                    Button::new(if replacing { l.replace } else { l.pick }),
+                    mc_button(if replacing { l.replace } else { l.pick }),
                 )
                 .on_hover_text(&target)
                 .clicked()
@@ -213,9 +214,9 @@ impl Form<'_> {
                 num(ui, l.duration, &mut e.duration_ticks);
                 num(ui, l.amp, &mut e.amplifier);
                 ui.add(Slider::new(&mut e.probability, 0.0..=1.).text(l.chance));
-                !ui.button(l.remove).clicked()
+                !ui.add(mc_button(l.remove).red()).clicked()
             });
-            if ui.button(l.add).clicked() {
+            if ui.add(mc_button(l.add).emerald()).clicked() {
                 f.effects.push(FoodEffectDef {
                     effect_id: "minecraft:speed".into(),
                     duration_ticks: 200,
@@ -299,11 +300,11 @@ fn tag_list(ui: &mut Ui, l: &StartupText, list: &mut Vec<String>) {
             if ui.text_edit_singleline(s).changed() {
                 *s = s.trim_start_matches('#').into();
             }
-            !ui.button(l.remove).clicked()
+            !ui.add(mc_button(l.remove).red()).clicked()
         })
         .inner
     });
-    if ui.button(l.add).clicked() {
+    if ui.add(mc_button(l.add).emerald()).clicked() {
         list.push(String::new());
     }
 }
@@ -354,7 +355,7 @@ fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, v: &mut T, list: &[T], 
         .selected_text(names[selected])
         .show_ui(ui, |ui| {
             for (&x, &name) in list.iter().zip(names) {
-                ui.selectable_value(v, x, name);
+                crate::ui::mc_theme::choice(ui, v, x, name);
             }
         });
 }
@@ -366,8 +367,8 @@ fn switch(ui: &mut Ui, l: &StartupText, label: &str, value: &mut Option<bool>) {
             *value = active.then_some(true);
         }
         if let Some(v) = value {
-            ui.selectable_value(v, true, l.on);
-            ui.selectable_value(v, false, l.off);
+            crate::ui::mc_theme::choice(ui, v, true, l.on);
+            crate::ui::mc_theme::choice(ui, v, false, l.off);
         }
     });
 }
@@ -468,14 +469,14 @@ impl RuleEditor<'_> {
             ui.vertical(|ui| {
                 ui.set_width(236.);
                 ui.horizontal(|ui| {
-                    if ui.button(l.add).clicked() {
+                    if ui.add(mc_button(l.add).emerald()).clicked() {
                         let mut rule = R::default();
                         *fields(&mut rule).0 = true;
                         *self.selected = rules.len();
                         rules.push(rule);
                     }
                     if ui
-                        .add_enabled(*self.selected < rules.len(), Button::new(l.remove))
+                        .add_enabled(*self.selected < rules.len(), mc_button(l.remove).red())
                         .clicked()
                     {
                         rules.remove(*self.selected);
@@ -509,7 +510,11 @@ impl RuleEditor<'_> {
                                 format!("{} {}", l.targets, idx + 1)
                             };
                             if ui
-                                .add(Button::selectable(*self.selected == idx, label).truncate())
+                                .add(
+                                    mc_button(&label)
+                                        .selected(*self.selected == idx)
+                                        .fit(ui.available_width()),
+                                )
                                 .clicked()
                             {
                                 *self.selected = idx;
@@ -539,11 +544,11 @@ impl RuleEditor<'_> {
                         targets.retain_mut(|id| {
                             ui.horizontal(|ui| {
                                 ui.text_edit_singleline(id);
-                                !ui.button(l.remove).clicked()
+                                !ui.add(mc_button(l.remove).red()).clicked()
                             })
                             .inner
                         });
-                        if ui.button(l.add).clicked() {
+                        if ui.add(mc_button(l.add).emerald()).clicked() {
                             targets.push(String::new());
                         }
                         if let Some(registry) = self.registry {
@@ -650,10 +655,9 @@ impl View {
             ui.colored_label(ui.visuals().warn_fg_color, t.script_notes()[0]);
         }
         let dirty = self.lang.dirty || self.data != self.saved;
-        let accent = Color32::from_rgb(99, 102, 241);
-        ui.visuals_mut().selection.bg_fill = accent;
+
         ui.horizontal_wrapped(|ui| {
-            back = ui.button(t.recipe_tools).clicked();
+            back = crate::ui::mc_theme::back(ui, t, true);
             ui.heading(l.title);
             if dirty {
                 self.done = false;
@@ -683,10 +687,10 @@ impl View {
                 .into_iter()
                 .enumerate()
             {
-                ui.selectable_value(&mut self.page, idx, name);
+                crate::ui::mc_theme::choice(ui, &mut self.page, idx, name);
             }
             if ui
-                .add_enabled(writable, Button::new(t.stages().save).fill(accent))
+                .add_enabled(writable, mc_button(t.stages().save).emerald())
                 .clicked()
             {
                 match self.data.save(root, p, &settings) {
@@ -749,8 +753,18 @@ impl View {
                         ui.monospace("properties.zs");
                         return;
                     }
-                    ui.selectable_value(&mut self.modify_preview, false, "modklin-content.js");
-                    ui.selectable_value(&mut self.modify_preview, true, "modklin-modify.js");
+                    crate::ui::mc_theme::choice(
+                        ui,
+                        &mut self.modify_preview,
+                        false,
+                        "modklin-content.js",
+                    );
+                    crate::ui::mc_theme::choice(
+                        ui,
+                        &mut self.modify_preview,
+                        true,
+                        "modklin-modify.js",
+                    );
                 });
                 let script = if p.ct() || self.modify_preview {
                     self.data.generate_modify(p)
@@ -792,7 +806,7 @@ impl View {
                     ui.set_width(236.);
                     let len = if block { d.blocks.len() } else { d.items.len() };
                     ui.horizontal(|ui| {
-                        if ui.button(l.add).clicked() {
+                        if ui.add(mc_button(l.add).emerald()).clicked() {
                             let prefix = if block { "block" } else { "item" };
                             let id = (1..)
                                 .map(|n| format!("{prefix}_{n}"))
@@ -815,7 +829,7 @@ impl View {
                             *selected = len;
                         }
                         if ui
-                            .add_enabled(*selected < len, Button::new(l.remove))
+                            .add_enabled(*selected < len, mc_button(l.remove).red())
                             .clicked()
                         {
                             if block {
@@ -840,7 +854,11 @@ impl View {
                                     self.images.show(ui, root, path, 28., &l);
                                 }
                                 if ui
-                                    .add(Button::selectable(*selected == idx, id).truncate())
+                                    .add(
+                                        mc_button(id)
+                                            .selected(*selected == idx)
+                                            .fit(ui.available_width()),
+                                    )
                                     .clicked()
                                 {
                                     *selected = idx;

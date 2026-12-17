@@ -1,4 +1,5 @@
 use super::{ItemPickerWidget, ProjectFile, RecipeView, Registry, Source};
+use crate::ui::mc_theme::mc_button;
 use crate::{
     astages::*,
     dump_registries::Registries,
@@ -11,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
-const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+
 type Loaded = Result<(StageProject, Option<Registries>), String>;
 #[derive(Default)]
 pub struct StageView {
@@ -111,7 +112,7 @@ impl Gate {
                         self.stage
                     ),
                 );
-                if ui.button(l.title).clicked() {
+                if ui.add(mc_button(l.title)).clicked() {
                     result = GateResult::Open
                 }
                 if crate::design::small_icon_button(ui, true, crate::design::paint_clear).clicked()
@@ -121,32 +122,38 @@ impl Gate {
             });
             return result;
         }
-        let modal = Modal::new(Id::new("astages_gate")).show(ui.ctx(), |ui| {
+        let modal = crate::ui::mc_theme::dialog(Id::new("astages_gate")).show(ui.ctx(), |ui| {
             ui.set_width(420.);
+            let mut can_save = false;
             ui.heading(l.gate);
             ui.label(&self.recipe_id);
             if dirty {
                 ui.colored_label(Color32::LIGHT_YELLOW, l.dirty);
-                if ui.button(l.title).clicked() {
+                if ui.add(mc_button(l.title)).clicked() {
                     result = GateResult::Open
                 }
             } else {
                 stage_selector(ui, l, &self.ids, &mut self.stage);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(self.item.is_none(), l.recipe_only)
-                        .clicked()
-                    {
-                        self.item = None
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.items.is_empty(),
-                            Button::selectable(self.item.is_some(), l.whole_item),
+                ui.columns(2, |cols| {
+                    let w = cols[0].available_width();
+                    if cols[0]
+                        .add(
+                            mc_button(l.recipe_only)
+                                .selected(self.item.is_none())
+                                .fit(w),
                         )
                         .clicked()
                     {
-                        self.item = self.items.first().cloned()
+                        self.item = None;
+                    }
+                    if cols[1]
+                        .add_enabled(
+                            !self.items.is_empty(),
+                            mc_button(l.whole_item).selected(self.item.is_some()).fit(w),
+                        )
+                        .clicked()
+                    {
+                        self.item = self.items.first().cloned();
                     }
                 });
                 if let Some(item) = &mut self.item {
@@ -175,7 +182,15 @@ impl Gate {
                         },
                     );
                 }
-                if ui.add_enabled(valid && writable, primary(l.save)).clicked() {
+                can_save = valid && writable;
+            }
+            if !self.error.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, &self.error);
+            }
+            ui.add_space(10.);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.;
+                if ui.add_enabled(can_save, primary(l.save).action()).clicked() {
                     let target = match &self.item {
                         Some(item) => QuickTarget::Item {
                             item,
@@ -194,13 +209,10 @@ impl Gate {
                         Err(e) => self.error = e.to_string(),
                     }
                 }
-                if !self.error.is_empty() {
-                    ui.colored_label(Color32::LIGHT_RED, &self.error);
+                if ui.add(mc_button(t.cancel).action()).clicked() {
+                    result = GateResult::Close;
                 }
-            }
-            if ui.button(t.cancel).clicked() {
-                result = GateResult::Close
-            }
+            });
         });
         if modal.should_close() {
             GateResult::Close
@@ -262,8 +274,8 @@ fn list(ui: &mut Ui, items: &mut Vec<String>, label: &str) {
         }
     }
 }
-fn primary(label: &str) -> Button<'_> {
-    Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT)
+fn primary(label: &str) -> crate::ui::mc_theme::McButton<'_> {
+    mc_button(label).emerald()
 }
 fn panel(ui: &mut Ui, rect: Rect, id: &str, draw: impl FnOnce(&mut Ui)) {
     let mut child = ui.new_child(
@@ -346,7 +358,7 @@ impl StageView {
         }
         if self.failed {
             ui.label(&self.error);
-            return ui.button(t.recipe_tools).clicked();
+            return crate::ui::mc_theme::back(ui, t, true);
         }
         view.poll(ui.ctx());
         if view.browser.data.is_none()
@@ -363,15 +375,15 @@ impl StageView {
                 .filter(|(_, _, v)| !v.has_locale(code))
                 .count()
         }) else {
-            return ui.button(t.recipe_tools).clicked();
+            return crate::ui::mc_theme::back(ui, t, true);
         };
         let js = generate_astages_script(&self.doc);
         let mut back = false;
         ui.horizontal_wrapped(|ui| {
-            back = ui.button(t.recipe_tools).clicked();
+            back = crate::ui::mc_theme::back(ui, t, true);
             ui.heading(l.title);
-            ui.selectable_value(&mut self.preview, false, l.editor);
-            let preview = ui.selectable_value(&mut self.preview, true, l.preview);
+            crate::ui::mc_theme::choice(ui, &mut self.preview, false, l.editor);
+            let preview = crate::ui::mc_theme::choice(ui, &mut self.preview, true, l.preview);
             #[cfg(test)]
             {
                 self.buttons[2] = Some(preview.rect);
@@ -476,8 +488,8 @@ impl StageView {
                     if r.kind == Ore {
                         field(ui, &mut r.replacement, l.replace);
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.replace, false, l.target);
-                            ui.selectable_value(&mut self.replace, true, l.replace);
+                            crate::ui::mc_theme::choice(ui, &mut self.replace, false, l.target);
+                            crate::ui::mc_theme::choice(ui, &mut self.replace, true, l.replace);
                         });
                     }
                     if matches!(r.kind, Item | Armor | Ore) {
@@ -531,7 +543,7 @@ impl StageView {
                     }
                     options(ui, l, r, &lang);
                 });
-                if ui.button(l.remove).clicked() {
+                if ui.add(mc_button(l.remove).red()).clicked() {
                     self.doc.stages[self.stage].restrictions.remove(self.rule);
                     self.rule = self.rule.saturating_sub(1);
                 }
@@ -561,9 +573,9 @@ impl StageView {
         }
         for (i, s) in self.doc.stages.iter().enumerate() {
             if ui
-                .selectable_label(
-                    i == self.stage,
-                    format!("{}  ({})", s.id, s.restrictions.len()),
+                .add(
+                    mc_button(&format!("{}  ({})", s.id, s.restrictions.len()))
+                        .selected(i == self.stage),
                 )
                 .clicked()
             {
@@ -579,12 +591,14 @@ impl StageView {
             field(ui, &mut s.note, l.note);
             for (label, end) in [(l.copy, ""), (l.silent, " false false false")] {
                 let command = format!("astages add @s {}{end}", s.id);
-                if ui.button(label).on_hover_text(&command).clicked() {
+                if ui.add(mc_button(label)).on_hover_text(&command).clicked() {
                     ui.ctx().copy_text(command)
                 }
             }
-            ui.toggle_value(&mut self.confirm, l.remove);
-            if self.confirm && ui.button(l.confirm).clicked() {
+            if ui.add(mc_button(l.remove).red()).clicked() {
+                self.confirm = !self.confirm;
+            }
+            if self.confirm && ui.add(mc_button(l.confirm).red()).clicked() {
                 self.doc.stages.remove(self.stage);
                 self.stage = self.stage.saturating_sub(1);
                 self.rule = 0;
@@ -596,7 +610,7 @@ impl StageView {
         ui.heading(l.rules);
         ui.horizontal_wrapped(|ui| {
             for k in KINDS {
-                let button = ui.button(format!("+ {}", l.kinds[k as usize]));
+                let button = ui.add(mc_button(&format!("+ {}", l.kinds[k as usize])).emerald());
                 #[cfg(test)]
                 if k == Item {
                     self.buttons[1] = Some(button.rect)
@@ -615,9 +629,9 @@ impl StageView {
         ComboBox::from_id_salt("type")
             .selected_text(self.filter.map_or(l.all, |k| l.kinds[k as usize]))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.filter, None, l.all);
+                crate::ui::mc_theme::choice(ui, &mut self.filter, None, l.all);
                 for k in KINDS {
-                    ui.selectable_value(&mut self.filter, Some(k), l.kinds[k as usize]);
+                    crate::ui::mc_theme::choice(ui, &mut self.filter, Some(k), l.kinds[k as usize]);
                 }
             });
         ui.add(
@@ -637,8 +651,7 @@ impl StageView {
             {
                 continue;
             }
-            let button = Button::new(label)
-                .wrap()
+            let button = mc_button(&label)
                 .selected(i == self.rule)
                 .min_size(vec2(ui.available_width(), 42.));
             if ui.add(button).clicked() {
@@ -807,6 +820,7 @@ fn astages_gate_modal() {
             let t = lang.text();
             let l = t.stages();
             let ctx = Context::default();
+            crate::design::apply_theme(&ctx, false);
             let tmp = tempfile::tempdir().unwrap();
             let game = tmp.path();
             StageProject {
@@ -839,16 +853,25 @@ fn astages_gate_modal() {
                     frame(stages, vec![]);
                 }
                 let out = frame(stages, vec![]);
-                let pos = out
-                    .shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        Shape::Text(x) if x.galley.text() == label => {
-                            Some(x.pos + x.galley.size() * 0.5)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("missing {label}"));
+                let position = |label: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(x) if x.galley.text() == label => {
+                                Some(x.pos + x.galley.size() * 0.5)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {label}"))
+                };
+                if label == l.save {
+                    for (left, right) in [(l.recipe_only, l.whole_item), (l.save, t.cancel)] {
+                        let (a, b) = (position(left), position(right));
+                        assert!(a.x < b.x && (a.y - b.y).abs() < 1.);
+                    }
+                    assert!(position(l.save).y > position(l.recipe_only).y);
+                }
+                let pos = position(label);
                 assert!(screen.contains(pos));
                 for pressed in [true, false] {
                     frame(

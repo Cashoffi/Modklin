@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     design,
     item_picker::ItemPickerWidget,
@@ -492,7 +493,7 @@ impl TradeView {
                                     rule_changed = true;
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button(t.vt_add_trade).clicked() {
+                                    if ui.add(mc_button(t.vt_add_trade).emerald()).clicked() {
                                         let new_idx = rule.trades.len();
                                         rule.trades.push(TradeOffer::default());
                                         self.active_slot = Some(ActiveSlot {
@@ -651,7 +652,10 @@ impl TradeView {
                                             offer.cost_b = None;
                                             rule_changed = true;
                                         }
-                                    } else if ui.button(t.vt_add_second_cost).clicked() {
+                                    } else if ui
+                                        .add(mc_button(t.vt_add_second_cost).emerald())
+                                        .clicked()
+                                    {
                                         offer.cost_b = Some(TradeCost::default());
                                         self.active_slot = Some(ActiveSlot {
                                             profession: prof_id.clone(),

@@ -1,10 +1,11 @@
 use super::*;
+use crate::ui::mc_theme::mc_button;
 use crate::{config_files::Document, tags::*};
 use std::io;
 
 use crate::design::{self, BG_CARD, BG_DEEP, BG_PANEL, BORDER_DARK};
 
-const TAG_ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+const TAG_ACCENT: Color32 = crate::design::ACCENT;
 const SLOT: f32 = 42.;
 const GAP: f32 = 6.;
 const ROW: f32 = 34.;
@@ -139,9 +140,9 @@ fn preview(
             if profile.ct() {
                 ui.monospace("tags.zs");
             }
-            copy = ui.button(t.recipe_copy).clicked();
+            copy = ui.add(mc_button(t.recipe_copy)).clicked();
             save_all = ui
-                .add_enabled(writable, Button::new(t.tag_save).fill(TAG_ACCENT))
+                .add_enabled(writable, mc_button(t.tag_save).emerald())
                 .on_hover_text(if profile.ct() { ZS } else { PATH })
                 .clicked();
         });
@@ -194,7 +195,7 @@ fn header(ui: &mut Ui, t: &Text, id: &str, set: &mut TagPatchset) {
         ui.horizontal_wrapped(|ui| {
             if changed.is_some() {
                 Frame::new()
-                    .fill(Color32::from_rgb(42, 45, 73))
+                    .fill(crate::design::BG_DEEP)
                     .corner_radius(6)
                     .inner_margin(Margin::symmetric(7, 3))
                     .show(ui, |ui| {
@@ -202,22 +203,22 @@ fn header(ui: &mut Ui, t: &Text, id: &str, set: &mut TagPatchset) {
                             RichText::new(if new { t.tag_badge } else { t.tag_changed })
                                 .size(11.)
                                 .strong()
-                                .color(Color32::from_rgb(186, 190, 255)),
+                                .color(crate::ui::mc_theme::GOLD),
                         );
                     });
             }
             if new {
-                if ui.button(t.tag_delete).clicked() {
+                if ui.add(mc_button(t.tag_delete).red()).clicked() {
                     set.reset(id);
                 }
             } else {
                 if ui
-                    .add_enabled(changed.is_some(), Button::new(t.tag_reset))
+                    .add_enabled(changed.is_some(), mc_button(t.tag_reset))
                     .clicked()
                 {
                     set.reset(id);
                 }
-                if ui.button(t.tag_clear).clicked() {
+                if ui.add(mc_button(t.tag_clear)).clicked() {
                     set.remove_all(id);
                 }
             }
@@ -309,7 +310,7 @@ impl TagView {
         }
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            close = ui.button(format!("‹ {}", t.recipe_tools)).clicked();
+            close = crate::ui::mc_theme::back(ui, t, true);
             ui.heading(t.tag_editor);
             if self.loading.is_some() || self.saving.is_some() {
                 ui.spinner();
@@ -342,16 +343,13 @@ impl TagView {
         let mut copy = false;
         let empty_registry = Registry::default();
 
-        ui.visuals_mut().selection.bg_fill = TAG_ACCENT;
-        ui.visuals_mut().widgets.active.bg_fill = TAG_ACCENT;
         Frame::new().fill(BG_PANEL).inner_margin(10).show(ui, |ui| {
             ui.columns(3, |cols| {
                 let [left, center, right] = cols else { return };
-                left.horizontal(|ui| {
+                left.horizontal_wrapped(|ui| {
                     for key in ["item", "block", "fluid"] {
                         if data.catalogs.contains_key(key)
-                            && ui
-                                .selectable_value(&mut self.kind, key.into(), key)
+                            && crate::ui::mc_theme::choice(ui, &mut self.kind, key.into(), key)
                                 .changed()
                         {
                             self.form = Form::default();
@@ -454,7 +452,7 @@ impl TagView {
                                             .hint_text("namespace:path / #namespace:path")
                                             .desired_width((ui.available_width() - 100.).max(55.)),
                                     );
-                                    if ui.button(t.recipe_add).clicked() {
+                                    if ui.add(mc_button(t.recipe_add).emerald()).clicked() {
                                         f.invalid = !set.set(&id, base, f.entry.trim(), true);
                                         if !f.invalid {
                                             f.entry.clear();
@@ -553,7 +551,7 @@ impl Form {
             .into_iter()
             .enumerate()
             {
-                ui.selectable_value(&mut self.status, i, label);
+                crate::ui::mc_theme::choice(ui, &mut self.status, i, label);
             }
         });
         if !self.reverse.is_empty()
@@ -569,7 +567,9 @@ impl Form {
                     .desired_width((ui.available_width() - 120.).max(55.))
                     .hint_text("namespace:path"),
             );
-            if ui.button(t.tag_create).clicked() && set.create(tags, self.new.trim()) {
+            if ui.add(mc_button(t.tag_create).emerald()).clicked()
+                && set.create(tags, self.new.trim())
+            {
                 *self = Self {
                     selected: self.new.trim().into(),
                     ..Default::default()

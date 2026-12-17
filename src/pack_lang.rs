@@ -459,9 +459,9 @@ impl Panel {
         ui.horizontal_wrapped(|ui| {
             ui.label(label);
             for code in &s.locales {
-                self.dirty |= ui
-                    .selectable_value(&mut s.active_locale, code.clone(), code)
-                    .changed();
+                self.dirty |=
+                    crate::ui::mc_theme::choice(ui, &mut s.active_locale, code.clone(), code)
+                        .changed();
             }
             ui.menu_button("+", |ui| {
                 for code in [

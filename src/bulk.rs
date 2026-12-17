@@ -1,3 +1,4 @@
+use crate::ui::mc_theme::mc_button;
 use crate::{
     Project, Text,
     prism::{Action, Edit},
@@ -118,7 +119,7 @@ impl Bar {
                     });
             });
         if self.confirming {
-            let modal = Modal::new(id.with("delete")).show(ctx, |ui| {
+            let modal = crate::ui::mc_theme::dialog(id.with("delete")).show(ctx, |ui| {
                 ui.set_width(380.);
                 ui.heading(&count);
                 ui.label(text.delete_hint);
@@ -130,14 +131,11 @@ impl Bar {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button(text.cancel).clicked() {
+                    if ui.add(mc_button(text.cancel)).clicked() {
                         self.confirming = false;
                     }
                     if ui
-                        .add_enabled(
-                            can_edit && editable,
-                            Button::new(RichText::new(text.delete).color(RED)),
-                        )
+                        .add_enabled(can_edit && editable, mc_button(text.delete).red())
                         .clicked()
                     {
                         self.confirming = false;
