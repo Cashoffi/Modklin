@@ -19,6 +19,7 @@ mod fabric;
 mod folder_snapshot;
 #[allow(dead_code)]
 mod ftb_quests;
+mod github;
 mod home;
 mod item_names;
 mod item_picker;
@@ -51,6 +52,7 @@ mod recipes;
 mod registry;
 mod registry_view;
 mod report;
+mod settings;
 #[allow(dead_code)]
 mod snbt;
 mod starter_kit;
@@ -114,7 +116,12 @@ fn main() -> eframe::Result {
         options,
         Box::new(|context| {
             let mut app = Modklin::new(context);
-            if let Some(path) = path {
+            let last = app
+                .recent
+                .first()
+                .filter(|_| app.settings.reopen)
+                .map(|p| p.source.clone());
+            if let Some(path) = path.or(last) {
                 app.open(&context.egui_ctx, path);
             }
             Ok(Box::new(app))
@@ -124,8 +131,8 @@ fn main() -> eframe::Result {
 
 struct Modklin {
     logo_texture: egui::TextureHandle,
-    language: Language,
-    light_theme: bool,
+    settings: settings::Settings,
+    preferences: settings::Panel,
     page: Page,
     recent: Vec<home::RecentProject>,
     home_query: String,
@@ -187,7 +194,13 @@ impl Modklin {
             .and_then(|storage| storage.get_string("theme"))
             .as_deref()
             == Some("light");
-        design::apply_theme(&context.egui_ctx, light_theme);
+        let settings = settings::Settings::load(
+            context.storage.and_then(|s| s.get_string("settings")),
+            language,
+            light_theme,
+        );
+        context.egui_ctx.set_zoom_factor(settings.scale);
+        design::apply_theme(&context.egui_ctx, settings.light);
         let logo_texture = load_logo_texture(&context.egui_ctx);
         let recent = context
             .storage
@@ -195,8 +208,8 @@ impl Modklin {
             .unwrap_or_default();
         Self {
             logo_texture,
-            language,
-            light_theme,
+            settings,
+            preferences: Default::default(),
             page: Page::Projects,
             recent,
             home_query: String::new(),
@@ -298,6 +311,9 @@ impl Modklin {
                 if changed_project {
                     self.workspace = workspace::Workspace::default();
                     self.configs = config_editor::ConfigEditor::default();
+                    self.configs
+                        .recipe_view
+                        .restore_filters(self.settings.filters);
                 } else {
                     self.workspace.refresh(&project, !watch);
                     self.configs.invalidate_screens();
@@ -374,7 +390,7 @@ impl Modklin {
                 .fill(design::ACCENT)
                 .min_size(egui::vec2(0., 32.));
                 if ui.add_enabled(can_open, add_btn).clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    && let Some(path) = self.settings.dialog().pick_folder()
                 {
                     self.open(context, path);
                 }
@@ -573,11 +589,13 @@ impl Modklin {
                         );
                     }
 
-                    if open_prism && let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    if open_prism && let Some(path) = self.settings.dialog().pick_folder() {
                         self.open(context, path);
                     }
                     if open_mrpack
-                        && let Some(path) = rfd::FileDialog::new()
+                        && let Some(path) = self
+                            .settings
+                            .dialog()
                             .add_filter("Modrinth", &["mrpack"])
                             .pick_file()
                     {
@@ -639,7 +657,7 @@ impl Modklin {
                 );
                 if can_open
                     && drop_resp.clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    && let Some(path) = self.settings.dialog().pick_folder()
                 {
                     self.open(context, path);
                 }
@@ -702,28 +720,15 @@ impl Modklin {
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui, text: &Text) {
-        ui.heading(egui::RichText::new(text.settings).size(28.0));
-        ui.add_space(12.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(18))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(text.interface_language).strong());
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.language, Language::English, "English");
-                    ui.selectable_value(&mut self.language, Language::Russian, "Русский");
-                });
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new(text.theme).strong());
-                let previous = self.light_theme;
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.light_theme, false, text.dark);
-                    ui.selectable_value(&mut self.light_theme, true, text.light);
-                });
-                if previous != self.light_theme {
-                    design::apply_theme(ui.ctx(), self.light_theme);
-                }
-            });
+        let light = self.settings.light;
+        let scale = self.settings.scale;
+        self.preferences.show(ui, text, &mut self.settings);
+        if light != self.settings.light {
+            design::apply_theme(ui.ctx(), self.settings.light);
+        }
+        if scale != self.settings.scale {
+            ui.ctx().set_zoom_factor(self.settings.scale);
+        }
     }
 
     fn show_sidebar(&mut self, context: &egui::Context, text: &Text) {
@@ -764,22 +769,23 @@ impl Modklin {
 }
 impl eframe::App for Modklin {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let value = match self.language {
-            Language::English => "en",
-            Language::Russian => "ru",
-        };
-        storage.set_string("language", value.to_owned());
-        storage.set_string(
-            "theme",
-            if self.light_theme { "light" } else { "dark" }.to_owned(),
-        );
+        if let Ok(value) = serde_json::to_string(&self.settings) {
+            storage.set_string("settings", value);
+        }
         eframe::set_value(storage, home::RECENT_KEY, &self.recent);
     }
 
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_open();
         self.configs.poll();
-        let text = self.language.text();
+        self.preferences.poll(context);
+        self.configs
+            .external_editor
+            .clone_from(&self.settings.editor);
+        if self.settings.remember && self.project.is_some() {
+            self.settings.filters = self.configs.recipe_view.filters();
+        }
+        let text = self.settings.language.text();
         if context.input(|input| input.viewport().close_requested())
             && (self.configs.dirty() || self.configs.busy())
         {

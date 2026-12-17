@@ -12,6 +12,7 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 enum Update {
+    External,
     RecipeExported,
     Tree(files::Listing),
     Open(String, files::Document, Option<usize>),
@@ -268,7 +269,8 @@ pub struct ConfigEditor {
     file_filter: String,
     browser_tab: BrowserTab,
     registry: RegistryView,
-    recipe_view: recipe_view::RecipeView,
+    pub recipe_view: recipe_view::RecipeView,
+    pub external_editor: std::path::PathBuf,
     pub tags: recipe_view::tag_view::TagView,
     pub loot: recipe_view::loot_rules_view::LootView,
     pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
@@ -359,6 +361,7 @@ impl ConfigEditor {
                 self.select_parent(&path);
                 self.open_tab(Editor::new(path, Some(doc), line, false));
             }
+            Ok(Update::External) => {}
             Ok(Update::Save(path, doc)) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == path) {
                     tab.original = Some(doc);
@@ -486,6 +489,29 @@ impl ConfigEditor {
             ui.weak(t.config_pick);
             return;
         };
+        if !editor.archive && editor.original.is_some() {
+            let lang = if t.russian {
+                crate::locale::Language::Russian
+            } else {
+                crate::locale::Language::English
+            };
+            if ui
+                .add_enabled(
+                    !busy && !editor.dirty(),
+                    Button::new(lang.preferences().external),
+                )
+                .clicked()
+            {
+                let path = editor.path.clone();
+                let program = self.external_editor.clone();
+                let root = root.to_path_buf();
+                self.spawn(ui.ctx(), move || {
+                    files::open_external(&root, &path, &program)?;
+                    Ok(Update::External)
+                });
+                return;
+            }
+        }
         match editor.show(ui, t, writable, busy, self.registry.index.as_ref()) {
             Some(Command::Save) => {
                 let root = root.to_path_buf();

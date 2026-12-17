@@ -344,6 +344,8 @@ impl Browser {
         let (tx, rx) = mpsc::channel();
         *self = Self {
             pending: Some(rx),
+            hide_removed: self.hide_removed,
+            show_readonly: self.show_readonly,
             ..Default::default()
         };
         std::thread::spawn(move || {

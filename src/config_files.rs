@@ -209,6 +209,45 @@ fn walk(
     Ok(())
 }
 
+pub fn open_external(root: &Path, relative: &str, editor: &Path) -> io::Result<()> {
+    let path = resolve(root, relative, false)?;
+    if !path.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let program = if editor.as_os_str().is_empty() {
+        // Shell associations can execute scripts. Only delegate passive text formats.
+        let extension = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(
+            extension.as_str(),
+            "txt"
+                | "cfg"
+                | "conf"
+                | "toml"
+                | "json"
+                | "json5"
+                | "jsonc"
+                | "yaml"
+                | "yml"
+                | "properties"
+                | "snbt"
+                | "ini"
+                | "xml"
+                | "lang"
+        ) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Path::new("explorer.exe")
+    } else {
+        editor
+    };
+    std::process::Command::new(program).arg(path).spawn()?;
+    Ok(())
+}
+
 pub fn read(root: &Path, relative: &str) -> io::Result<Document> {
     let path = resolve(root, relative, false)?;
     let file = File::open(path)?;

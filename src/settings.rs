@@ -1,0 +1,519 @@
+use crate::{
+    github::{self, Error, Event, vault},
+    locale::{Language, SettingsText, Text},
+};
+use eframe::egui::{self, Context, Ui};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::mpsc::{self, Receiver, Sender},
+    thread,
+};
+
+#[derive(Default, Serialize, Deserialize, PartialEq, Debug, Clone, Copy)]
+#[serde(default)]
+pub struct Filters {
+    pub hide_removed: bool,
+    pub show_readonly: bool,
+}
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub language: Language,
+    pub light: bool,
+    pub scale: f32,
+    pixel_everywhere: bool,
+    folder: PathBuf,
+    pub reopen: bool,
+    name: String,
+    email: String,
+    public: bool,
+    ignore: bool,
+    git: PathBuf,
+    pub editor: PathBuf,
+    pub remember: bool,
+    pub filters: Filters,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: Language::English,
+            light: false,
+            scale: 1.,
+            pixel_everywhere: false,
+            folder: Default::default(),
+            reopen: false,
+            name: String::new(),
+            email: String::new(),
+            public: false,
+            ignore: true,
+            git: Default::default(),
+            editor: Default::default(),
+            remember: false,
+            filters: Default::default(),
+        }
+    }
+}
+impl Settings {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn load(raw: Option<String>, language: Language, light: bool) -> Self {
+        let mut s = raw
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or(Self {
+                language,
+                light,
+                ..Default::default()
+            });
+        s.scale = s.scale.clamp(0.85, 1.5);
+        if !s.remember {
+            s.filters = Filters::default();
+        }
+        s
+    }
+    pub fn dialog(&self) -> rfd::FileDialog {
+        let d = rfd::FileDialog::new();
+        if self.folder.as_os_str().is_empty() {
+            d
+        } else {
+            d.set_directory(&self.folder)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Git {
+    path: PathBuf,
+    name: String,
+    email: String,
+}
+fn detect() -> Git {
+    let Some(path) = std::env::var_os("PATH").and_then(|v| {
+        std::env::split_paths(&v)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
+            .find(|p| p.is_file())
+    }) else {
+        return Git::default();
+    };
+    let get = |key: &str| {
+        let mut cmd = Command::new(&path);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.args(["config", "--global", "--get", key])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+    Git {
+        name: get("user.name"),
+        email: get("user.email"),
+        path,
+    }
+}
+
+#[derive(Default)]
+pub struct Panel {
+    tab: usize,
+    started: bool,
+    git: Git,
+    detecting: Option<Receiver<Git>>,
+    account: Option<github::User>,
+    stored: bool,
+    restoring: bool,
+    job: Option<Receiver<Event>>,
+    cancel: Option<Sender<()>>,
+    code: Option<(String, String)>,
+    error: Option<Error>,
+    folder_error: bool,
+}
+impl Panel {
+    fn run(
+        &mut self,
+        ctx: &Context,
+        task: impl FnOnce() -> Result<Option<github::User>, Error> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(rx);
+        self.error = None;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(task().map(Event::Done).unwrap_or_else(Event::Failed));
+            ctx.request_repaint();
+        });
+    }
+    fn start(&mut self, ctx: &Context) {
+        self.started = true;
+        self.restoring = true;
+        let (tx, rx) = mpsc::channel();
+        self.detecting = Some(rx);
+        let wake = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(detect());
+            wake.request_repaint();
+        });
+        self.run(ctx, || {
+            vault::read()?
+                .map(|token| github::profile(&token))
+                .transpose()
+        });
+    }
+    fn login(&mut self, ctx: &Context) {
+        let (tx, rx) = mpsc::channel();
+        let (stop, cancel) = mpsc::channel();
+        self.cancel = Some(stop);
+        self.job = Some(rx);
+        self.error = None;
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            if let Err(e) = github::login(&tx, cancel, || ctx.request_repaint()) {
+                let _ = tx.send(Event::Failed(e));
+            }
+            ctx.request_repaint();
+        });
+    }
+    fn stop(&mut self) {
+        self.job = None;
+        self.cancel = None;
+        self.code = None;
+    }
+    pub fn poll(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.detecting
+            && let Ok(git) = rx.try_recv()
+        {
+            self.git = git;
+            self.detecting = None;
+        }
+        let Some(rx) = &self.job else { return };
+        let event = match rx.try_recv() {
+            Ok(Event::Code(code, url)) => {
+                self.code = Some((code, url));
+                ctx.request_repaint();
+                return;
+            }
+            Ok(e) => e,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => Event::Failed(Error::Service),
+        };
+        self.stop();
+        match event {
+            // Only the active receiver can commit a successful sign-in.
+            Event::Authorized(user, token) => self.run(ctx, move || {
+                vault::write(&token)?;
+                Ok(Some(user))
+            }),
+            Event::Done(user) => {
+                self.stored = user.is_some();
+                self.account = user;
+            }
+            Event::Failed(e) => {
+                if self.restoring && e != Error::Vault {
+                    self.stored = true;
+                }
+                self.error = Some(e);
+            }
+            Event::Code(..) => unreachable!(),
+        }
+        self.restoring = false;
+    }
+    fn github(&mut self, ui: &mut Ui, t: &Text, l: &SettingsText, s: &mut Settings) {
+        if !self.started {
+            self.start(ui.ctx());
+        }
+        if let Some(e) = self.error {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                match e {
+                    Error::Vault => l.vault,
+                    Error::Denied => l.denied,
+                    Error::Expired => l.expired,
+                    Error::Network => l.network,
+                    Error::Service => l.service,
+                },
+            );
+        }
+        if let Some((code, url)) = &self.code {
+            ui.label(l.hint);
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(code);
+                if ui.button(l.copy).clicked() {
+                    ui.ctx().copy_text(code.clone());
+                }
+                ui.hyperlink_to(l.verify, url);
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(u) = &self.account {
+                ui.strong(format!("@{}", u.login));
+            }
+            if self.job.is_some() {
+                ui.spinner();
+                if self.cancel.is_some() && ui.button(t.cancel).clicked() {
+                    self.stop();
+                }
+            } else {
+                if self.account.is_none() && ui.button(l.login).clicked() {
+                    self.login(ui.ctx());
+                }
+                if self.stored && self.job.is_none() && ui.button(l.logout).clicked() {
+                    self.run(ui.ctx(), || {
+                        vault::remove()?;
+                        Ok(None)
+                    });
+                }
+            }
+        });
+        ui.separator();
+        let user = self.account.as_ref();
+        let name = user
+            .map(|u| u.name.as_deref().unwrap_or(&u.login))
+            .unwrap_or(&self.git.name);
+        let email = user
+            .and_then(|u| u.email.as_deref())
+            .unwrap_or(&self.git.email);
+        for (label, value, hint) in [(l.name, &mut s.name, name), (l.email, &mut s.email, email)] {
+            ui.label(label);
+            let mut field = if value.is_empty() {
+                hint.to_owned()
+            } else {
+                value.clone()
+            };
+            if ui
+                .add(egui::TextEdit::singleline(&mut field).desired_width(360.))
+                .changed()
+            {
+                *value = field;
+            }
+        }
+        ui.label(l.visibility);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut s.public, false, l.private);
+            ui.selectable_value(&mut s.public, true, l.public);
+        });
+        ui.checkbox(&mut s.ignore, l.ignore);
+        ui.label(l.path);
+        let detected = self.git.path.to_string_lossy();
+        path_edit(
+            ui,
+            &mut s.git,
+            if detected.is_empty() {
+                l.auto
+            } else {
+                &detected
+            },
+            l.pick,
+            false,
+        );
+    }
+    pub fn show(&mut self, ui: &mut Ui, t: &Text, s: &mut Settings) {
+        let l = s.language.preferences();
+        ui.heading(egui::RichText::new(t.settings).size(28.));
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui| {
+            for (idx, label) in [l.general, l.git, l.editors, l.data]
+                .into_iter()
+                .enumerate()
+            {
+                ui.selectable_value(&mut self.tab, idx, label);
+            }
+        });
+        ui.add_space(8.);
+        egui::ScrollArea::vertical()
+            .id_salt(self.tab)
+            .show(ui, |ui| {
+                egui::Frame::group(ui.style())
+                    .inner_margin(14)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.;
+                        match self.tab {
+                            0 => {
+                                ui.strong(t.interface_language);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(
+                                        &mut s.language,
+                                        Language::English,
+                                        l.english,
+                                    );
+                                    ui.selectable_value(
+                                        &mut s.language,
+                                        Language::Russian,
+                                        l.russian,
+                                    );
+                                });
+                                ui.strong(t.theme);
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut s.light, false, t.dark);
+                                    ui.selectable_value(&mut s.light, true, t.light);
+                                });
+                                ui.label(l.scale);
+                                ui.add(
+                                    egui::Slider::new(&mut s.scale, 0.85..=1.5)
+                                        .step_by(0.05)
+                                        .fixed_decimals(2),
+                                );
+                                ui.label(l.font);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut s.pixel_everywhere, true, l.all);
+                                    ui.selectable_value(&mut s.pixel_everywhere, false, l.titles);
+                                });
+                                ui.separator();
+                                ui.label(l.folder);
+                                path_edit(ui, &mut s.folder, "", l.pick, true);
+                                ui.checkbox(&mut s.reopen, l.last);
+                            }
+                            1 => self.github(ui, t, &l, s),
+                            2 => {
+                                ui.strong(l.editor);
+                                path_edit(ui, &mut s.editor, l.system, l.pick, false);
+                                if ui.checkbox(&mut s.remember, l.filters).changed() && !s.remember
+                                {
+                                    s.filters = Filters::default();
+                                }
+                            }
+                            _ => {
+                                ui.heading(format!("Modklin {}", env!("CARGO_PKG_VERSION")));
+                                ui.hyperlink("https://github.com/Cashoffi/Modklin");
+                                ui.separator();
+                                if ui.button(l.open).clicked() {
+                                    self.folder_error = eframe::storage_dir("Modklin")
+                                        .and_then(|p| {
+                                            std::fs::create_dir_all(&p).ok()?;
+                                            Command::new("explorer.exe").arg(p).spawn().ok()
+                                        })
+                                        .is_none();
+                                }
+                                if self.folder_error {
+                                    ui.label(l.failed);
+                                }
+                                if ui.button(l.reset).clicked() {
+                                    s.reset();
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn restore(s: &Settings) -> Settings {
+        Settings::load(
+            Some(serde_json::to_string(s).unwrap()),
+            Language::English,
+            false,
+        )
+    }
+    #[test]
+    fn legacy_partial_reset() {
+        let legacy = Settings::load(None, Language::Russian, true);
+        assert!(legacy.light && legacy.language == Language::Russian);
+        let mut s = Settings::load(
+            Some(r#"{"unknown":7,"scale":2,"folder":"Мои сборки","reopen":true}"#.into()),
+            Language::Russian,
+            true,
+        );
+        assert_eq!(s.scale, 1.5);
+        assert!(s.ignore && !s.public && s.reopen);
+        assert_eq!(restore(&s), s);
+        s.reset();
+        assert_eq!(restore(&s), Settings::default());
+    }
+    #[test]
+    fn filters_roundtrip() {
+        let mut view = crate::recipe_view::RecipeView::default();
+        for hide_removed in [true, false] {
+            for show_readonly in [true, false] {
+                let filters = Filters {
+                    hide_removed,
+                    show_readonly,
+                };
+                view.restore_filters(filters);
+                let mut s = Settings {
+                    remember: true,
+                    filters: view.filters(),
+                    ..Default::default()
+                };
+                let mut reopened = crate::recipe_view::RecipeView::default();
+                reopened.restore_filters(restore(&s).filters);
+                let root = tempfile::tempdir().unwrap();
+                reopened.load_dump(root.path().to_owned());
+                assert_eq!(reopened.filters(), filters);
+                s.remember = false;
+                assert_eq!(restore(&s).filters, Filters::default());
+            }
+        }
+    }
+    #[test]
+    fn settings_tabs_both_languages() {
+        for language in [Language::Russian, Language::English] {
+            let ctx = Context::default();
+            let mut panel = Panel {
+                started: true,
+                ..Default::default()
+            };
+            let mut s = Settings {
+                language,
+                ..Default::default()
+            };
+            for tab in 0..4 {
+                panel.tab = tab;
+                let output = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| panel.show(ui, language.text(), &mut s));
+                });
+                assert!(!output.shapes.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn cancelled_job_cannot_commit() {
+        let (tx, rx) = mpsc::channel();
+        let mut panel = Panel {
+            job: Some(rx),
+            ..Default::default()
+        };
+        panel.stop();
+        let user = github::User {
+            login: "sample".into(),
+            name: None,
+            email: None,
+        };
+        assert!(tx.send(Event::Authorized(user, "sample".into())).is_err());
+        assert!(panel.account.is_none());
+    }
+}
+
+fn path_edit(ui: &mut Ui, path: &mut PathBuf, hint: &str, pick: &str, folder: bool) {
+    ui.horizontal_wrapped(|ui| {
+        let mut value = path.to_string_lossy().into_owned();
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut value)
+                    .desired_width((ui.available_width() - 100.).clamp(100., 430.))
+                    .hint_text(hint),
+            )
+            .changed()
+        {
+            *path = value.into();
+        }
+        if ui.button(pick).clicked() {
+            let d = rfd::FileDialog::new();
+            if let Some(p) = if folder {
+                d.pick_folder()
+            } else {
+                d.add_filter("exe", &["exe"]).pick_file()
+            } {
+                *path = p;
+            }
+        }
+    });
+}

@@ -444,6 +444,16 @@ fn machine_row(
 }
 
 impl RecipeView {
+    pub fn filters(&self) -> crate::settings::Filters {
+        crate::settings::Filters {
+            hide_removed: self.browser.hide_removed,
+            show_readonly: self.browser.show_readonly,
+        }
+    }
+    pub fn restore_filters(&mut self, f: crate::settings::Filters) {
+        self.browser.hide_removed = f.hide_removed;
+        self.browser.show_readonly = f.show_readonly;
+    }
     pub fn load_dump(&mut self, game: PathBuf) {
         self.icons = None;
         self.textures.clear();
