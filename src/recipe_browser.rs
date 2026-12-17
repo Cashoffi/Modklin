@@ -1473,6 +1473,20 @@ impl RecipeView {
                         }
                         let mut changed = false;
                         let creating = b.creating();
+                        let mut remaining_outputs = b
+                            .slots
+                            .iter()
+                            .filter(|s| s.output() && !s.entries.is_empty())
+                            .count();
+                        let keep_output = b.editing
+                            && b.grid.is_none()
+                            && b.original_json.as_ref().is_some_and(|raw| {
+                                crate::recipe_patch::output_array(
+                                    raw,
+                                    b.edit_base.as_deref().unwrap_or(&r.slots),
+                                )
+                                .is_some()
+                            });
                         for (i, s) in b.slots.iter_mut().enumerate() {
                             let rect = rect_for(s, positions[i]);
                             if !rect.is_positive() {
@@ -1534,7 +1548,12 @@ impl RecipeView {
                                         && slot_contains)
                                 {
                                     b.selected = Some(i);
-                                    if !s.entries.is_empty() {
+                                    if !s.entries.is_empty()
+                                        && (!s.output() || !keep_output || remaining_outputs > 1)
+                                    {
+                                        if s.output() {
+                                            remaining_outputs -= 1;
+                                        }
                                         s.entries.clear();
                                         changed = true;
                                     }
@@ -1903,6 +1922,17 @@ impl RecipeView {
         let c = &d.categories[ci];
         let r = &c.recipes[ri];
         let b = &mut self.browser;
+        if b.grid.is_none() && b.original_json.is_some() {
+            let base_len = b.edit_base.as_ref().map_or(r.slots.len(), Vec::len);
+            while b.slots.len() > base_len
+                && b.slots
+                    .last()
+                    .is_some_and(|s| s.output() && s.entries.is_empty())
+            {
+                b.slots.pop();
+            }
+            b.selected = b.selected.filter(|&i| i < b.slots.len());
+        }
         if let Some(grid) = b.grid {
             self.draft.output = b.slots.last().and_then(|s| s.entries.first()).cloned();
             self.draft.custom = grid
@@ -1933,7 +1963,7 @@ impl RecipeView {
                 self.draft.output = b
                     .slots
                     .iter()
-                    .find(|s| s.output())
+                    .find(|s| s.output() && !s.entries.is_empty())
                     .and_then(|s| s.entries.first())
                     .cloned();
                 b.patch_failed = false;
@@ -2582,6 +2612,182 @@ mod tests {
                 raw["result"][0],
                 json!({"item":"minecraft:lapis_lazuli","chance":expected as f64 + 0.25})
             );
+        }
+    }
+
+    #[test]
+    fn crushing_edit_outputs_ru_en() {
+        use serde_json::json;
+        let raw = json!({"type":"create:crushing","processing_time":250,"ingredients":[{"item":"demo:ore"}],
+            "results":[{"id":"demo:copper","count":5,"components":{"demo:grade":3}},{"id":"demo:copper","chance":0.25},{"id":"demo:stone","chance":0.125}]});
+        let data = Arc::new(bridge_catalog(
+            json!([{"id":"demo:crush","source":"recipe_manager","raw_json":raw,
+            "slots":[{"kind":"item","role":"input","id":"demo:ore"},
+                {"kind":"item","role":"output","id":"demo:copper","count":5},
+                {"kind":"item","role":"output","id":"demo:copper","chance":0.25},
+                {"kind":"item","role":"output","id":"demo:stone","chance":0.125}]}]),
+            json!([]),
+        ));
+        for lang in [Language::Russian, Language::English] {
+            let t = lang.text();
+            let mut view = RecipeView::default();
+            view.browser.data = Some(data.clone());
+            view.browser.filter(None);
+            view.browser.current = Some((0, 0));
+            view.browser.slots = data.categories[0].recipes[0].slots.clone();
+            view.draft = Draft {
+                kind: Kind::Custom,
+                custom: raw.to_string(),
+                replaces: true,
+                ..Default::default()
+            };
+            view.browser.editing = true;
+            view.browser.bind_original(&view.draft);
+            view.browser.selected = Some(2);
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let click = |view: &mut RecipeView, label: &str| {
+                let frame = |view: &mut RecipeView, events| {
+                    ctx.run(
+                        RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().show(ctx, |ui| view.output_controls(ui, t));
+                        },
+                    )
+                };
+                let pos = crate::item_picker::item_position(&frame(view, vec![]), label).unwrap();
+                for pressed in [true, false] {
+                    frame(
+                        view,
+                        vec![
+                            Event::PointerMoved(pos),
+                            Event::PointerButton {
+                                pos,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            let parse = |view: &RecipeView| {
+                serde_json::from_str::<serde_json::Value>(&view.draft.custom).unwrap()
+            };
+            click(&mut view, t.recipe_remove_output);
+            assert!(!view.browser.patch_failed);
+            let mut expected = raw.clone();
+            expected["results"].as_array_mut().unwrap().remove(1);
+            assert_eq!(parse(&view), expected);
+            let original = &data.categories[0].recipes[0].slots;
+            let mut projected = original.clone();
+            crate::recipe_patch::project_slots("create:crushing", &view.draft, &mut projected);
+            assert_eq!(projected.len(), 3);
+            assert_eq!(projected[2].entries, ["demo:stone"]);
+            view.held = Some("demo:gold".into());
+            click(&mut view, t.recipe_add_output);
+            let i = view.browser.selected.unwrap();
+            assert!(crate::recipe_patch::editable_chance(
+                &raw, original, i, &data.tags
+            ));
+            view.browser.slots[i].set_output_percent(2, 50., false);
+            view.sync_browser_slots();
+            expected["results"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"demo:gold","count":2,"chance":0.5}));
+            assert_eq!(parse(&view), expected);
+            crate::recipe_patch::project_slots("create:crushing", &view.draft, &mut projected);
+            assert_eq!(projected[3].entries, ["demo:gold"]);
+            assert_eq!(projected[3].chance, 0.5);
+            view.discard_slot_edits();
+            assert_eq!(parse(&view), raw);
+            assert_eq!(view.browser.slots.len(), 4);
+            let mut reordered = original.clone();
+            reordered.swap(1, 2);
+            assert!(crate::recipe_patch::output_array(&raw, &reordered).is_none());
+        }
+    }
+
+    #[test]
+    fn mechanical_brush_drag_keeps_scroll_offset() {
+        use serde_json::json;
+        let raw = json!({"type":MECHANICAL,"pattern":["A"],"key":{"A":{"item":"demo:a"}},"result":{"id":"demo:x"}});
+        let mut view = RecipeView::default();
+        view.browser.data = Some(Arc::new(bridge_catalog(
+            json!([{"id":"demo:make","source":"recipe_manager","raw_json":raw}]),
+            json!([]),
+        )));
+        view.browser.filter(None);
+        view.browser.editing = true;
+        view.browser.current = Some((0, 0));
+        view.draft = Draft {
+            kind: Kind::Custom,
+            custom: raw.to_string(),
+            replaces: true,
+            ..Default::default()
+        };
+        view.browser.bind_original(&view.draft);
+        let (grid, mut slots) = MechanicalGrid::empty(9, 9);
+        slots[0].entries = vec!["demo:start".into()];
+        slots[81].entries = vec!["demo:x".into()];
+        view.browser.grid = Some(grid);
+        view.browser.slots = slots;
+        view.held = Some("demo:paint".into());
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let frame = |view: &mut RecipeView, events| {
+            let mut offset = 0.;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        offset = recipe_scroll(true)
+                            .max_height(440.)
+                            .show(ui, |ui| {
+                                view.dump_card(ui, Language::Russian.text(), None, &mut vec![]);
+                            })
+                            .state
+                            .offset
+                            .y;
+                    });
+                },
+            );
+            assert_eq!(offset, 0.);
+            out
+        };
+        let pos =
+            crate::item_picker::item_position(&frame(&mut view, vec![]), "demo:start").unwrap();
+        let below = pos + vec2(0., 144.);
+        for (button, start, end) in [
+            (PointerButton::Primary, below, pos),
+            (PointerButton::Secondary, below, pos),
+        ] {
+            let event = |pos, pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(
+                &mut view,
+                vec![Event::PointerMoved(start), event(start, true)],
+            );
+            frame(&mut view, vec![Event::PointerMoved(end)]);
+            frame(&mut view, vec![event(end, false)]);
+            for i in [0, 18] {
+                assert_eq!(
+                    view.browser.slots[i].entries.is_empty(),
+                    button == PointerButton::Secondary
+                );
+            }
         }
     }
 

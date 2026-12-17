@@ -415,6 +415,14 @@ fn machine_row(
     response.on_hover_text(format!("{kind}\n{example_id}\n{source}"))
 }
 
+// Dragging across recipe slots belongs to the brush, including on narrow layouts.
+fn recipe_scroll(editing: bool) -> ScrollArea {
+    ScrollArea::vertical().scroll_source(scroll_area::ScrollSource {
+        drag: !editing,
+        ..Default::default()
+    })
+}
+
 impl RecipeView {
     pub fn filters(&self) -> crate::settings::Filters {
         crate::settings::Filters {
@@ -2247,7 +2255,7 @@ impl RecipeView {
                 })
                 .inner
         };
-        let left_scroll = ScrollArea::vertical()
+        let left_scroll = recipe_scroll(self.browser.editing)
             .id_salt("recipe_builder")
             .max_height(height)
             .auto_shrink([false, false]);
@@ -3393,6 +3401,86 @@ impl RecipeView {
             });
     }
 
+    fn output_controls(&mut self, ui: &mut Ui, t: &Text) {
+        let b = &mut self.browser;
+        if b.grid.is_some() || !b.editing {
+            return;
+        }
+        let Some(base) = b
+            .edit_base
+            .as_deref()
+            .or_else(|| b.current_recipe().map(|r| r.slots.as_slice()))
+        else {
+            return;
+        };
+        let Some(raw) = b.original_json.as_ref() else {
+            return;
+        };
+        if crate::recipe_patch::output_array(raw, base).is_none() {
+            return;
+        }
+        let filled = b
+            .slots
+            .iter()
+            .filter(|s| s.output() && !s.entries.is_empty())
+            .count();
+        let selected = b.selected.filter(|&i| {
+            b.slots
+                .get(i)
+                .is_some_and(|s| s.output() && !s.entries.is_empty())
+        });
+        let brush = self
+            .held
+            .as_deref()
+            .filter(|id| recipes::valid_id(id) && !id.starts_with('#'));
+        let vacant = b
+            .slots
+            .iter()
+            .enumerate()
+            .skip(base.len())
+            .find_map(|(i, s)| (s.output() && s.entries.is_empty()).then_some(i));
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    brush.is_some() && filled < 32,
+                    mc_button(t.recipe_add_output).emerald(),
+                )
+                .on_disabled_hover_text(t.recipe_brush_hint)
+                .clicked()
+                && let Some(id) = brush
+            {
+                b.selected = if let Some(i) = vacant {
+                    let slot = &mut b.slots[i];
+                    slot.entries = vec![id.to_owned()];
+                    slot.count = 1;
+                    slot.chance = 1.;
+                    Some(i)
+                } else {
+                    crate::recipe_patch::append_output(&mut b.slots, id)
+                };
+                changed = true;
+            }
+            if ui
+                .add_enabled(
+                    filled > 1 && selected.is_some(),
+                    mc_button(t.recipe_remove_output).red(),
+                )
+                .clicked()
+                && let Some(i) = selected
+            {
+                b.slots[i].entries.clear();
+                b.selected = None;
+                changed = true;
+            }
+        });
+        if changed {
+            b.bonus_slot = None;
+            self.sync_browser_slots();
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn selected_slot_parameters(&mut self, ui: &mut Ui, t: &Text, i: usize) {
         let b = &mut self.browser;
         let original = b
@@ -3475,6 +3563,7 @@ impl RecipeView {
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                self.output_controls(ui, t);
                 let is_crafting = self
                     .browser
                     .category_id()
@@ -3853,7 +3942,7 @@ impl RecipeView {
             } else {
                 (col_h - row_height - 104.).max(100.)
             };
-            let center_scroll = ScrollArea::vertical()
+            let center_scroll = recipe_scroll(editing)
                 .id_salt("recipe_center_browser_scroll")
                 .max_height(max_card);
             let center_scroll = if reset_scroll {
@@ -4305,7 +4394,7 @@ impl RecipeView {
             })
             .inner
         } else {
-            ScrollArea::vertical()
+            recipe_scroll(self.browser.editing)
                 .id_salt("recipe_browser_narrow_scroll")
                 .max_height(height)
                 .show(ui, |ui| {

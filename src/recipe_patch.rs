@@ -260,7 +260,130 @@ fn can_set_chance(raw: &Value, field: &crate::recipes::MachineSlot, before: &Slo
                     .is_some_and(|ty| ty.starts_with("thermal:"))))
 }
 
+// A structural edit needs a one-to-one mapping, including repeated drops
+// such as the guaranteed and probabilistic crushed copper in Create.
+pub fn output_array<'a>(raw: &'a Value, original: &[Slot]) -> Option<(&'static str, &'a Value)> {
+    if requires_raw(raw) || raw["type"] == MECHANICAL {
+        return None;
+    }
+    let mut keys = ["results", "outputs", "result", "output"]
+        .into_iter()
+        .filter(|k| raw.get(*k).is_some());
+    let key = keys.next()?;
+    let rows = raw[key].as_array()?;
+    let outputs: Vec<_> = original.iter().filter(|s| s.output()).collect();
+    if keys.next().is_some() || rows.is_empty() || rows.len() > 32 || rows.len() != outputs.len() {
+        return None;
+    }
+    for (i, (row, slot)) in rows.iter().zip(&outputs).enumerate() {
+        if slot.material() != crate::recipe_dump::Material::Item || slot.entries.len() != 1 {
+            return None;
+        }
+        let id = &slot.entries[0];
+        let value = row
+            .as_str()
+            .or(row["id"].as_str())
+            .or(row["item"].as_str())
+            .or(row["item"]["id"].as_str())?;
+        if value != id || row.get("fluid").is_some() || row.get("chemical").is_some() {
+            return None;
+        }
+        if outputs.iter().filter(|s| s.entries == slot.entries).count() > 1 {
+            let count = row["count"]
+                .as_u64()
+                .or(row["item"]["count"].as_u64())
+                .unwrap_or(1);
+            let chance = crate::recipe_ir::output_chance(row).unwrap_or(1.);
+            // Equal-looking drops with different hidden metadata cannot be identified safely.
+            if outputs[..i].iter().enumerate().any(|(j, other)| {
+                other.entries == slot.entries
+                    && other.count == slot.count
+                    && (other.chance - slot.chance).abs() < 1e-6
+                    && rows[j] != *row
+            }) {
+                return None;
+            }
+            if count != slot.count || (chance - slot.chance).abs() > 1e-6 {
+                return None;
+            }
+        }
+    }
+    Some((key, &rows[0]))
+}
+
+pub fn append_output(slots: &mut Vec<Slot>, id: &str) -> Option<usize> {
+    let mut slot = slots.iter().rev().find(|s| s.output())?.clone();
+    slot.extra.clear();
+    slot.kind = "item".into();
+    slot.entries = vec![id.to_owned()];
+    slot.count = 1;
+    slot.chance = 1.;
+    slot.x = slot.x.saturating_add_unsigned(slot.width.max(18));
+    if slot.x > 180 {
+        slot.x = 4;
+        slot.y = slots
+            .iter()
+            .map(|s| s.y.saturating_add_unsigned(s.height))
+            .max()?
+            .saturating_add(2);
+    }
+    slot.width = 18;
+    slot.height = 18;
+    slots.push(slot);
+    Some(slots.len() - 1)
+}
+
+fn new_output(sample: &Value, slot: &Slot) -> Option<Value> {
+    let id = slot.entries.first()?;
+    if !crate::recipes::valid_id(id)
+        || slot.entries.len() != 1
+        || !slot.output()
+        || slot.material() != crate::recipe_dump::Material::Item
+    {
+        return None;
+    }
+    let mut row = if sample.is_string() {
+        return (slot.count == 1 && slot.chance == 1.).then(|| json!(id));
+    } else if sample["item"].is_object() {
+        json!({"item":{"id":id}})
+    } else if sample["item"].is_string() {
+        json!({"item":id})
+    } else {
+        json!({"id":id})
+    };
+    if slot.count != 1 || sample.get("count").is_some() || sample["item"].get("count").is_some() {
+        if sample["item"].is_object() && sample.get("count").is_none() {
+            row["item"]["count"] = json!(slot.count)
+        } else {
+            row["count"] = json!(slot.count)
+        }
+    }
+    if slot.chance != 1. {
+        let key = crate::recipe_ir::CHANCE_KEYS
+            .into_iter()
+            .find(|k| sample.get(*k).is_some())
+            .unwrap_or("chance");
+        row[key] = json!(slot.chance);
+    }
+    Some(row)
+}
+
 pub fn editable_chance(raw: &Value, original: &[Slot], index: usize, tags: &Tags) -> bool {
+    if let Some((_, sample)) = output_array(raw, original) {
+        if index >= original.len() {
+            return sample.is_object();
+        }
+        if original[index].output() {
+            let n = original[..index].iter().filter(|s| s.output()).count();
+            return crate::recipes::parse_machine_template(raw)
+                .and_then(|t| {
+                    t.results
+                        .get(n)
+                        .map(|field| can_set_chance(raw, field, &original[index]))
+                })
+                .unwrap_or(false);
+        }
+    }
     let Some(slot) = original.get(index).filter(|s| s.output()) else {
         return false;
     };
@@ -298,7 +421,18 @@ pub fn patch_original(
         set_machine_slot_id,
     };
     let mut json = raw.clone();
-    if requires_raw(raw) || original.len() != edited.len() {
+    let added = edited.get(original.len()..)?;
+    let removed: Vec<_> = original
+        .iter()
+        .zip(edited)
+        .filter(|(s, _)| s.output())
+        .enumerate()
+        .filter_map(|(i, (old, new))| {
+            (!old.entries.is_empty() && new.entries.is_empty()).then_some(i)
+        })
+        .collect();
+    let structural = !added.is_empty() || !removed.is_empty();
+    if requires_raw(raw) {
         return None;
     }
     let vanilla = craft_mode(&json);
@@ -332,6 +466,9 @@ pub fn patch_original(
             .filter(|(s, _)| s.role == if output { "output" } else { "input" })
             .collect();
         for (index, &(before, after)) in pairs.iter().enumerate() {
+            if output && removed.contains(&index) {
+                continue;
+            }
             if before.entries == after.entries
                 && before.count == after.count
                 && before.chance == after.chance
@@ -404,6 +541,19 @@ pub fn patch_original(
             }
         }
     }
+    if structural {
+        let (key, sample) = output_array(raw, original)?;
+        let rows = json[key].as_array_mut()?;
+        for i in removed.into_iter().rev() {
+            rows.remove(i);
+        }
+        for slot in added.iter().filter(|s| !s.entries.is_empty()) {
+            rows.push(new_output(sample, slot)?);
+        }
+        if rows.is_empty() || rows.len() > 32 {
+            return None;
+        }
+    }
     serde_json::to_string_pretty(&json).ok()
 }
 
@@ -439,6 +589,32 @@ pub fn project_slots(category: &str, draft: &Draft, slots: &mut Vec<Slot>) -> Op
     {
         slots.clone_from(cells);
         return Some(*grid);
+    }
+    // A saved replacement can have a different number of drops than the dump.
+    if !requires_raw(&raw)
+        && let Some(ptr) = &template.results_array
+        && let Some(rows) = raw.pointer(ptr).and_then(Value::as_array)
+        && !rows.is_empty()
+        && rows.len() == template.results.len()
+        && template.results.iter().all(|f| {
+            f.array_pointer.as_ref() == Some(ptr) && matches!(f.id_key.as_str(), "item" | "id" | "")
+        })
+        && slots
+            .iter()
+            .filter(|s| s.output())
+            .all(|s| s.material() == crate::recipe_dump::Material::Item)
+    {
+        let mut n = 0;
+        slots.retain(|s| {
+            if !s.output() {
+                return true;
+            }
+            n += 1;
+            n <= rows.len()
+        });
+        for field in template.results.iter().skip(n) {
+            append_output(slots, &field.id)?;
+        }
     }
     let nine = slots.iter().filter(|s| s.role == "input").count() == 9;
     for (role, fields) in [
