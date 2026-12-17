@@ -754,3 +754,304 @@ pub fn paint_pin(p: &Painter, r: Rect, c: Color32) {
         p.line_segment([o + vec2(a.0, a.1), o + vec2(b.0, b.1)], Stroke::new(w, c));
     }
 }
+
+// Each cell is a filled vector square. Snap the grid once to physical pixels
+// so adjoining faces share edges even at fractional UI scales.
+fn tool_pixels(tool: crate::config_editor::Tool) -> &'static [&'static [u8; 14]] {
+    use crate::config_editor::{Tool::*, ToolScreen::*};
+    match tool {
+        Recipes => &[
+            b".oooooooooooo.",
+            b".oYYYYYYYYYYg.",
+            b".oYrrGrrGrrGg.",
+            b".oYrrGrrGrrGg.",
+            b".oYGGGGGGGGGg.",
+            b".oYrrGrrGrrGg.",
+            b".oYrrGrrGrrGg.",
+            b".oYGGGGGGGGGg.",
+            b".oYrrGrrGrrGg.",
+            b".oYrrGrrGrrGg.",
+            b".oYGGGGGGGGGg.",
+            b".rrrrrrrrrrrr.",
+            b".ooorGYYGrooo.",
+            b".rrrroooorrrr.",
+        ],
+        Unifier => &[
+            b".....WWWWWW...",
+            b"....WSSSSSWs..",
+            b"...WSSSSSWss..",
+            b"..WWWWWWWsss..",
+            b"..sSSSSSsss...",
+            b"..ssssssss....",
+            b"......YYYYYY..",
+            b".....YGGGGGYg.",
+            b"....YGGGGGYgg.",
+            b"...YYYYYYYggg.",
+            b"...gGGGGGggg..",
+            b"...gggggggg...",
+        ],
+        Startup => &[
+            b"......CC......",
+            b"....CCWWCC....",
+            b"..CCWWCCCCCC..",
+            b".CWWCCCCCCBBC.",
+            b".CCCCCCCBBCbb.",
+            b".CBBCCCBCbbbb.",
+            b".CBBBBCbbbbbb.",
+            b".CBCBBCbbbBbb.",
+            b".CBBBBBbbBBbb.",
+            b".CBBBBBbbbbbb.",
+            b"..CBBBBbbbbb..",
+            b"....CBBbbb....",
+            b"......Bb......",
+        ],
+        Viewer => &[
+            b"...SSSSS......",
+            b"..SWWWWWS.....",
+            b".SWCCCCCBs....",
+            b".SCWBBBBCs....",
+            b".SCWBBbBCs....",
+            b".SCBBbbBCs....",
+            b".SCBbbbBCs....",
+            b"..sCCCCCsb....",
+            b"...sssssWSb...",
+            b"........sWSo..",
+            b".........roGo.",
+            b"..........roGo",
+            b"...........roo",
+            b"............r.",
+        ],
+        Tags => &[
+            b"........ooo...",
+            b".......o...o..",
+            b"..YYYYYYGG..o.",
+            b".YYYYYGGGGG.o.",
+            b".YYGGGGG..GGo.",
+            b".YGGGGGG..GGg.",
+            b".YGGGGGGGGGGg.",
+            b".YGGGGGGGGGg..",
+            b"..YGGGGGGGg...",
+            b"...YGGGGGg....",
+            b"....YGGGg.....",
+            b".....YGg......",
+            b"......g.......",
+        ],
+        Worldgen => &[
+            b"...CCCCC......",
+            b".....CBBCC....",
+            b"......bbBCG...",
+            b".......bGYoC..",
+            b".......GYrbBC.",
+            b"......GYr..bC.",
+            b".....GYr...bC.",
+            b"....GYr.....C.",
+            b"...GYr......C.",
+            b"..GYr.........",
+            b".oYr..........",
+            b".or...........",
+            b".r............",
+        ],
+        Quests => &[
+            b"..gggggggggg..",
+            b".gYYYYYYYYYYg.",
+            b".gGWWWWWWgGGg.",
+            b".gGWWWWWWggg..",
+            b"..GWrorrWG....",
+            b"..GWWWWWWG....",
+            b"..GWrrooWG....",
+            b"..GWWWWWRRR...",
+            b"..GWrroRRYRR..",
+            b"..GWWWWWRRR...",
+            b".gGGGGGGGRR...",
+            b".gYYYYYYYgR...",
+            b"..ggggggg.....",
+        ],
+        Stages => &[
+            b"....SSSSSS....",
+            b"...SW....Ss...",
+            b"..SW......Ss..",
+            b"..SS......Ss..",
+            b"..SS......Ss..",
+            b".YYYYYYYYYYYg.",
+            b".YGGGGGGGGGGg.",
+            b".YGGGGrrGGGGg.",
+            b".YGGGrrrrGGGg.",
+            b".YGGGGrrGGGGg.",
+            b".YGGGGrrGGGGg.",
+            b".YGGGGGGGGGGg.",
+            b".gggggggggggg.",
+        ],
+        Dialog(Patchouli) => &[
+            b"...MMMMMMMMM..",
+            b"..MEEEEEEEEe..",
+            b".MEEEEEEEEee..",
+            b".MEEMMMMeEee..",
+            b".MEEMYYMeEee..",
+            b".MEEMYYMeEee..",
+            b".MEEMMMMeEee..",
+            b".MEEEEEEEEee..",
+            b".MEEEEEEEEee..",
+            b".eeeeeeeeeee..",
+            b".eYYYYWWWWWe..",
+            b".eSSSSSSSSSe..",
+            b".eeeeeeeRRee..",
+            b"........RR....",
+        ],
+        Dialog(Advancements) => &[
+            b"...YYYYYYYY...",
+            b".YYYGGGGGGGgg.",
+            b".Y.YGGYYGGg.g.",
+            b".Y.YGGYYGGg.g.",
+            b".Y.YGGYGGGg.g.",
+            b"..YgGGGGGGgg..",
+            b"...ggGGGGgg...",
+            b".....gGGg.....",
+            b"......Gg......",
+            b".....YGGg.....",
+            b"....gggggg....",
+            b"...oXXXXXXr...",
+            b"...oXYYYYXr...",
+            b"...rrrrrrrr...",
+        ],
+        Dialog(WorldRules) => &[
+            b".....SSSS.....",
+            b"..SS.SWWs.SS..",
+            b".SWSSSWWSSSWs.",
+            b".SSSSSSSSSSSs.",
+            b"..SSSssssSSs..",
+            b".SSSs....sSSs.",
+            b".SWSs....sSWs.",
+            b".SWSs....sSWs.",
+            b".SSSs....sSSs.",
+            b"..SSSssssSSs..",
+            b".SSSSSSSSSSSs.",
+            b".sSSSSSSSSSSs.",
+            b"..ss.sSSs.ss..",
+            b".....ssss.....",
+        ],
+        Dialog(StarterKit) => &[
+            b".....oooo.....",
+            b"....o....r....",
+            b"...YYYYYYYY...",
+            b"..YGGGGGGGGg..",
+            b".oGooooooooGo.",
+            b".oGoRRRRRRoGo.",
+            b".oGoRrrrrRoGo.",
+            b".ooorrrrrrooo.",
+            b".oooYYYYYYooo.",
+            b".ooYrGGGGrgoo.",
+            b".ooYrGYYGrgoo.",
+            b".ooYrGGGGrgoo.",
+            b".rooggggggoor.",
+            b"..rrrrrrrrrr..",
+        ],
+        Dialog(Trades) => &[
+            b".....MMMM.....",
+            b"...MMWWWWMM...",
+            b"..MWMEEEEEMe..",
+            b".MWMEEEEEEEMe.",
+            b".MWMEMMMMEEMe.",
+            b".MWMEMEEMEEMe.",
+            b".MWMEEMEEEEMe.",
+            b".MEMEEEEEEEMe.",
+            b".MEEMEEEEEeMe.",
+            b".eEEEMMMMeeEe.",
+            b"..eEEEEeeeEe..",
+            b"...eeEEEEee...",
+            b".....eeee.....",
+        ],
+        Loot => &[
+            b"..YYYYYYYYYY..",
+            b".YGGGGGGGGGGg.",
+            b".Yoooooooooog.",
+            b".YoGGGGGGGGog.",
+            b".YoGGGGGGGGog.",
+            b".rrrrSSSSrrrr.",
+            b".rrrrSWWSrrrr.",
+            b".YoooSWWSooog.",
+            b".YoGGssssGGog.",
+            b".YoGGGGGGGGog.",
+            b".YoGGGGGGGGog.",
+            b".Yoooooooooog.",
+            b".rrrrrrrrrrrr.",
+        ],
+    }
+}
+
+pub fn paint_tool(p: &Painter, slot: Rect, tool: crate::config_editor::Tool) {
+    let rows = tool_pixels(tool);
+    let scale = p.pixels_per_point();
+    let step = (2. * scale).round().max(1.);
+    let size = vec2(14., rows.len() as f32) * step;
+    let origin = (slot.center().to_vec2() * scale - size * 0.5).round();
+    let mut mesh = Mesh::default();
+    for (y, row) in rows.iter().enumerate() {
+        for (x, &cell) in row.iter().enumerate() {
+            let color = match cell {
+                b'.' => continue,
+                b'W' => Color32::from_rgb(0xff, 0xfc, 0xe6),
+                b'S' => Color32::from_rgb(0xc2, 0xd5, 0xe5),
+                b's' => Color32::from_rgb(0x6c, 0x84, 0x9d),
+                b'C' => Color32::from_rgb(0x87, 0xf4, 0xfa),
+                b'B' => Color32::from_rgb(0x37, 0xbd, 0xde),
+                b'b' => Color32::from_rgb(0x22, 0x68, 0x93),
+                b'M' => Color32::from_rgb(0xad, 0xff, 0xb1),
+                b'E' => Color32::from_rgb(0x39, 0xd8, 0x86),
+                b'e' => Color32::from_rgb(0x13, 0x80, 0x61),
+                b'Y' => Color32::from_rgb(0xff, 0xf3, 0x99),
+                b'G' => Color32::from_rgb(0xff, 0xbf, 0x42),
+                b'g' => Color32::from_rgb(0xba, 0x68, 0x25),
+                b'o' => Color32::from_rgb(0xc1, 0x82, 0x48),
+                b'r' => Color32::from_rgb(0x74, 0x3f, 0x2b),
+                b'R' => Color32::from_rgb(0xec, 0x51, 0x45),
+                b'X' => Color32::from_rgb(0x88, 0x55, 0x39),
+                _ => unreachable!("unknown icon color"),
+            };
+            let min = origin + vec2(x as f32, y as f32) * step;
+            mesh.add_colored_rect(
+                Rect::from_min_max(
+                    (min / scale).to_pos2(),
+                    ((min + Vec2::splat(step)) / scale).to_pos2(),
+                ),
+                color,
+            );
+        }
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+#[test]
+fn catalog_icons_are_distinct_and_centered() {
+    use crate::config_editor::{Tool::*, ToolScreen::*};
+    let mut seen = std::collections::HashSet::new();
+    for tool in [
+        Recipes,
+        Unifier,
+        Startup,
+        Viewer,
+        Tags,
+        Worldgen,
+        Quests,
+        Stages,
+        Dialog(Patchouli),
+        Dialog(Advancements),
+        Dialog(WorldRules),
+        Dialog(StarterKit),
+        Dialog(Trades),
+        Loot,
+    ] {
+        let rows = tool_pixels(tool);
+        assert!(seen.insert(rows));
+        assert!((12..=14).contains(&rows.len()));
+        let mut bounds = Rect::NOTHING;
+        for (y, row) in rows.iter().enumerate() {
+            for (x, &cell) in row.iter().enumerate() {
+                if cell != b'.' {
+                    bounds.extend_with(pos2(x as f32, y as f32));
+                }
+            }
+        }
+        assert!((bounds.center().x - 6.5).abs() <= 1.);
+        assert!((bounds.center().y - (rows.len() - 1) as f32 * 0.5).abs() <= 1.);
+    }
+}

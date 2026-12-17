@@ -254,6 +254,121 @@ fn badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
         });
 }
 
+pub fn project_header(
+    ui: &mut egui::Ui,
+    t: &Text,
+    query: &mut String,
+    sort: &mut SortOrder,
+    can_open: bool,
+) -> bool {
+    let title = RichText::new(t.projects)
+        .size(26.)
+        .strong()
+        .color(ui.visuals().strong_text_color());
+    if ui.available_width() < 720. {
+        ui.label(title);
+        return project_controls(ui, t, query, sort, can_open);
+    }
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 34.),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(title);
+            project_controls(ui, t, query, sort, can_open)
+        },
+    )
+    .inner
+}
+
+fn project_controls(
+    ui: &mut egui::Ui,
+    t: &Text,
+    query: &mut String,
+    sort: &mut SortOrder,
+    can_open: bool,
+) -> bool {
+    use crate::ui::mc_theme::{BUTTON_HEIGHT, mc_button};
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), BUTTON_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = BUTTON_HEIGHT;
+            let add = ui.add_enabled(can_open, mc_button(t.home_add_pack).emerald());
+            let label = match sort {
+                SortOrder::Recent => t.home_sort_recent,
+                SortOrder::Name => t.home_sort_name,
+            };
+            let _combo = egui::ComboBox::from_id_salt("home_sort_combo")
+                .width(160.)
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(sort, SortOrder::Recent, t.home_sort_recent);
+                    ui.selectable_value(sort, SortOrder::Name, t.home_sort_name);
+                })
+                .response;
+            let width = (ui.available_width() - 16. - ui.spacing().item_spacing.x).clamp(64., 210.);
+            let _search = ui.add(
+                egui::TextEdit::singleline(query)
+                    .desired_width(width - 16.)
+                    .min_size(vec2(width, BUTTON_HEIGHT))
+                    .margin(Margin::symmetric(8, 3))
+                    .vertical_align(egui::Align::Center)
+                    .hint_text(t.home_search_projects),
+            );
+            let (icon, _) = ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
+            design::paint_search(ui.painter(), icon, ui.visuals().weak_text_color());
+            #[cfg(test)]
+            {
+                assert!(
+                    _search.rect.right() < _combo.rect.left()
+                        && _combo.rect.right() < add.rect.left()
+                );
+                for r in [_search.rect, _combo.rect] {
+                    assert!(
+                        (r.height() - add.rect.height()).abs() <= 1.,
+                        "{r:?} vs {:?}",
+                        add.rect
+                    );
+                }
+                for r in [_search.rect, _combo.rect, icon] {
+                    assert!(
+                        (r.center().y - add.rect.center().y).abs() < 1.,
+                        "{r:?} vs {:?}",
+                        add.rect
+                    );
+                }
+            }
+            add.clicked()
+        },
+    )
+    .inner
+}
+
+#[test]
+fn projects_header_controls_align_in_both_languages() {
+    for language in [
+        crate::locale::Language::Russian,
+        crate::locale::Language::English,
+    ] {
+        let ctx = egui::Context::default();
+        crate::design::apply_theme(&ctx, false);
+        for width in [580., 1040., 1700.] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(width);
+                    project_header(
+                        ui,
+                        language.text(),
+                        &mut String::new(),
+                        &mut SortOrder::Recent,
+                        true,
+                    );
+                });
+            });
+        }
+    }
+}
+
 pub fn show_recent(
     ui: &mut egui::Ui,
     text: &Text,

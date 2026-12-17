@@ -385,53 +385,16 @@ impl Modklin {
             self.open(context, dropped);
         }
 
-        // Top Header Bar
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(text.projects)
-                    .size(26.0)
-                    .strong()
-                    .color(ui.visuals().strong_text_color()),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let add_btn = crate::ui::mc_theme::mc_button(text.home_add_pack).emerald();
-                if ui.add_enabled(can_open, add_btn).clicked()
-                    && let Some(path) = self.settings.dialog().pick_folder()
-                {
-                    self.open(context, path);
-                }
-
-                let sort_label = match self.home_sort {
-                    home::SortOrder::Recent => text.home_sort_recent,
-                    home::SortOrder::Name => text.home_sort_name,
-                };
-                egui::ComboBox::from_id_salt("home_sort_combo")
-                    .width(155.)
-                    .selected_text(sort_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.home_sort,
-                            home::SortOrder::Recent,
-                            text.home_sort_recent,
-                        );
-                        ui.selectable_value(
-                            &mut self.home_sort,
-                            home::SortOrder::Name,
-                            text.home_sort_name,
-                        );
-                    });
-
-                ui.add_sized(
-                    [210., 30.],
-                    egui::TextEdit::singleline(&mut self.home_query)
-                        .hint_text(text.home_search_projects),
-                );
-                let (search_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
-                design::paint_search(ui.painter(), search_rect, ui.visuals().weak_text_color());
-            });
-        });
-
+        if home::project_header(
+            ui,
+            text,
+            &mut self.home_query,
+            &mut self.home_sort,
+            can_open,
+        ) && let Some(path) = self.settings.dialog().pick_folder()
+        {
+            self.open(context, path);
+        }
         if self.configs.dirty() {
             ui.add_space(6.0);
             ui.label(text.config_finish);

@@ -210,9 +210,7 @@ pub(crate) enum Tool {
 }
 
 fn tool_card(ui: &mut Ui, t: &Text, tool: Tool, title: &str, width: f32) -> Response {
-    use crate::{design::*, ui::mc_theme as mc};
-    use Tool::*;
-    use ToolScreen::*;
+    use crate::ui::mc_theme as mc;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 70.), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
     let desc = t.tool_description(tool);
@@ -228,26 +226,7 @@ fn tool_card(ui: &mut Ui, t: &Text, tool: Tool, title: &str, width: f32) -> Resp
     }
     let slot = Rect::from_center_size(rect.left_center() + vec2(34., 0.), Vec2::splat(46.));
     mc::mc_slot(p, slot, false, false);
-    let mint = Color32::from_rgb(125, 215, 154);
-    let sky = Color32::from_rgb(133, 202, 255);
-    let amber = Color32::from_rgb(250, 193, 96);
-    let (icon, color): (fn(&Painter, Rect, Color32), Color32) = match tool {
-        Recipes => (paint_grid, sky),
-        Unifier => (paint_copy, mint),
-        Startup => (paint_diamond, amber),
-        Viewer => (paint_search, sky),
-        Tags => (paint_folder, amber),
-        Worldgen => (paint_pin, mint),
-        Quests => (paint_book, amber),
-        Stages => (paint_lock, sky),
-        Dialog(Patchouli) => (paint_pencil, mint),
-        Dialog(Advancements) => (|p, r, c| paint_star(p, r, true, c), amber),
-        Dialog(WorldRules) => (paint_gear, sky),
-        Dialog(StarterKit) => (paint_archive, amber),
-        Dialog(Trades) => (paint_diamond, mint),
-        Loot => (paint_archive, sky),
-    };
-    icon(p, slot.shrink(10.), color);
+    crate::design::paint_tool(p, slot, tool);
     let x = slot.right() + 11.;
     let space = rect.right() - x - 9.;
     let mut clipped = false;
