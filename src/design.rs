@@ -89,18 +89,18 @@ pub fn navigation_locked(ui: &mut Ui, target: Page, label: &str, subtitle: &str)
     icon(
         ui.painter(),
         target,
-        r.left_center() + vec2(12., -12.),
+        r.left_center() + vec2(12., -8.),
         Stroke::new(1.2_f32, muted),
     );
     ui.painter().text(
-        pos2(r.left() + 38., r.top() + 10.),
+        r.left_center() + vec2(38., -7.),
         Align2::LEFT_CENTER,
         label,
         TextStyle::Button.resolve(ui.style()),
         muted,
     );
     ui.painter().text(
-        pos2(r.left() + 38., r.top() + 24.),
+        r.left_center() + vec2(38., 7.),
         Align2::LEFT_CENTER,
         subtitle,
         FontId::proportional(10.5),

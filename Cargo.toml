@@ -7,7 +7,7 @@ license = "GPL-3.0-only"
 [dependencies]
 base64 = "0.22"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "persistence", "accesskit"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["meta", "syntax", "std", "nfa-pikevm", "hybrid", "unicode"] }
 rfd = { version = "0.15.4", default-features = false }
 serde = { version = "1", features = ["derive"] }

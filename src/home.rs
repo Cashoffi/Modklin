@@ -121,9 +121,71 @@ fn format_files_count(t: &Text, count: usize) -> String {
     format!("{count} {noun}")
 }
 
-fn paint_pack_emblem(ui: &mut egui::Ui, entry: &RecentProject) {
+type Textures = std::collections::HashMap<PathBuf, egui::TextureHandle>;
+#[derive(Default)]
+pub struct ProjectIcons {
+    textures: Textures,
+    pending: Option<std::sync::mpsc::Receiver<Textures>>,
+    loaded: bool,
+    focused: bool,
+}
+impl ProjectIcons {
+    pub fn invalidate(&mut self) {
+        self.loaded = false;
+    }
+    fn update(&mut self, ctx: &egui::Context, recent: &[RecentProject]) {
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            self.invalidate();
+        }
+        self.focused = focused;
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(textures) => self.textures = textures,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+            self.pending = None;
+        }
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let paths: Vec<_> = recent.iter().map(|p| p.source.clone()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut textures = Textures::default();
+            for path in paths {
+                if let Some(icon) = crate::prism::instance_icon(&path) {
+                    let size = [icon.width() as usize, icon.height() as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, icon.as_raw());
+                    textures.insert(
+                        path,
+                        ctx.load_texture("prism_icon", image, egui::TextureOptions::LINEAR),
+                    );
+                }
+            }
+            let _ = tx.send(textures);
+            ctx.request_repaint();
+        });
+    }
+}
+fn paint_pack_emblem(ui: &mut egui::Ui, entry: &RecentProject, icons: &ProjectIcons) {
     let (rect, _) = ui.allocate_exact_size(vec2(42., 42.), egui::Sense::hover());
     let painter = ui.painter_at(rect);
+    if let Some(texture) = icons.textures.get(&entry.source) {
+        let size = texture.size_vec2();
+        let dest = Rect::from_center_size(rect.center(), size * (rect.width() / size.max_elem()));
+        painter.image(
+            texture.id(),
+            dest,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+            Color32::WHITE,
+        );
+        return;
+    }
     let lower = entry.name.to_ascii_lowercase();
     let is_create = lower.contains("create");
     let is_tech = lower.contains("tech") || lower.contains("mek") || lower.contains("indus");
@@ -196,6 +258,7 @@ pub fn show_recent(
     ui: &mut egui::Ui,
     text: &Text,
     recent: &[RecentProject],
+    icons: &mut ProjectIcons,
     query: &str,
     sort: SortOrder,
     can_open: bool,
@@ -213,6 +276,7 @@ pub fn show_recent(
     }
 
     let q = query.trim().to_lowercase();
+    icons.update(ui.ctx(), recent);
     let mut indexed: Vec<(usize, &RecentProject)> = recent
         .iter()
         .enumerate()
@@ -263,7 +327,7 @@ pub fn show_recent(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            paint_pack_emblem(ui, entry);
+                            paint_pack_emblem(ui, entry, icons);
                             ui.add_space(8.);
 
                             let actions_w = 228.;
@@ -384,4 +448,54 @@ pub fn show_recent(
             }
         });
     action
+}
+
+#[test]
+fn recent_prism_icon_and_locked_navigation_in_both_languages() {
+    use crate::locale::Language;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("instance.cfg"), "iconKey=default").unwrap();
+    let recent = [RecentProject {
+        source: dir.path().to_owned(),
+        name: "Test".into(),
+        minecraft: None,
+        loader: None,
+        file_count: 0,
+        last_opened_unix: None,
+    }];
+    for language in [Language::Russian, Language::English] {
+        let t = language.text();
+        let ctx = egui::Context::default();
+        crate::design::apply_theme(&ctx, false);
+        let mut icons = ProjectIcons::default();
+        icons.invalidate();
+        icons.update(&ctx, &recent);
+        icons.textures = icons
+            .pending
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let texture = icons.textures[dir.path()].id();
+        let mut center = 0.;
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                center = ui.next_widget_position().y + crate::ui::mc_theme::ROW_HEIGHT / 2.;
+                design::navigation_locked(
+                    ui,
+                    crate::Page::Diagnostics,
+                    t.diagnostics,
+                    t.nav_no_pack,
+                );
+                show_recent(ui, t, &recent, &mut icons, "", SortOrder::Recent, true);
+            });
+        });
+        assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c) if c.radius>6. && (c.center.y-center).abs()<0.5)));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Mesh(m) if m.texture_id==texture))
+        );
+    }
 }

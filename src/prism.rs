@@ -27,8 +27,8 @@ struct PackComponent {
     version: Option<String>,
 }
 
-pub fn find(path: &Path) -> io::Result<Option<Instance>> {
-    let root = if matches!(
+fn instance_root(path: &Path) -> &Path {
+    if matches!(
         path.file_name().and_then(OsStr::to_str),
         Some("minecraft" | ".minecraft")
     ) && let Some(parent) = path.parent()
@@ -37,7 +37,11 @@ pub fn find(path: &Path) -> io::Result<Option<Instance>> {
         parent
     } else {
         path
-    };
+    }
+}
+
+pub fn find(path: &Path) -> io::Result<Option<Instance>> {
+    let root = instance_root(path);
     let Some(pack) = read_small(&root.join("mmc-pack.json"))? else {
         return Ok(None);
     };
@@ -92,6 +96,81 @@ pub fn find(path: &Path) -> io::Result<Option<Instance>> {
         loader,
         mod_loader: mod_loader.flatten(),
     }))
+}
+
+fn decode_icon(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.thumbnail(96, 96).into_rgba8())
+}
+
+fn builtin_icon(key: &str) -> Option<image::RgbaImage> {
+    let mut icons =
+        zip::ZipArchive::new(io::Cursor::new(include_bytes!("../assets/prism-icons.zip"))).ok()?;
+    let mut bytes = Vec::new();
+    icons
+        .by_name(&format!("{key}.png"))
+        .ok()?
+        .take(128 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    decode_icon(&bytes)
+}
+
+pub fn instance_icon(path: &Path) -> Option<image::RgbaImage> {
+    let root = instance_root(path);
+    let cfg = read_small(&root.join("instance.cfg")).ok().flatten();
+    if cfg.is_none() && !root.join("mmc-pack.json").is_file() {
+        return None;
+    }
+    let key = cfg
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| {
+            s.trim_start_matches('\u{feff}')
+                .lines()
+                .find_map(|line| line.strip_prefix("iconKey="))
+        })
+        .map(str::trim)
+        .unwrap_or("default");
+    if key.is_empty()
+        || key == "default"
+        || key.len() > 200
+        || key.contains(['/', '\\', ':', '\0'])
+        || matches!(key, "." | "..")
+    {
+        return builtin_icon("grass");
+    }
+    let launcher = root
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("icons"));
+    let appdata = std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("PrismLauncher/icons"));
+    for dir in launcher.into_iter().chain(
+        appdata
+            .filter(|_| root.parent().and_then(Path::file_name) != Some(OsStr::new("instances"))),
+    ) {
+        for ext in ["png", "webp", "jpg", "jpeg"] {
+            let path = dir.join(format!("{key}.{ext}"));
+            if let Ok(file) = File::open(path) {
+                const LIMIT: u64 = 4 * 1024 * 1024;
+                let mut bytes = Vec::new();
+                if file.take(LIMIT + 1).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() as u64 <= LIMIT
+                    && let Some(icon) = decode_icon(&bytes)
+                {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+    builtin_icon(key).or_else(|| builtin_icon("grass"))
 }
 
 fn read_small(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -285,6 +364,38 @@ fn rename_without_replacing(_from: &Path, _to: &Path) -> io::Result<()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    #[test]
+    fn prism_icons_follow_key_and_reject_invalid_files() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("instances/Example");
+        let icons = dir.path().join("icons");
+        fs::create_dir_all(root.join(".minecraft"))?;
+        fs::create_dir_all(&icons)?;
+        let cfg = root.join("instance.cfg");
+        assert!(instance_icon(&root).is_none());
+        fs::write(root.join("mmc-pack.json"), "{}")?;
+        fs::write(&cfg, "iconKey=default")?;
+        let grass = instance_icon(&root).unwrap();
+        assert_eq!(grass.dimensions(), (96, 96));
+        fs::write(&cfg, "iconKey=diamond")?;
+        assert_ne!(instance_icon(&root).unwrap(), grass);
+        let pixels = image::RgbaImage::from_pixel(32, 16, image::Rgba([1, 50, 90, 255]));
+        for ext in ["png", "webp"] {
+            let key = format!("modrinth_example_{ext}");
+            fs::write(&cfg, format!("\u{feff}iconKey={key}\r\n"))?;
+            let file = icons.join(format!("{key}.{ext}"));
+            pixels.save(&file).unwrap();
+            let icon = instance_icon(&root.join(".minecraft")).unwrap();
+            assert_eq!(icon.width(), 2 * icon.height());
+            assert_eq!(icon.get_pixel(0, 0), pixels.get_pixel(0, 0));
+            fs::write(file, b"bad")?;
+            assert_eq!(instance_icon(&root).unwrap(), grass);
+        }
+        pixels.save(dir.path().join("escape.png")).unwrap();
+        fs::write(&cfg, "iconKey=../escape")?;
+        assert_eq!(instance_icon(&root).unwrap(), grass);
+        Ok(())
+    }
     #[test]
     fn batch_checks_conflicts_and_preserves_deleted_files() -> io::Result<()> {
         let temp = tempfile::tempdir()?;

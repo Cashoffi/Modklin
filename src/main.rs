@@ -141,6 +141,7 @@ struct Modklin {
     git: git_view::GitView,
     page: Page,
     recent: Vec<home::RecentProject>,
+    project_icons: home::ProjectIcons,
     home_query: String,
     home_sort: home::SortOrder,
     project: Option<Project>,
@@ -221,6 +222,7 @@ impl Modklin {
             git: Default::default(),
             page: Page::Projects,
             recent,
+            project_icons: Default::default(),
             home_query: String::new(),
             home_sort: home::SortOrder::Recent,
             project: None,
@@ -340,6 +342,7 @@ impl Modklin {
                     );
                 }
                 home::remember(&mut self.recent, &project);
+                self.project_icons.invalidate();
                 self.project = Some(project);
                 if !watch
                     && self.page != Page::Settings
@@ -675,6 +678,7 @@ impl Modklin {
                 ui,
                 text,
                 &self.recent,
+                &mut self.project_icons,
                 &self.home_query,
                 self.home_sort,
                 can_open,
@@ -692,6 +696,7 @@ impl Modklin {
                 }
                 Some(home::Action::Forget(index)) => {
                     self.recent.remove(index);
+                    self.project_icons.invalidate();
                 }
                 None => {}
             },
