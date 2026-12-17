@@ -51,13 +51,7 @@ fn scope() -> BiomeSelector {
     BiomeSelector::Tag(format!("#{OVER}"))
 }
 fn child(ui: &mut Ui, id: &str, rect: Rect) -> Ui {
-    let mut c = ui.new_child(
-        UiBuilder::new()
-            .id_salt(id)
-            .max_rect(rect)
-            .layout(Layout::top_down(Align::Min)),
-    );
-    c.shrink_clip_rect(rect);
+    let mut c = crate::config_editor::pane(ui, id, rect);
     c.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
     c
 }
@@ -80,6 +74,7 @@ pub struct WorldgenView {
     saved: bool,
     catalog: Arc<Catalog>,
     rules: WorldgenPatchset,
+    baseline: WorldgenPatchset,
     backend: Backend,
     ores: bool,
     mob: Browser,
@@ -128,6 +123,7 @@ impl WorldgenView {
             self.loading = None;
             match result {
                 Ok((rules, c)) => {
+                    self.baseline = rules.clone();
                     self.rules = rules;
                     self.ore.selected = c
                         .features
@@ -139,6 +135,7 @@ impl WorldgenView {
                         self.ore.filter = 1;
                     }
                     self.catalog = Arc::new(c);
+                    self.cache = None;
                 }
                 Err(e) => {
                     self.error = Some(e);
@@ -154,6 +151,9 @@ impl WorldgenView {
             };
             self.saving = None;
             self.saved = result.is_ok();
+            if self.saved {
+                self.baseline = self.rules.clone();
+            }
             self.error = result.err();
         }
     }
@@ -181,11 +181,30 @@ impl WorldgenView {
         view.poll(ui.ctx());
         self.poll();
         let l = &t.wg;
-        let mut close = false;
+
         let busy = self.loading.is_some() || self.saving.is_some();
-        ui.horizontal(|ui| {
-            close = crate::ui::mc_theme::back(ui, t, true);
-            ui.heading(l.title);
+        let profile = view.profile;
+        if !self.cache.as_ref().is_some_and(|(rules, b, p, _)| {
+            rules == &self.rules && *b == self.backend && *p == profile
+        }) {
+            self.saved = false;
+            let plan = pack::export(&self.rules, &self.catalog, profile, self.backend);
+            self.cache = Some((self.rules.clone(), self.backend, profile, Arc::new(plan)));
+        }
+        let plan = self.cache.as_ref().unwrap().3.clone();
+        let valid = !plan
+            .warnings
+            .iter()
+            .any(|w| matches!(w, Warning::InvalidRule(_) | Warning::UnsupportedProfile));
+        let (close, save) = crate::config_editor::editor_header(
+            ui,
+            t,
+            l.title,
+            self.rules != self.baseline,
+            valid && mode.writable && !mode.busy && !busy && !self.failed,
+            t.loot.save,
+        );
+        ui.horizontal_wrapped(|ui| {
             if busy {
                 ui.spinner();
                 ui.ctx()
@@ -211,7 +230,7 @@ impl WorldgenView {
         ui.horizontal_wrapped(|ui| {
             crate::ui::mc_theme::choice(ui, &mut self.ores, false, l.mobs);
             crate::ui::mc_theme::choice(ui, &mut self.ores, true, l.ores);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 for (v, s) in [
                     (Backend::ForgeDatapack, l.backend_forge),
                     (Backend::NeoForgeDatapack, l.backend_neo),
@@ -223,35 +242,40 @@ impl WorldgenView {
         });
         ui.separator();
         if self.ores {
-            for ext in &self.catalog.external {
-                if let FeatureOrigin::ExternalModConfig {
-                    mod_id,
-                    config_hints,
-                } = ext
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(mod_id);
-                        ui.weak(l.external);
-                        for path in config_hints {
-                            if ui.small_button(path).on_hover_text(l.copy_path).clicked() {
-                                ui.ctx().copy_text(path.clone())
-                            }
+            ScrollArea::vertical()
+                .id_salt("wg_external")
+                .max_height(64.)
+                .show(ui, |ui| {
+                    for ext in &self.catalog.external {
+                        if let FeatureOrigin::ExternalModConfig {
+                            mod_id,
+                            config_hints,
+                        } = ext
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(mod_id);
+                                ui.weak(l.external);
+                                for path in config_hints {
+                                    if ui.small_button(path).on_hover_text(l.copy_path).clicked() {
+                                        ui.ctx().copy_text(path.clone())
+                                    }
+                                }
+                            });
                         }
-                    });
-                }
-            }
+                    }
+                });
         }
         let area = ui.available_rect_before_wrap();
         let bottom =
-            (area.bottom() - if self.expanded { 235. } else { 114. }).max(area.top() + 80.);
+            (area.bottom() - if self.expanded { 255. } else { 150. }).max(area.top() + 80.);
         let body = area.with_max_y(bottom - 7.);
         let right = if self.ores {
-            (body.width() * 0.28).clamp(340., 420.)
+            (body.width() * 0.28).clamp(360., 440.)
         } else {
             0.
         };
-        let column = body.with_max_x(body.left() + 280.);
-        let split = column.bottom() - 62.;
+        let column = body.with_max_x(body.left() + (body.width() * 0.30).clamp(280., 320.));
+        let split = column.bottom() - 84.;
         let mut left = child(ui, "wg_left", column.with_max_y(split));
         let mut manual = child(ui, "wg_manual", column.with_min_y(split));
         manual.separator();
@@ -264,7 +288,7 @@ impl WorldgenView {
         let mut center = child(
             ui,
             "wg_center",
-            body.with_min_x(body.left() + 290.)
+            body.with_min_x(column.right() + 10.)
                 .with_max_x(body.right() - right - if self.ores { 10. } else { 0. }),
         );
         let empty = Registry::default();
@@ -412,33 +436,18 @@ impl WorldgenView {
                 });
             }
         }
-        let mut footer = child(ui, "wg_preview", area.with_min_y(bottom));
-        self.footer(
-            &mut footer,
-            t,
-            view.profile,
-            mode.writable && !mode.busy && !busy,
-        );
+        let frame = crate::config_editor::panel_frame(ui).fill(Color32::from_rgb(18, 20, 23));
+        let mut footer =
+            crate::config_editor::framed_pane(ui, "wg_preview", area.with_min_y(bottom), frame);
+        self.footer(&mut footer, t, plan, save);
         ui.advance_cursor_after_rect(area);
         close
     }
-    fn footer(&mut self, ui: &mut Ui, t: &Text, profile: super::VersionProfile, writable: bool) {
+    fn footer(&mut self, ui: &mut Ui, t: &Text, plan: Arc<pack::WorldgenExportPlan>, save: bool) {
         let l = &t.wg;
-        if !self.cache.as_ref().is_some_and(|(rules, b, p, _)| {
-            rules == &self.rules && *b == self.backend && *p == profile
-        }) {
-            self.saved = false;
-            let plan = pack::export(&self.rules, &self.catalog, profile, self.backend);
-            self.cache = Some((self.rules.clone(), self.backend, profile, Arc::new(plan)));
-        }
-        let plan = self.cache.as_ref().unwrap().3.clone();
         if !plan.files.contains_key(&self.file) {
             self.file = plan.files.keys().next().cloned().unwrap_or_default()
         }
-        let valid = !plan
-            .warnings
-            .iter()
-            .any(|w| matches!(w, Warning::InvalidRule(_) | Warning::UnsupportedProfile));
         ui.separator();
         ui.horizontal(|ui| {
             if ui
@@ -449,10 +458,7 @@ impl WorldgenView {
             }
             ui.weak(pack::output_root(&self.catalog));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(valid && writable, primary(t.loot.save))
-                    .clicked()
-                {
+                if save {
                     let (tx, rx) = mpsc::channel();
                     self.saving = Some(rx);
                     self.saved = false;
@@ -582,18 +588,24 @@ fn entity_names<'a>(reg: &'a Registry, id: &str) -> Option<&'a item_names::Names
 }
 fn filters(ui: &mut Ui, t: &Text, b: &mut Browser, hint: &str, labels: &[&str], n: usize) {
     field(ui, &mut b.query, hint);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.;
-        for (i, s) in labels.iter().enumerate() {
-            crate::ui::mc_theme::choice(ui, &mut b.filter, i, *s);
-        }
-        crate::ui::mc_theme::choice(
-            ui,
-            &mut b.filter,
-            labels.len(),
-            format!("{} ({n})", t.wg.edits),
-        );
-    });
+    let mut options = labels.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    options.push(format!("{} ({n})", t.wg.edits));
+    for (row, chunk) in options.chunks(3).enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
+            let width = (ui.available_width() - 6.) / 3.;
+            for (col, label) in chunk.iter().enumerate() {
+                let index = row * 3 + col;
+                if ui
+                    .add(mc_button(label).selected(b.filter == index).fit(width))
+                    .on_hover_text(label)
+                    .clicked()
+                {
+                    b.filter = index;
+                }
+            }
+        });
+    }
 }
 fn manual_id(ui: &mut Ui, l: &Labels, b: &mut Browser, hint: &str) {
     ui.horizontal(|ui| {

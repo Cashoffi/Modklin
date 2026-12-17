@@ -491,6 +491,13 @@ pub struct StageText {
     pub errors: [&'static str; 4],
 }
 impl Text {
+    pub fn editor_empty(&self) -> &'static str {
+        if self.russian {
+            "Создайте первую запись, чтобы настроить её параметры."
+        } else {
+            "Add your first entry to edit its settings."
+        }
+    }
     pub fn stages(&self) -> StageText {
         if self.russian {
             StageText {

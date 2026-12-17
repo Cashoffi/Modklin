@@ -82,20 +82,28 @@ impl UnifierView {
         }
         let l = t.unifier();
         let common = t.stages();
-        let mut back = false;
+
         let mut reload = false;
         let dirty = self.scan.as_ref().is_some_and(|s| s.config != self.saved);
+        let (back, save) = crate::config_editor::tool_header(
+            ui,
+            t,
+            l.title,
+            dirty,
+            writable
+                && self.loading.is_none()
+                && self
+                    .scan
+                    .as_ref()
+                    .is_some_and(|s| s.profile == view.profile),
+        );
+        if dirty {
+            self.just_saved = false;
+        }
         ui.horizontal_wrapped(|ui| {
-            back = crate::ui::mc_theme::back(ui, t, true);
-            ui.heading(l.title);
-            if dirty {
-                ui.colored_label(Color32::GOLD, t.config_unsaved);
-                self.just_saved = false
-            } else if self.just_saved {
-                ui.label(l.saved);
+            if self.just_saved {
+                ui.weak(l.saved);
             }
-        });
-        ui.horizontal_wrapped(|ui| {
             crate::ui::mc_theme::choice(ui, &mut self.preview, false, common.editor);
             crate::ui::mc_theme::choice(ui, &mut self.preview, true, common.preview);
             if ui
@@ -116,13 +124,7 @@ impl UnifierView {
                         g.enabled = !active
                     }
                 }
-                if ui
-                    .add_enabled(
-                        writable && self.loading.is_none() && scan.profile == view.profile,
-                        mc_button(common.save).emerald(),
-                    )
-                    .clicked()
-                {
+                if save {
                     match scan.save(&assets.game) {
                         Ok(()) => {
                             self.saved = scan.config.clone();
@@ -151,13 +153,22 @@ impl UnifierView {
             return back;
         }
         if !self.error.is_empty() {
-            if self.scan.is_none() {
-                ui.colored_label(Color32::GOLD, l.missing);
-            }
             ui.add(Label::new(&self.error).truncate())
                 .on_hover_text(&self.error);
         }
         let Some(scan) = &mut self.scan else {
+            let (mut list, mut editor, _) =
+                crate::config_editor::list_layout(ui, t, false, l.rescan);
+            list.add_enabled(
+                false,
+                TextEdit::singleline(&mut self.query).hint_text(l.search),
+            );
+            crate::config_editor::empty_card(&mut editor, 154., |ui| {
+                ui.label(l.missing);
+                if ui.add(mc_button(l.rescan).emerald()).clicked() {
+                    self.start(ui.ctx(), assets, view);
+                }
+            });
             return back;
         };
         ui.separator();
@@ -216,138 +227,137 @@ impl UnifierView {
         }
         view.poll(ui.ctx());
         let mut visible = vec![];
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(255., ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(255.);
-                    ui.add(
-                        TextEdit::singleline(&mut self.query)
-                            .hint_text(l.search)
-                            .desired_width(245.),
-                    );
-                    ComboBox::from_id_salt("material")
-                        .width(245.)
-                        .selected_text(l.categories[self.category])
-                        .show_ui(ui, |ui| {
-                            for (i, label) in l.categories.iter().enumerate() {
-                                crate::ui::mc_theme::choice(ui, &mut self.category, i, *label);
+        let (mut left, mut right, _) = crate::config_editor::list_layout(ui, t, false, l.rescan);
+        left.scope(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.query)
+                    .hint_text(l.search)
+                    .desired_width(245.),
+            );
+            ComboBox::from_id_salt("material")
+                .width(245.)
+                .selected_text(l.categories[self.category])
+                .show_ui(ui, |ui| {
+                    for (i, label) in l.categories.iter().enumerate() {
+                        crate::ui::mc_theme::choice(ui, &mut self.category, i, *label);
+                    }
+                });
+            ui.separator();
+            ui.strong(l.priority);
+            if ui.add(mc_button(l.apply).emerald()).clicked() {
+                scan.apply()
+            }
+            priority(ui, &mut scan.config.mod_priority, &l);
+        });
+        right.scope(|ui| {
+            let query = self.query.trim().trim_start_matches('#').to_lowercase();
+            ScrollArea::vertical()
+                .id_salt("materials")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut any = false;
+                    for g in &mut scan.config.groups {
+                        let members = &scan.groups[&g.tag_id];
+                        if self.category != 0 && category(&g.tag_id) != Some(self.category)
+                            || !g.tag_id.contains(&query)
+                                && !members.iter().any(|id| id.contains(&query))
+                        {
+                            continue;
+                        }
+                        any = true;
+                        ui.push_id(&g.tag_id.clone(), |ui| {
+                            Frame::new()
+                                .fill(Color32::from_rgb(27, 30, 38))
+                                .corner_radius(7)
+                                .inner_margin(10)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut g.enabled, "");
+                                        ui.strong(format!("{} · {}", l.items, members.len()));
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(format!("#{}", g.tag_id)).strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&g.tag_id);
+                                    });
+                                    for id in members {
+                                        let item = &scan.items[id];
+                                        ui.horizontal(|ui| {
+                                            if ui.radio(g.canonical_item == *id, "").clicked() {
+                                                g.choose(id)
+                                            }
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(25.),
+                                                Sense::hover(),
+                                            );
+                                            if ui.is_rect_visible(rect) {
+                                                visible.push((id.clone(), String::new()));
+                                                if let Some(Some(texture)) = view.textures.get(id) {
+                                                    ui.painter().image(
+                                                        texture.id(),
+                                                        rect,
+                                                        Rect::from_min_max(
+                                                            pos2(0., 0.),
+                                                            pos2(1., 1.),
+                                                        ),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                            Frame::new()
+                                                .fill(Color32::from_rgb(47, 51, 70))
+                                                .inner_margin(3)
+                                                .corner_radius(4)
+                                                .show(ui, |ui| {
+                                                    ui.small(format!(
+                                                        "{} / {}",
+                                                        item.inputs, item.outputs
+                                                    ))
+                                                    .on_hover_text(l.counts);
+                                                });
+                                            if ui
+                                                .add(
+                                                    Label::new(id.as_str())
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                )
+                                                .on_hover_text(id)
+                                                .clicked()
+                                            {
+                                                g.choose(id)
+                                            }
+                                        });
+                                    }
+                                    if members.iter().any(|id| scan.items[id].custom) {
+                                        ui.colored_label(Color32::GOLD, l.custom);
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.checkbox(&mut g.replace_inputs, l.inputs);
+                                        ui.checkbox(&mut g.replace_outputs, l.outputs);
+                                        ui.checkbox(&mut g.clean_tags, l.tags);
+                                        ui.checkbox(&mut g.hide_duplicates, l.hide);
+                                    });
+                                });
+                        });
+                        ui.add_space(7.);
+                    }
+                    if !any {
+                        crate::config_editor::empty_card(ui, 120., |ui| {
+                            ui.label(l.empty);
+                            if ui.add(mc_button(l.rescan).emerald()).clicked() {
+                                self.confirm = dirty;
+                                reload = !dirty;
                             }
                         });
-                    ui.separator();
-                    ui.strong(l.priority);
-                    if ui.add(mc_button(l.apply).emerald()).clicked() {
-                        scan.apply()
                     }
-                    priority(ui, &mut scan.config.mod_priority, &l);
-                },
-            );
-            ui.separator();
-            ui.vertical(|ui| {
-                let query = self.query.trim().trim_start_matches('#').to_lowercase();
-                ScrollArea::vertical()
-                    .id_salt("materials")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut any = false;
-                        for g in &mut scan.config.groups {
-                            let members = &scan.groups[&g.tag_id];
-                            if self.category != 0 && category(&g.tag_id) != Some(self.category)
-                                || !g.tag_id.contains(&query)
-                                    && !members.iter().any(|id| id.contains(&query))
-                            {
-                                continue;
-                            }
-                            any = true;
-                            ui.push_id(&g.tag_id.clone(), |ui| {
-                                Frame::new()
-                                    .fill(Color32::from_rgb(27, 30, 38))
-                                    .corner_radius(7)
-                                    .inner_margin(10)
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.checkbox(&mut g.enabled, "");
-                                            ui.strong(format!("{} · {}", l.items, members.len()));
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new(format!("#{}", g.tag_id))
-                                                        .strong(),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&g.tag_id);
-                                        });
-                                        for id in members {
-                                            let item = &scan.items[id];
-                                            ui.horizontal(|ui| {
-                                                if ui.radio(g.canonical_item == *id, "").clicked() {
-                                                    g.choose(id)
-                                                }
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(25.),
-                                                    Sense::hover(),
-                                                );
-                                                if ui.is_rect_visible(rect) {
-                                                    visible.push((id.clone(), String::new()));
-                                                    if let Some(Some(texture)) =
-                                                        view.textures.get(id)
-                                                    {
-                                                        ui.painter().image(
-                                                            texture.id(),
-                                                            rect,
-                                                            Rect::from_min_max(
-                                                                pos2(0., 0.),
-                                                                pos2(1., 1.),
-                                                            ),
-                                                            Color32::WHITE,
-                                                        );
-                                                    }
-                                                }
-                                                Frame::new()
-                                                    .fill(Color32::from_rgb(47, 51, 70))
-                                                    .inner_margin(3)
-                                                    .corner_radius(4)
-                                                    .show(ui, |ui| {
-                                                        ui.small(format!(
-                                                            "{} / {}",
-                                                            item.inputs, item.outputs
-                                                        ))
-                                                        .on_hover_text(l.counts);
-                                                    });
-                                                if ui
-                                                    .add(
-                                                        Label::new(id.as_str())
-                                                            .truncate()
-                                                            .sense(Sense::click()),
-                                                    )
-                                                    .on_hover_text(id)
-                                                    .clicked()
-                                                {
-                                                    g.choose(id)
-                                                }
-                                            });
-                                        }
-                                        if members.iter().any(|id| scan.items[id].custom) {
-                                            ui.colored_label(Color32::GOLD, l.custom);
-                                        }
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.checkbox(&mut g.replace_inputs, l.inputs);
-                                            ui.checkbox(&mut g.replace_outputs, l.outputs);
-                                            ui.checkbox(&mut g.clean_tags, l.tags);
-                                            ui.checkbox(&mut g.hide_duplicates, l.hide);
-                                        });
-                                    });
-                            });
-                            ui.add_space(7.);
-                        }
-                        if !any {
-                            ui.weak(l.empty);
-                        }
-                    });
-            });
+                });
         });
+        if reload {
+            self.start(ui.ctx(), assets, view);
+        }
         view.load_icons(ui.ctx(), assets, visible);
         back
     }

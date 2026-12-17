@@ -210,34 +210,40 @@ impl WorldRulesView {
                             vec2(left_w, 0.),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                self.show_player_section(ui, t, true);
-                                ui.add_space(18.);
-                                self.show_mobs_section(ui, t, true);
+                                crate::config_editor::panel_frame(ui).show(ui, |ui| {
+                                    self.show_player_section(ui, t, true);
+                                    ui.add_space(18.);
+                                    self.show_mobs_section(ui, t, true);
+                                });
                             },
                         );
-                        ui.add_space(gap);
+                        ui.add_space((gap - 2. * ui.spacing().item_spacing.x).max(0.));
                         ui.allocate_ui_with_layout(
                             vec2(right_w, 0.),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                self.show_world_section(ui, t);
-                                ui.add_space(16.);
-                                self.show_loot_section(ui, t);
-                                ui.add_space(16.);
-                                self.show_chat_section(ui, t);
+                                crate::config_editor::panel_frame(ui).show(ui, |ui| {
+                                    self.show_world_section(ui, t);
+                                    ui.add_space(16.);
+                                    self.show_loot_section(ui, t);
+                                    ui.add_space(16.);
+                                    self.show_chat_section(ui, t);
+                                });
                             },
                         );
                     });
                 } else {
-                    self.show_player_section(ui, t, false);
-                    ui.add_space(14.);
-                    self.show_mobs_section(ui, t, false);
-                    ui.add_space(14.);
-                    self.show_world_section(ui, t);
-                    ui.add_space(14.);
-                    self.show_loot_section(ui, t);
-                    ui.add_space(14.);
-                    self.show_chat_section(ui, t);
+                    crate::config_editor::panel_frame(ui).show(ui, |ui| {
+                        self.show_player_section(ui, t, false);
+                        ui.add_space(14.);
+                        self.show_mobs_section(ui, t, false);
+                        ui.add_space(14.);
+                        self.show_world_section(ui, t);
+                        ui.add_space(14.);
+                        self.show_loot_section(ui, t);
+                        ui.add_space(14.);
+                        self.show_chat_section(ui, t);
+                    });
                 }
             });
 

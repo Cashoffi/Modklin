@@ -164,44 +164,30 @@ impl StarterKitView {
             let wide = ui.available_width() >= 860.;
             if wide {
                 let avail = ui.available_width();
-                let left_w = (avail * 0.24).clamp(240., 410.);
+                let left_w = (avail * 0.23).clamp(260., 320.);
                 let right_w = (avail * 0.25).clamp(250., 440.);
                 let center_w = (avail - left_w - right_w - 24.).max(300.);
                 ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(left_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(left_w);
-                            self.show_items_list(ui, t, registry, &mut visible_items, body_height);
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        vec2(center_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(center_w);
-                            self.show_center_editor(ui, t, body_height);
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        vec2(right_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(right_w);
-                            self.show_item_picker(
-                                ui,
-                                t,
-                                project,
-                                registry,
-                                busy_registry,
-                                &mut visible_items,
-                                body_height,
-                            );
-                        },
-                    );
+                    crate::config_editor::column(ui, left_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_items_list(ui, t, registry, &mut visible_items, body_height);
+                    });
+                    crate::config_editor::column(ui, center_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_center_editor(ui, t, body_height);
+                    });
+                    crate::config_editor::column(ui, right_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_item_picker(
+                            ui,
+                            t,
+                            project,
+                            registry,
+                            busy_registry,
+                            &mut visible_items,
+                            body_height,
+                        );
+                    });
                 });
             } else {
                 ScrollArea::vertical()
@@ -295,10 +281,11 @@ impl StarterKitView {
             return;
         }
 
+        let query = crate::config_editor::search(ui, t.stages().search);
         let mut remove_idx = None;
         ScrollArea::vertical()
             .id_salt("sk_items_scroll")
-            .max_height((max_height - 28.).max(80.))
+            .max_height((max_height - 64.).max(80.))
             .show(ui, |ui| {
                 for (idx, item) in self.config.items.iter_mut().enumerate() {
                     let entry = registry.and_then(|r| {
@@ -309,12 +296,17 @@ impl StarterKitView {
                     let source = entry
                         .map(|e| e.source.to_string())
                         .unwrap_or_else(|| "minecraft".to_string());
-                    visible_items.push((item.id.clone(), source));
 
                     let title = entry
                         .map(|e| e.display_name(t.russian))
                         .filter(|n| !n.is_empty())
                         .unwrap_or(item.id.as_str());
+                    if !title.to_lowercase().contains(&query)
+                        && !item.id.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    visible_items.push((item.id.clone(), source));
 
                     Frame::new()
                         .fill(ui.visuals().faint_bg_color)

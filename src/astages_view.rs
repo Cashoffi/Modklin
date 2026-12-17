@@ -286,16 +286,12 @@ fn panel(ui: &mut Ui, rect: Rect, id: &str, draw: impl FnOnce(&mut Ui)) {
     );
     child.shrink_clip_rect(rect);
     child.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
-    Frame::new()
-        .fill(Color32::from_rgb(27, 30, 38))
-        .corner_radius(8)
-        .inner_margin(10)
-        .show(&mut child, |ui| {
-            ui.set_min_size(ui.available_size());
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, draw);
-        });
+    crate::config_editor::panel_frame(&child).show(&mut child, |ui| {
+        ui.set_min_size(ui.available_size());
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, draw);
+    });
 }
 impl StageView {
     pub fn show(
@@ -369,19 +365,11 @@ impl StageView {
         }
         view.browser.poll(ui.ctx());
         let dump = view.browser.data.clone();
-        let Some(lang) = view.pack_language.show(ui, t, &self.root, |code| {
-            self.doc
-                .texts()
-                .filter(|(_, _, v)| !v.has_locale(code))
-                .count()
-        }) else {
-            return crate::ui::mc_theme::back(ui, t, true);
-        };
         let js = generate_astages_script(&self.doc);
-        let mut back = false;
+        let dirty = self.saved != self.doc || view.pack_language.dirty;
+        let (back, save) =
+            crate::config_editor::tool_header(ui, t, l.title, dirty, writable && js.is_ok());
         ui.horizontal_wrapped(|ui| {
-            back = crate::ui::mc_theme::back(ui, t, true);
-            ui.heading(l.title);
             crate::ui::mc_theme::choice(ui, &mut self.preview, false, l.editor);
             let preview = crate::ui::mc_theme::choice(ui, &mut self.preview, true, l.preview);
             #[cfg(test)]
@@ -389,30 +377,34 @@ impl StageView {
                 self.buttons[2] = Some(preview.rect);
             }
             let _ = preview;
-            if self.saved != self.doc || view.pack_language.dirty {
-                ui.colored_label(Color32::LIGHT_YELLOW, t.config_unsaved);
-                self.just_saved = false
-            } else if self.just_saved {
-                ui.label(t.config_saved);
-            }
-            if ui
-                .add_enabled(writable && js.is_ok(), primary(l.save))
-                .clicked()
-            {
-                match self.doc.save_with(&self.root, &lang) {
-                    Ok(()) => {
-                        self.saved = self.doc.clone();
-                        view.pack_language.dirty = false;
-                        self.just_saved = true;
-                        self.error.clear()
-                    }
-                    Err(e) => self.error = e.to_string(),
-                }
-            }
-            if !writable {
-                ui.weak(l.readonly);
-            }
         });
+        let Some(lang) = view.pack_language.show(ui, t, &self.root, |code| {
+            self.doc
+                .texts()
+                .filter(|(_, _, v)| !v.has_locale(code))
+                .count()
+        }) else {
+            return back;
+        };
+        if dirty {
+            self.just_saved = false;
+        } else if self.just_saved {
+            ui.weak(t.config_saved);
+        }
+        if save {
+            match self.doc.save_with(&self.root, &lang) {
+                Ok(()) => {
+                    self.saved = self.doc.clone();
+                    view.pack_language.dirty = false;
+                    self.just_saved = true;
+                    self.error.clear()
+                }
+                Err(e) => self.error = e.to_string(),
+            }
+        }
+        if !writable {
+            ui.weak(l.readonly);
+        }
         if !crate::recipe_export::installed(files, "astages") {
             Frame::new()
                 .fill(Color32::from_rgb(69, 58, 32))
@@ -450,13 +442,18 @@ impl StageView {
         }
         ui.add_space(6.);
         let body = ui.available_rect_before_wrap();
-        let left = (body.width() * 0.25).min(250.);
-        let right = (body.width() * 0.40).min(560.);
+        if self.doc.stages.is_empty() {
+            let (mut list, _, add) = crate::config_editor::list_layout(ui, t, true, l.stage);
+            self.stages(&mut list, l, add);
+            return back;
+        }
+        let left = (body.width() * 0.23).clamp(260., 320.);
+        let right = ((body.width() - left) * 0.55).min(610.);
         panel(
             ui,
             body.with_max_x(body.left() + left),
             "stage_list",
-            |ui| self.stages(ui, l),
+            |ui| self.stages(ui, l, false),
         );
         if !self.doc.stages.is_empty() {
             panel(
@@ -552,13 +549,14 @@ impl StageView {
         ui.advance_cursor_after_rect(body);
         back
     }
-    fn stages(&mut self, ui: &mut Ui, l: &L) {
+    fn stages(&mut self, ui: &mut Ui, l: &L, create: bool) {
+        let query = crate::config_editor::search(ui, l.search);
         let add = ui.add(primary(l.stage));
         #[cfg(test)]
         {
             self.buttons[0] = Some(add.rect);
         }
-        if add.clicked() {
+        if add.clicked() || create {
             let id = (1..)
                 .map(|n| format!("stage_{n}"))
                 .find(|id| !self.doc.stages.iter().any(|s| s.id == *id))
@@ -572,6 +570,9 @@ impl StageView {
             });
         }
         for (i, s) in self.doc.stages.iter().enumerate() {
+            if !s.id.to_lowercase().contains(&query) {
+                continue;
+            }
             if ui
                 .add(
                     mc_button(&format!("{}  ({})", s.id, s.restrictions.len()))

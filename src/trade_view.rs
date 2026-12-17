@@ -253,44 +253,30 @@ impl TradeView {
             let wide = ui.available_width() >= 820.;
             if wide {
                 let avail = ui.available_width();
-                let left_w = (avail * 0.21).clamp(220., 360.);
+                let left_w = (avail * 0.23).clamp(260., 320.);
                 let right_w = (avail * 0.25).clamp(250., 440.);
                 let center_w = (avail - left_w - right_w - 24.).max(320.);
                 ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(left_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(left_w);
-                            self.show_professions(ui, t, body_height);
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        vec2(center_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(center_w);
-                            self.show_editor(ui, t, registry, &mut visible_items, body_height);
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        vec2(right_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(right_w);
-                            self.show_item_picker(
-                                ui,
-                                t,
-                                project,
-                                registry,
-                                busy_registry,
-                                &mut visible_items,
-                                body_height,
-                            );
-                        },
-                    );
+                    crate::config_editor::column(ui, left_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_professions(ui, t, body_height);
+                    });
+                    crate::config_editor::column(ui, center_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_editor(ui, t, registry, &mut visible_items, body_height);
+                    });
+                    crate::config_editor::column(ui, right_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_item_picker(
+                            ui,
+                            t,
+                            project,
+                            registry,
+                            busy_registry,
+                            &mut visible_items,
+                            body_height,
+                        );
+                    });
                 });
             } else {
                 ScrollArea::vertical()
@@ -362,6 +348,7 @@ impl TradeView {
     }
 
     fn show_professions(&mut self, ui: &mut Ui, t: &Text, max_height: f32) {
+        let query = crate::config_editor::search(ui, t.stages().search);
         let mut prof_ids: Vec<String> = BUILTIN_PROFESSIONS
             .iter()
             .map(|p| p.id.to_owned())
@@ -390,6 +377,11 @@ impl TradeView {
                                 .any(|lvl| lvl.remove_original || !lvl.trades.is_empty())
                     });
                     let name = trades::profession_display_name(prof_id, t.russian);
+                    if !name.to_lowercase().contains(&query)
+                        && !prof_id.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
                     let caption = if edited {
                         format!("* {name}")
                     } else {

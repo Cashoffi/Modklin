@@ -465,65 +465,75 @@ impl RuleEditor<'_> {
         let l = self.l;
         let mut icons = vec![];
         self.view.poll(ui.ctx());
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(236.);
-                ui.horizontal(|ui| {
-                    if ui.add(mc_button(l.add).emerald()).clicked() {
-                        let mut rule = R::default();
-                        *fields(&mut rule).0 = true;
-                        *self.selected = rules.len();
-                        rules.push(rule);
-                    }
-                    if ui
-                        .add_enabled(*self.selected < rules.len(), mc_button(l.remove).red())
-                        .clicked()
-                    {
-                        rules.remove(*self.selected);
-                        *self.selected = self.selected.saturating_sub(1);
-                    }
-                });
-                ScrollArea::vertical().id_salt("rules").show(ui, |ui| {
-                    for (idx, rule) in rules.iter_mut().enumerate() {
-                        let (enabled, note, targets) = fields(rule);
-                        ui.horizontal(|ui| {
-                            ui.checkbox(enabled, "");
-                            let id = targets.first().map(String::as_str).unwrap_or("");
-                            if let Some(Some(handle)) = self.view.textures.get(id) {
-                                ui.image((handle.id(), Vec2::splat(26.)));
-                            } else {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
-                                if ui.is_rect_visible(rect)
-                                    && self.registry.is_some()
-                                    && resource(id)
-                                    && !self.view.textures.contains_key(id)
-                                {
-                                    icons.push((id.to_owned(), String::new()));
-                                }
-                            }
-                            let label = if !note.is_empty() {
-                                note.clone()
-                            } else if !id.is_empty() {
-                                id.to_owned()
-                            } else {
-                                format!("{} {}", l.targets, idx + 1)
-                            };
-                            if ui
-                                .add(
-                                    mc_button(&label)
-                                        .selected(*self.selected == idx)
-                                        .fit(ui.available_width()),
-                                )
-                                .clicked()
-                            {
-                                *self.selected = idx;
-                            }
-                        });
-                    }
-                });
+        let empty = rules.is_empty();
+        let (mut left, mut right, add) =
+            crate::config_editor::list_layout(ui, self.t, empty, l.add);
+        left.scope(|ui| {
+            let query = crate::config_editor::search(ui, self.t.stages().search);
+            ui.horizontal(|ui| {
+                if ui.add(mc_button(l.add).emerald()).clicked() || add {
+                    let mut rule = R::default();
+                    *fields(&mut rule).0 = true;
+                    *self.selected = rules.len();
+                    rules.push(rule);
+                }
+                if ui
+                    .add_enabled(*self.selected < rules.len(), mc_button(l.remove).red())
+                    .clicked()
+                {
+                    rules.remove(*self.selected);
+                    *self.selected = self.selected.saturating_sub(1);
+                }
             });
-            ui.separator();
+            ScrollArea::vertical().id_salt("rules").show(ui, |ui| {
+                for (idx, rule) in rules.iter_mut().enumerate() {
+                    let (enabled, note, targets) = fields(rule);
+                    if !note.to_lowercase().contains(&query)
+                        && !targets.iter().any(|id| id.to_lowercase().contains(&query))
+                    {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.checkbox(enabled, "");
+                        let id = targets.first().map(String::as_str).unwrap_or("");
+                        if let Some(Some(handle)) = self.view.textures.get(id) {
+                            ui.image((handle.id(), Vec2::splat(26.)));
+                        } else {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
+                            if ui.is_rect_visible(rect)
+                                && self.registry.is_some()
+                                && resource(id)
+                                && !self.view.textures.contains_key(id)
+                            {
+                                icons.push((id.to_owned(), String::new()));
+                            }
+                        }
+                        let label = if !note.is_empty() {
+                            note.clone()
+                        } else if !id.is_empty() {
+                            id.to_owned()
+                        } else {
+                            format!("{} {}", l.targets, idx + 1)
+                        };
+                        if ui
+                            .add(
+                                mc_button(&label)
+                                    .selected(*self.selected == idx)
+                                    .fit(ui.available_width()),
+                            )
+                            .clicked()
+                        {
+                            *self.selected = idx;
+                        }
+                    });
+                }
+            });
+        });
+        if empty {
+            return;
+        }
+        right.scope(|ui| {
             let Some(rule) = rules.get_mut(*self.selected) else {
                 return;
             };
@@ -646,24 +656,19 @@ impl View {
             }
         }
         let l = t.startup();
-        let mut back = false;
-        if p.ct()
-            && (!self.data.items.is_empty()
-                || !self.data.blocks.is_empty()
-                || self.data.tab.enabled)
-        {
-            ui.colored_label(ui.visuals().warn_fg_color, t.script_notes()[0]);
-        }
         let dirty = self.lang.dirty || self.data != self.saved;
 
+        let (back, save) =
+            crate::config_editor::tool_header(ui, t, l.title, dirty, writable && !self.failed);
+        if dirty {
+            self.done = false;
+        }
         ui.horizontal_wrapped(|ui| {
-            back = crate::ui::mc_theme::back(ui, t, true);
-            ui.heading(l.title);
-            if dirty {
-                self.done = false;
-                ui.colored_label(Color32::GOLD, t.config_unsaved);
-            } else if self.done {
-                ui.label(t.unifier().saved);
+            for (idx, name) in [l.items, l.blocks, l.tab, l.edit_items, l.edit_blocks, l.js]
+                .into_iter()
+                .enumerate()
+            {
+                crate::ui::mc_theme::choice(ui, &mut self.page, idx, name);
             }
         });
         if self.failed {
@@ -682,28 +687,28 @@ impl View {
         }) else {
             return back;
         };
-        ui.horizontal_wrapped(|ui| {
-            for (idx, name) in [l.items, l.blocks, l.tab, l.edit_items, l.edit_blocks, l.js]
-                .into_iter()
-                .enumerate()
-            {
-                crate::ui::mc_theme::choice(ui, &mut self.page, idx, name);
-            }
-            if ui
-                .add_enabled(writable, mc_button(t.stages().save).emerald())
-                .clicked()
-            {
-                match self.data.save(root, p, &settings) {
-                    Ok(()) => {
-                        self.saved = self.data.clone();
-                        self.lang.dirty = false;
-                        self.done = true;
-                        self.error.clear();
-                    }
-                    Err(e) => self.error = e.to_string(),
+        if save {
+            match self.data.save(root, p, &settings) {
+                Ok(()) => {
+                    self.saved = self.data.clone();
+                    self.lang.dirty = false;
+                    self.done = true;
+                    self.error.clear();
                 }
+                Err(e) => self.error = e.to_string(),
             }
-        });
+        }
+
+        if p.ct()
+            && (!self.data.items.is_empty()
+                || !self.data.blocks.is_empty()
+                || self.data.tab.enabled)
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, t.script_notes()[0]);
+        }
+        if self.done {
+            ui.weak(t.config_saved);
+        }
         ui.weak(if p.ct() { t.ct_properties() } else { l.restart });
         if !self.error.is_empty() {
             ui.colored_label(Color32::GOLD, &self.error);
@@ -790,6 +795,10 @@ impl View {
                 return;
             }
             if self.page == 2 {
+                let mut form =
+                    crate::config_editor::pane(ui, "tab", ui.available_rect_before_wrap());
+                let ui = &mut form;
+                ui.set_max_width(580.);
                 let tab = &mut self.data.tab;
                 ui.checkbox(&mut tab.enabled, l.enable);
                 field(ui, "ID", &mut tab.id);
@@ -801,111 +810,118 @@ impl View {
             let block = self.page == 1;
             let selected = &mut self.selected[self.page];
             let d = &mut self.data;
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(236.);
-                    let len = if block { d.blocks.len() } else { d.items.len() };
-                    ui.horizontal(|ui| {
-                        if ui.add(mc_button(l.add).emerald()).clicked() {
-                            let prefix = if block { "block" } else { "item" };
-                            let id = (1..)
-                                .map(|n| format!("{prefix}_{n}"))
-                                .find(|id| {
-                                    !d.items.iter().any(|i| i.id == *id)
-                                        && !d.blocks.iter().any(|b| b.id == *id)
-                                })
-                                .unwrap();
-                            if block {
-                                d.blocks.push(CustomBlockDef {
-                                    id,
-                                    ..Default::default()
-                                })
-                            } else {
-                                d.items.push(CustomItemDef {
-                                    id,
-                                    ..Default::default()
-                                })
-                            }
-                            *selected = len;
+            let empty = if block {
+                d.blocks.is_empty()
+            } else {
+                d.items.is_empty()
+            };
+            let (mut left, mut right, add) = crate::config_editor::list_layout(ui, t, empty, l.add);
+            left.scope(|ui| {
+                let query = crate::config_editor::search(ui, t.stages().search);
+                let len = if block { d.blocks.len() } else { d.items.len() };
+                ui.horizontal(|ui| {
+                    if ui.add(mc_button(l.add).emerald()).clicked() || add {
+                        let prefix = if block { "block" } else { "item" };
+                        let id = (1..)
+                            .map(|n| format!("{prefix}_{n}"))
+                            .find(|id| {
+                                !d.items.iter().any(|i| i.id == *id)
+                                    && !d.blocks.iter().any(|b| b.id == *id)
+                            })
+                            .unwrap();
+                        if block {
+                            d.blocks.push(CustomBlockDef {
+                                id,
+                                ..Default::default()
+                            })
+                        } else {
+                            d.items.push(CustomItemDef {
+                                id,
+                                ..Default::default()
+                            })
                         }
-                        if ui
-                            .add_enabled(*selected < len, mc_button(l.remove).red())
-                            .clicked()
-                        {
-                            if block {
-                                d.blocks.remove(*selected);
-                            } else {
-                                d.items.remove(*selected);
-                            }
-                            *selected = selected.saturating_sub(1);
+                        *selected = len;
+                    }
+                    if ui
+                        .add_enabled(*selected < len, mc_button(l.remove).red())
+                        .clicked()
+                    {
+                        if block {
+                            d.blocks.remove(*selected);
+                        } else {
+                            d.items.remove(*selected);
                         }
-                    });
-                    ScrollArea::vertical().id_salt("list").show(ui, |ui| {
-                        for idx in 0..if block { d.blocks.len() } else { d.items.len() } {
-                            let (id, path) = if block {
-                                let b = &d.blocks[idx];
-                                (&b.id, &b.textures[b.slots().start])
-                            } else {
-                                let i = &d.items[idx];
-                                (&i.id, &i.texture_rel_path)
-                            };
-                            ui.horizontal(|ui| {
-                                if let Some(path) = path {
-                                    self.images.show(ui, root, path, 28., &l);
-                                }
-                                if ui
-                                    .add(
-                                        mc_button(id)
-                                            .selected(*selected == idx)
-                                            .fit(ui.available_width()),
-                                    )
-                                    .clicked()
-                                {
-                                    *selected = idx;
-                                }
-                            });
-                        }
-                    });
+                        *selected = selected.saturating_sub(1);
+                    }
                 });
-                ui.separator();
-                Frame::new()
-                    .fill(Color32::from_rgb(27, 30, 38))
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ScrollArea::vertical()
-                                .id_salt(("form", *selected))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    let (id, name) = if block {
-                                        let Some(b) = d.blocks.get_mut(*selected) else {
-                                            return;
-                                        };
-                                        (&mut b.id, &mut b.name)
-                                    } else {
-                                        let Some(i) = d.items.get_mut(*selected) else {
-                                            return;
-                                        };
-                                        (&mut i.id, &mut i.name)
-                                    };
-                                    field(ui, "ID   modklin:", id);
-                                    ui.label(l.name);
-                                    settings.edit(ui, name, false);
-                                    let mut form = Form {
-                                        root,
-                                        images: &mut self.images,
-                                        l: &l,
-                                        can_import: writable && d.validate_new().is_ok(),
-                                        error: &mut self.error,
-                                    };
-                                    if block {
-                                        form.block(ui, &mut d.blocks[*selected]);
-                                    } else {
-                                        form.item(ui, &mut d.items[*selected]);
-                                    }
-                                });
+                ScrollArea::vertical().id_salt("list").show(ui, |ui| {
+                    for idx in 0..if block { d.blocks.len() } else { d.items.len() } {
+                        let (id, path) = if block {
+                            let b = &d.blocks[idx];
+                            (&b.id, &b.textures[b.slots().start])
+                        } else {
+                            let i = &d.items[idx];
+                            (&i.id, &i.texture_rel_path)
+                        };
+                        if !id.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            if let Some(path) = path {
+                                self.images.show(ui, root, path, 28., &l);
+                            }
+                            if ui
+                                .add(
+                                    mc_button(id)
+                                        .selected(*selected == idx)
+                                        .fit(ui.available_width()),
+                                )
+                                .clicked()
+                            {
+                                *selected = idx;
+                            }
                         });
-                    });
+                    }
+                });
+            });
+            if empty {
+                return;
+            }
+            right.scope(|ui| {
+                ui.set_max_width(760.);
+                ui.vertical(|ui| {
+                    ScrollArea::vertical()
+                        .id_salt(("form", *selected))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let (id, name) = if block {
+                                let Some(b) = d.blocks.get_mut(*selected) else {
+                                    return;
+                                };
+                                (&mut b.id, &mut b.name)
+                            } else {
+                                let Some(i) = d.items.get_mut(*selected) else {
+                                    return;
+                                };
+                                (&mut i.id, &mut i.name)
+                            };
+                            field(ui, "ID   modklin:", id);
+                            ui.label(l.name);
+                            settings.edit(ui, name, false);
+                            let mut form = Form {
+                                root,
+                                images: &mut self.images,
+                                l: &l,
+                                can_import: writable && d.validate_new().is_ok(),
+                                error: &mut self.error,
+                            };
+                            if block {
+                                form.block(ui, &mut d.blocks[*selected]);
+                            } else {
+                                form.item(ui, &mut d.items[*selected]);
+                            }
+                        });
+                });
             });
         });
         back

@@ -3,7 +3,7 @@ use crate::ui::mc_theme::mc_button;
 use crate::{config_files::Document, tags::*};
 use std::io;
 
-use crate::design::{self, BG_CARD, BG_DEEP, BG_PANEL, BORDER_DARK};
+use crate::design::{self, BG_CARD, BG_DEEP, BORDER_DARK};
 
 const TAG_ACCENT: Color32 = crate::design::ACCENT;
 const SLOT: f32 = 42.;
@@ -11,7 +11,7 @@ const GAP: f32 = 6.;
 const ROW: f32 = 34.;
 
 fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
-    Frame::new()
+    crate::config_editor::panel_frame(ui)
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_DARK))
         .corner_radius(10)
@@ -130,10 +130,8 @@ fn preview(
     id: &str,
     set: &TagPatchset,
     bottom: f32,
-    writable: bool,
-) -> (bool, bool) {
+) -> bool {
     let mut copy = false;
-    let mut save_all = false;
     card(center, |center| {
         center.horizontal_wrapped(|ui| {
             ui.strong(t.tag_preview);
@@ -141,10 +139,6 @@ fn preview(
                 ui.monospace("tags.zs");
             }
             copy = ui.add(mc_button(t.recipe_copy)).clicked();
-            save_all = ui
-                .add_enabled(writable, mc_button(t.tag_save).emerald())
-                .on_hover_text(if profile.ct() { ZS } else { PATH })
-                .clicked();
         });
         Frame::new()
             .fill(BG_DEEP)
@@ -172,7 +166,7 @@ fn preview(
                     });
             });
     });
-    (copy, save_all)
+    copy
 }
 fn header(ui: &mut Ui, t: &Text, id: &str, set: &mut TagPatchset) {
     let changed = set.0.get(id).map(|p| p.new);
@@ -233,6 +227,7 @@ pub struct TagView {
     root: PathBuf,
     loading: Option<Receiver<io::Result<Data>>>,
     data: Option<Data>,
+    baseline: Changes,
     saving: Option<Receiver<io::Result<Document>>>,
     error: Option<String>,
     saved: bool,
@@ -289,6 +284,7 @@ impl TagView {
                     if !data.catalogs.contains_key("item") {
                         self.kind = data.catalogs.keys().next().cloned().unwrap_or_default()
                     }
+                    self.baseline = data.changes.clone();
                     self.data = Some(data)
                 }
                 Err(e) => self.error = Some(e.to_string()),
@@ -302,16 +298,30 @@ impl TagView {
                 Ok(doc) => {
                     if let Some(data) = &mut self.data {
                         data.original = Some(doc);
+                        self.baseline = data.changes.clone();
                         self.saved = true
                     }
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
-        let mut close = false;
+        let dirty = self.data.as_ref().is_some_and(|d| {
+            d.changes
+                .iter()
+                .any(|(k, v)| self.baseline.get(k).map_or(!v.0.is_empty(), |old| old != v))
+        });
+        let (close, save_all) = crate::config_editor::editor_header(
+            ui,
+            t,
+            t.tag_editor,
+            dirty,
+            mode.writable
+                && !mode.busy
+                && self.saving.is_none()
+                && self.data.as_ref().is_some_and(|d| !d.catalogs.is_empty()),
+            t.tag_save,
+        );
         ui.horizontal_wrapped(|ui| {
-            close = crate::ui::mc_theme::back(ui, t, true);
-            ui.heading(t.tag_editor);
             if self.loading.is_some() || self.saving.is_some() {
                 ui.spinner();
                 ui.ctx()
@@ -331,7 +341,12 @@ impl TagView {
             return close;
         };
         if data.catalogs.is_empty() {
-            ui.weak(t.tag_missing);
+            let area = ui.available_rect_before_wrap();
+            let mut panel = crate::config_editor::pane(ui, "missing_tags", area);
+            crate::config_editor::empty_card(&mut panel, 130., |ui| {
+                ui.label(t.tag_missing);
+            });
+            ui.advance_cursor_after_rect(area);
             return close;
         }
         if self.saving.is_some() {
@@ -339,177 +354,160 @@ impl TagView {
         }
 
         let mut visible = vec![];
-        let mut save_all = false;
+
         let mut copy = false;
         let empty_registry = Registry::default();
 
-        Frame::new().fill(BG_PANEL).inner_margin(10).show(ui, |ui| {
-            ui.columns(3, |cols| {
-                let [left, center, right] = cols else { return };
-                left.horizontal_wrapped(|ui| {
-                    for key in ["item", "block", "fluid"] {
-                        if data.catalogs.contains_key(key)
-                            && crate::ui::mc_theme::choice(ui, &mut self.kind, key.into(), key)
-                                .changed()
-                        {
-                            self.form = Form::default();
-                        }
-                    }
-                });
-                let kind = &self.kind;
-                let fluid = kind == "fluid";
-                let catalog = &data.catalogs[kind];
-                let tags = &catalog.tags;
-                let set = data.changes.entry(kind.clone()).or_default();
-                let previous = set.clone();
-                let f = &mut self.form;
-                f.list(left, t, set, tags);
-                let id = f.selected.clone();
-                let empty = Members::new();
-                let base = tags.get(&id).unwrap_or(&empty);
-                let reg = if fluid {
-                    &empty_registry
-                } else {
-                    registry.unwrap_or(&empty_registry)
-                };
-                let key = |id: &str| {
-                    if fluid {
-                        format!("fluid/{id}")
-                    } else {
-                        id.to_owned()
-                    }
-                };
-                let source =
-                    |id: &str| resource(reg, id).map_or_else(String::new, |e| e.source.to_string());
-                let bottom = center.max_rect().bottom();
-                ScrollArea::vertical()
-                    .id_salt("tag_cards")
-                    .auto_shrink([false, false])
-                    .show(center, |center| {
-                        center.spacing_mut().item_spacing.y = 8.;
-                        if !id.is_empty() {
-                            header(center, t, &id, set);
-                            let p = set.0.get(&id).cloned().unwrap_or_default();
-                            card(center, |center| {
-                                center.spacing_mut().item_spacing.y = GAP;
-                                center.weak(t.tag_grid);
-                                let items: Vec<_> = base
-                                    .union(&p.add)
-                                    .chain(p.remove.difference(base))
-                                    .collect();
-                                let n = ((center.available_width() - 8.) / (SLOT + GAP))
-                                    .floor()
-                                    .max(1.) as usize;
-                                let height =
-                                    ((bottom - center.cursor().top() - 192.) * 0.68).max(SLOT);
-                                ScrollArea::vertical()
-                                    .id_salt(("grid", kind, &id))
-                                    .max_height(height)
-                                    .auto_shrink([false, false])
-                                    .show_rows(
-                                        center,
-                                        SLOT,
-                                        items.len().div_ceil(n),
-                                        |ui, range| {
-                                            for row in range {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = GAP;
-                                                    for e in items.iter().skip(row * n).take(n) {
-                                                        let on = p.has(base, e);
-                                                        let added = p.add.contains(*e);
-                                                        let k = key(e);
-                                                        if !e.starts_with('#') {
-                                                            visible.push((k.clone(), source(e)));
-                                                        }
-                                                        let res = tag_slot(
-                                                            ui,
-                                                            e,
-                                                            on,
-                                                            added,
-                                                            view.textures
-                                                                .get(&k)
-                                                                .and_then(Option::as_ref),
-                                                        );
-                                                        if res.secondary_clicked() {
-                                                            set.set(&id, base, e, !on);
-                                                        }
-                                                        res.on_hover_ui(|ui| {
-                                                            if let Some(item) = resource(reg, e) {
-                                                                ui.strong(
-                                                                    item.display_name(t.russian),
-                                                                );
-                                                            }
-                                                            ui.monospace(*e);
-                                                        });
-                                                    }
-                                                });
+        ui.horizontal_wrapped(|ui| {
+            for key in ["item", "block", "fluid"] {
+                if data.catalogs.contains_key(key)
+                    && crate::ui::mc_theme::choice(ui, &mut self.kind, key.into(), key).changed()
+                {
+                    self.form = Form::default();
+                }
+            }
+        });
+        let area = ui.available_rect_before_wrap();
+        let side = (area.width() * 0.265).clamp(260., 340.);
+        let left = &mut crate::config_editor::pane(ui, "tags", area.with_max_x(area.left() + side));
+        let center =
+            &mut crate::config_editor::pane(ui, "changes", area.shrink2(vec2(side + 8., 0.)));
+        let right =
+            &mut crate::config_editor::pane(ui, "picker", area.with_min_x(area.right() - side));
+        ui.advance_cursor_after_rect(area);
+        let kind = &self.kind;
+        let fluid = kind == "fluid";
+        let catalog = &data.catalogs[kind];
+        let tags = &catalog.tags;
+        let set = data.changes.entry(kind.clone()).or_default();
+        let previous = set.clone();
+        let f = &mut self.form;
+        f.list(left, t, set, tags);
+        let id = f.selected.clone();
+        let empty = Members::new();
+        let base = tags.get(&id).unwrap_or(&empty);
+        let reg = if fluid {
+            &empty_registry
+        } else {
+            registry.unwrap_or(&empty_registry)
+        };
+        let key = |id: &str| {
+            if fluid {
+                format!("fluid/{id}")
+            } else {
+                id.to_owned()
+            }
+        };
+        let source =
+            |id: &str| resource(reg, id).map_or_else(String::new, |e| e.source.to_string());
+        let bottom = center.max_rect().bottom();
+        ScrollArea::vertical()
+            .id_salt("tag_cards")
+            .auto_shrink([false, false])
+            .show(center, |center| {
+                center.spacing_mut().item_spacing.y = 8.;
+                if !id.is_empty() {
+                    header(center, t, &id, set);
+                    let p = set.0.get(&id).cloned().unwrap_or_default();
+                    card(center, |center| {
+                        center.spacing_mut().item_spacing.y = GAP;
+                        center.weak(t.tag_grid);
+                        let items: Vec<_> = base
+                            .union(&p.add)
+                            .chain(p.remove.difference(base))
+                            .collect();
+                        let n = ((center.available_width() - 8.) / (SLOT + GAP))
+                            .floor()
+                            .max(1.) as usize;
+                        let height = ((bottom - center.cursor().top() - 192.) * 0.68).max(SLOT);
+                        ScrollArea::vertical()
+                            .id_salt(("grid", kind, &id))
+                            .max_height(height)
+                            .auto_shrink([false, false])
+                            .show_rows(center, SLOT, items.len().div_ceil(n), |ui, range| {
+                                for row in range {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = GAP;
+                                        for e in items.iter().skip(row * n).take(n) {
+                                            let on = p.has(base, e);
+                                            let added = p.add.contains(*e);
+                                            let k = key(e);
+                                            if !e.starts_with('#') {
+                                                visible.push((k.clone(), source(e)));
                                             }
-                                        },
-                                    );
-                                center.horizontal(|ui| {
-                                    ui.add(
-                                        TextEdit::singleline(&mut f.entry)
-                                            .hint_text("namespace:path / #namespace:path")
-                                            .desired_width((ui.available_width() - 100.).max(55.)),
-                                    );
-                                    if ui.add(mc_button(t.recipe_add).emerald()).clicked() {
-                                        f.invalid = !set.set(&id, base, f.entry.trim(), true);
-                                        if !f.invalid {
-                                            f.entry.clear();
+                                            let res = tag_slot(
+                                                ui,
+                                                e,
+                                                on,
+                                                added,
+                                                view.textures.get(&k).and_then(Option::as_ref),
+                                            );
+                                            if res.secondary_clicked() {
+                                                set.set(&id, base, e, !on);
+                                            }
+                                            res.on_hover_ui(|ui| {
+                                                if let Some(item) = resource(reg, e) {
+                                                    ui.strong(item.display_name(t.russian));
+                                                }
+                                                ui.monospace(*e);
+                                            });
                                         }
-                                    }
-                                });
-                                if f.invalid {
-                                    center.colored_label(Color32::LIGHT_RED, t.tag_invalid);
+                                    });
                                 }
                             });
-                        } else {
-                            card(center, |ui| {
-                                ui.weak(t.tag_none);
-                            });
+                        center.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut f.entry)
+                                    .hint_text("namespace:path / #namespace:path")
+                                    .desired_width((ui.available_width() - 100.).max(55.)),
+                            );
+                            if ui.add(mc_button(t.recipe_add).emerald()).clicked() {
+                                f.invalid = !set.set(&id, base, f.entry.trim(), true);
+                                if !f.invalid {
+                                    f.entry.clear();
+                                }
+                            }
+                        });
+                        if f.invalid {
+                            center.colored_label(Color32::LIGHT_RED, t.tag_invalid);
                         }
-                        (copy, save_all) = preview(
-                            view.profile,
-                            center,
-                            t,
-                            kind,
-                            &id,
-                            set,
-                            bottom,
-                            mode.writable && !mode.busy && self.saving.is_none(),
-                        );
                     });
-                right.weak(t.tag_hint);
-                let result = ItemPickerWidget {
-                    id: if fluid { "tag_fluids" } else { "tag_items" },
-                    registry: reg,
-                    files,
-                    textures: &view.textures,
-                    height: right.available_height(),
-                    tags: false,
-                    enabled: true,
-                    selected: None,
+                } else {
+                    card(center, |ui| {
+                        ui.weak(t.tag_none);
+                    });
                 }
-                .tag_browser(right, t, &catalog.picker, fluid);
-                for e in result.visible {
-                    visible.push((key(&e.id), e.source.to_string()));
-                }
-                match result.context {
-                    Some(ContextAction::Uses(e)) => {
-                        f.reverse = e;
-                        f.query.clear();
-                        f.status = 0;
-                    }
-                    Some(ContextAction::ShowRecipes(e)) if !f.selected.is_empty() => {
-                        set.set(&id, base, &e, true);
-                    }
-                    _ => (),
-                }
-                if *set != previous {
-                    self.saved = false;
-                }
+                copy = preview(view.profile, center, t, kind, &id, set, bottom);
             });
-        });
+        right.weak(t.tag_hint);
+        let result = ItemPickerWidget {
+            id: if fluid { "tag_fluids" } else { "tag_items" },
+            registry: reg,
+            files,
+            textures: &view.textures,
+            height: right.available_height(),
+            tags: false,
+            enabled: true,
+            selected: None,
+        }
+        .tag_browser(right, t, &catalog.picker, fluid);
+        for e in result.visible {
+            visible.push((key(&e.id), e.source.to_string()));
+        }
+        match result.context {
+            Some(ContextAction::Uses(e)) => {
+                f.reverse = e;
+                f.query.clear();
+                f.status = 0;
+            }
+            Some(ContextAction::ShowRecipes(e)) if !f.selected.is_empty() => {
+                set.set(&id, base, &e, true);
+            }
+            _ => (),
+        }
+        if *set != previous {
+            self.saved = false;
+        }
         view.load_icons(ui.ctx(), assets, visible);
 
         if copy || save_all {

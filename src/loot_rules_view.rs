@@ -36,9 +36,6 @@ fn card() -> Frame {
         .corner_radius(8)
         .inner_margin(10)
 }
-fn accent(s: &str) -> crate::ui::mc_theme::McButton<'_> {
-    mc_button(s).emerald()
-}
 fn clear(ui: &mut Ui) -> bool {
     design::small_icon_button(ui, true, design::paint_clear).clicked()
 }
@@ -441,6 +438,7 @@ pub struct LootView {
     loading: Option<Receiver<Loaded>>,
     saving: Option<Receiver<io::Result<()>>>,
     project: LootPatchset,
+    baseline: LootPatchset,
     regs: Option<Registries>,
     load_failed: bool,
     error: Option<String>,
@@ -491,7 +489,10 @@ impl LootView {
                 Err(e) => self.error = Some(e),
             }
             match project {
-                Ok(p) => self.project = p,
+                Ok(p) => {
+                    self.baseline = p.clone();
+                    self.project = p
+                }
                 Err(e) => {
                     self.load_failed = true;
                     self.error = Some(e.to_string())
@@ -503,6 +504,9 @@ impl LootView {
         {
             self.saving = None;
             self.saved = result.is_ok();
+            if self.saved {
+                self.baseline = self.project.clone();
+            }
             self.error = result.err().map(|e| e.to_string());
         }
     }
@@ -671,14 +675,20 @@ impl LootView {
         view.poll(ui.ctx());
         self.poll();
         let l = &t.loot;
-        let mut close = false;
+        let title = if view.profile.ct() {
+            l.title.replace("LootJS", "CraftTweaker")
+        } else {
+            l.title.into()
+        };
+        let (close, save) = crate::config_editor::editor_header(
+            ui,
+            t,
+            &title,
+            self.project != self.baseline,
+            mode.writable && !self.load_failed && self.loading.is_none() && self.saving.is_none(),
+            l.save,
+        );
         ui.horizontal_wrapped(|ui| {
-            close = crate::ui::mc_theme::back(ui, t, true);
-            ui.heading(if view.profile.ct() {
-                l.title.replace("LootJS", "CraftTweaker")
-            } else {
-                l.title.into()
-            });
             if view.profile.capabilities.supports_loot_scripts
                 && !view.profile.ct()
                 && !view.profile.disabled()
@@ -712,21 +722,18 @@ impl LootView {
         let empty = Registry::default();
         let reg = registry.unwrap_or(&empty);
         let area = ui.available_rect_before_wrap();
-        let left = (area.width() * 0.22).clamp(155., 300.);
+        let left = (area.width() * 0.22).clamp(260., 300.);
         let right = (area.width() * 0.26).clamp(176., 385.);
-        let child = |id, rect| {
-            UiBuilder::new()
-                .id_salt(id)
-                .max_rect(rect)
-                .layout(Layout::top_down(Align::Min))
-        };
-        let mut a = ui.new_child(child("loot_left", area.with_max_x(area.left() + left)));
-        let mut b = ui.new_child(child(
+        let mut a =
+            crate::config_editor::pane(ui, "loot_left", area.with_max_x(area.left() + left));
+        let mut b = crate::config_editor::pane(
+            ui,
             "loot_center",
-            area.with_min_x(a.max_rect().right() + 10.)
+            area.with_min_x(area.left() + left + 10.)
                 .with_max_x(area.right() - right - 10.),
-        ));
-        let mut c = ui.new_child(child("loot_right", area.with_min_x(area.right() - right)));
+        );
+        let mut c =
+            crate::config_editor::pane(ui, "loot_right", area.with_min_x(area.right() - right));
         let key = (reg.entries.as_ptr() as usize, reg.entries.len());
         if self.reg_key != Some(key) {
             self.reg_key = Some(key);
@@ -962,7 +969,7 @@ impl LootView {
             .max_height(max_footer)
             .auto_shrink([false, true])
             .show(&mut b, |ui| {
-                self.preview(ui, t, view.profile, mode.writable);
+                self.preview(ui, t, view.profile, mode.writable, save);
             });
         let measured = bottom.content_size.y.min(max_footer);
         if (measured - self.footer_height).abs() > 0.5 {
@@ -983,6 +990,7 @@ impl LootView {
         t: &Text,
         profile: crate::mc_version_profile::VersionProfile,
         writable: bool,
+        save: bool,
     ) {
         let l = &t.loot;
         card().show(ui, |ui| {
@@ -1053,7 +1061,7 @@ impl LootView {
                 if ui.add(mc_button(l.copy)).clicked() {
                     ui.ctx().copy_text(out.script.clone())
                 }
-                if ui.add_enabled(writable, accent(l.save)).clicked() {
+                if save {
                     let root = self.root.clone();
                     let project = self.project.clone();
                     let (tx, rx) = mpsc::channel();

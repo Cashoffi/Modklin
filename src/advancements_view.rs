@@ -231,45 +231,31 @@ impl AdvancementsView {
             let wide = ui.available_width() >= 820.;
             if wide {
                 let avail = ui.available_width();
-                let left_w = (avail * 0.19).clamp(210., 290.);
+                let left_w = (avail * 0.23).clamp(260., 320.);
                 let right_w = (avail * 0.27).clamp(280., 420.);
                 let center_w =
                     (avail - left_w - right_w - 4. * ui.spacing().item_spacing.x - 12.).max(260.);
                 ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(left_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(left_w);
-                            self.show_tabs_sidebar(ui, t, &mut visible_items, body_height);
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        vec2(center_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(center_w);
-                            self.show_tree_canvas(ui, t, &mut visible_items, body_height);
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        vec2(right_w, body_height),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(right_w);
-                            self.show_inspector(
-                                ui,
-                                t,
-                                project,
-                                registry,
-                                mc_version,
-                                &mut visible_items,
-                                body_height,
-                            );
-                        },
-                    );
+                    crate::config_editor::column(ui, left_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_tabs_sidebar(ui, t, &mut visible_items, body_height);
+                    });
+                    crate::config_editor::column(ui, center_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_tree_canvas(ui, t, &mut visible_items, body_height);
+                    });
+                    crate::config_editor::column(ui, right_w, body_height, |ui| {
+                        let body_height = ui.available_height();
+                        self.show_inspector(
+                            ui,
+                            t,
+                            project,
+                            registry,
+                            mc_version,
+                            &mut visible_items,
+                            body_height,
+                        );
+                    });
                 });
             } else {
                 ScrollArea::vertical()

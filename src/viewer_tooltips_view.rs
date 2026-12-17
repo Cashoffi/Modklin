@@ -78,21 +78,27 @@ impl ViewerView {
             }
         }
         let l = t.viewer();
-        let common = t.stages();
-        let mut back = false;
+
         let dirty = self.doc != self.saved || view.pack_language.dirty;
         if dirty {
             self.done = false
         }
+        let result = self.doc.generate(view.profile, &self.catalog);
+        let (back, save) = crate::config_editor::tool_header(
+            ui,
+            t,
+            l.title,
+            dirty,
+            writable && result.is_ok() && !self.failed && self.loading.is_none(),
+        );
         ui.horizontal_wrapped(|ui| {
-            back = crate::ui::mc_theme::back(ui, t, true);
-            ui.heading(l.title);
-            if dirty {
-                ui.colored_label(Color32::GOLD, t.config_unsaved);
-            } else if self.done {
-                ui.label(t.unifier().saved);
+            for (i, label) in l.tabs.iter().enumerate() {
+                crate::ui::mc_theme::choice(ui, &mut self.tab, i, *label);
             }
         });
+        if self.done {
+            ui.weak(t.config_saved);
+        }
         if self.loading.is_some() {
             ui.spinner();
             return back;
@@ -143,35 +149,26 @@ impl ViewerView {
                 }],
             );
         }
-        let result = self.doc.generate(view.profile, &self.catalog);
-        ui.horizontal_wrapped(|ui| {
-            for (i, label) in l.tabs.iter().enumerate() {
-                crate::ui::mc_theme::choice(ui, &mut self.tab, i, *label);
-            }
-            if ui
-                .add_enabled(writable && result.is_ok(), mc_button(common.save).emerald())
-                .clicked()
+        if save {
+            match self
+                .doc
+                .save_with(&lang, &assets.game, view.profile, &self.catalog)
             {
-                match self
-                    .doc
-                    .save_with(&lang, &assets.game, view.profile, &self.catalog)
-                {
-                    Ok(()) => {
-                        self.saved = self.doc.clone();
-                        view.pack_language.dirty = false;
-                        self.done = true;
-                        self.error.clear()
-                    }
-                    Err(e) => {
-                        self.error = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            l.conflict.into()
-                        } else {
-                            e.to_string()
-                        }
+                Ok(()) => {
+                    self.saved = self.doc.clone();
+                    view.pack_language.dirty = false;
+                    self.done = true;
+                    self.error.clear()
+                }
+                Err(e) => {
+                    self.error = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        l.conflict.into()
+                    } else {
+                        e.to_string()
                     }
                 }
             }
-        });
+        }
         if !self.error.is_empty() {
             ui.colored_label(Color32::GOLD, &self.error);
         }
@@ -232,175 +229,174 @@ impl ViewerView {
         let tab = self.tab;
         let selected = &mut self.selected[tab];
         let doc = &mut self.doc;
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(248., ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(248.);
-                    if ui.add(mc_button(l.add).emerald()).clicked() {
-                        *selected = match tab {
-                            0 => {
-                                doc.hide.push(HideEntryRule {
-                                    enabled: true,
-                                    ..Default::default()
-                                });
-                                doc.hide.len() - 1
-                            }
-                            1 => {
-                                doc.info.push(InfoPageRule {
-                                    enabled: true,
-                                    targets: vec![String::new()],
-                                    lines: vec![TooltipLine::default()],
-                                    ..Default::default()
-                                });
-                                doc.info.len() - 1
-                            }
-                            _ => {
-                                doc.tooltips.push(TooltipRule {
-                                    enabled: true,
-                                    targets: vec![String::new()],
-                                    lines: vec![TooltipLine::default()],
-                                    ..Default::default()
-                                });
-                                doc.tooltips.len() - 1
-                            }
-                        };
-                    }
-                    ScrollArea::vertical()
-                        .id_salt(("viewer_list", tab))
-                        .show(ui, |ui| match tab {
-                            0 => list(ui, &l, selected, &mut doc.hide, |r| {
-                                (
-                                    &mut r.enabled,
-                                    format!("{} · {}", l.kinds[r.kind as usize], r.target),
-                                )
-                            }),
-                            1 => list(ui, &l, selected, &mut doc.info, |r| {
-                                (
-                                    &mut r.enabled,
-                                    if r.title.is_empty() {
-                                        r.targets.join(", ")
-                                    } else {
-                                        lang.display(&r.title).to_owned()
-                                    },
-                                )
-                            }),
-                            _ => list(ui, &l, selected, &mut doc.tooltips, |r| {
-                                (&mut r.enabled, r.targets.join(", "))
-                            }),
+        let empty = [doc.hide.len(), doc.info.len(), doc.tooltips.len()][tab] == 0;
+        let (mut left, mut right, add) = crate::config_editor::list_layout(ui, t, empty, l.add);
+        left.scope(|ui| {
+            let query = crate::config_editor::search(ui, t.stages().search);
+            if ui.add(mc_button(l.add).emerald()).clicked() || add {
+                *selected = match tab {
+                    0 => {
+                        doc.hide.push(HideEntryRule {
+                            enabled: true,
+                            ..Default::default()
                         });
-                },
-            );
-            ui.separator();
-            ui.vertical(|ui| {
-                ScrollArea::vertical()
-                    .id_salt(("viewer_edit", tab, *selected))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        Frame::new()
-                            .fill(CARD)
-                            .inner_margin(12)
-                            .corner_radius(8)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let mut picker = Picker {
-                                    view,
-                                    t,
-                                    assets,
-                                    registry,
-                                    files,
-                                    query: &mut self.query,
-                                    tag_mode: &mut self.tag_mode,
-                                    c: &self.catalog,
-                                };
-                                match tab {
-                                    0 if *selected < doc.hide.len() => {
-                                        let r = &mut doc.hide[*selected];
-                                        choose(ui, &mut r.kind, Kind::ALL, &l.kinds);
-                                        if r.kind == Kind::Category {
-                                            r.target_mode = Mode::Id
-                                        } else {
-                                            choose(ui, &mut r.target_mode, Mode::ALL, &l.modes);
+                        doc.hide.len() - 1
+                    }
+                    1 => {
+                        doc.info.push(InfoPageRule {
+                            enabled: true,
+                            targets: vec![String::new()],
+                            lines: vec![TooltipLine::default()],
+                            ..Default::default()
+                        });
+                        doc.info.len() - 1
+                    }
+                    _ => {
+                        doc.tooltips.push(TooltipRule {
+                            enabled: true,
+                            targets: vec![String::new()],
+                            lines: vec![TooltipLine::default()],
+                            ..Default::default()
+                        });
+                        doc.tooltips.len() - 1
+                    }
+                };
+            }
+            ScrollArea::vertical()
+                .id_salt(("viewer_list", tab))
+                .show(ui, |ui| match tab {
+                    0 => list(ui, &query, &l, selected, &mut doc.hide, |r| {
+                        (
+                            &mut r.enabled,
+                            format!("{} · {}", l.kinds[r.kind as usize], r.target),
+                        )
+                    }),
+                    1 => list(ui, &query, &l, selected, &mut doc.info, |r| {
+                        (
+                            &mut r.enabled,
+                            if r.title.is_empty() {
+                                r.targets.join(", ")
+                            } else {
+                                lang.display(&r.title).to_owned()
+                            },
+                        )
+                    }),
+                    _ => list(ui, &query, &l, selected, &mut doc.tooltips, |r| {
+                        (&mut r.enabled, r.targets.join(", "))
+                    }),
+                });
+        });
+        if empty {
+            return back;
+        }
+        right.scope(|ui| {
+            ui.set_max_width(760.);
+            ScrollArea::vertical()
+                .id_salt(("viewer_edit", tab, *selected))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    Frame::new()
+                        .fill(CARD)
+                        .inner_margin(12)
+                        .corner_radius(8)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut picker = Picker {
+                                view,
+                                t,
+                                assets,
+                                registry,
+                                files,
+                                query: &mut self.query,
+                                tag_mode: &mut self.tag_mode,
+                                c: &self.catalog,
+                            };
+                            match tab {
+                                0 if *selected < doc.hide.len() => {
+                                    let r = &mut doc.hide[*selected];
+                                    choose(ui, &mut r.kind, Kind::ALL, &l.kinds);
+                                    if r.kind == Kind::Category {
+                                        r.target_mode = Mode::Id
+                                    } else {
+                                        choose(ui, &mut r.target_mode, Mode::ALL, &l.modes);
+                                    }
+                                    ui.add(
+                                        TextEdit::singleline(&mut r.target)
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text(
+                                                [
+                                                    "minecraft:dirt",
+                                                    "#c:ingots/steel",
+                                                    "@minecraft",
+                                                    "/^minecraft:.*$/",
+                                                ]
+                                                    [r.target_mode as usize],
+                                            ),
+                                    );
+                                    if r.kind != Kind::Category {
+                                        if picker.view.profile.kube != Some(6) {
+                                            ui.checkbox(&mut r.completely, l.complete)
+                                                .on_hover_text(l.hint);
                                         }
-                                        ui.add(
-                                            TextEdit::singleline(&mut r.target)
-                                                .desired_width(f32::INFINITY)
-                                                .hint_text(
-                                                    [
-                                                        "minecraft:dirt",
-                                                        "#c:ingots/steel",
-                                                        "@minecraft",
-                                                        "/^minecraft:.*$/",
-                                                    ]
-                                                        [r.target_mode as usize],
-                                                ),
-                                        );
-                                        if r.kind != Kind::Category {
-                                            if picker.view.profile.kube != Some(6) {
-                                                ui.checkbox(&mut r.completely, l.complete)
-                                                    .on_hover_text(l.hint);
-                                            }
-                                            if matches!(r.target_mode, Mode::Id | Mode::Tag)
-                                                && let Some(s) = picker.show(
-                                                    ui,
-                                                    &l,
-                                                    r.kind,
-                                                    r.target_mode == Mode::Tag,
-                                                )
-                                            {
-                                                r.target = s
-                                            }
+                                        if matches!(r.target_mode, Mode::Id | Mode::Tag)
+                                            && let Some(s) = picker.show(
+                                                ui,
+                                                &l,
+                                                r.kind,
+                                                r.target_mode == Mode::Tag,
+                                            )
+                                        {
+                                            r.target = s
                                         }
-                                        ui.label(l.note);
-                                        ui.text_edit_multiline(&mut r.note);
                                     }
-                                    1 if *selected < doc.info.len() => {
-                                        let r = &mut doc.info[*selected];
-                                        choose(ui, &mut r.kind, &Kind::ALL[..2], &l.kinds);
-                                        picker.targets(ui, &l, r.kind, &mut r.targets);
-                                        ui.label(l.head);
-                                        lang.edit(ui, &mut r.title, false);
-                                        lines(ui, &lang, &l, &mut r.lines);
-                                    }
-                                    2 if *selected < doc.tooltips.len() => {
-                                        let r = &mut doc.tooltips[*selected];
-                                        picker.targets(ui, &l, Kind::Item, &mut r.targets);
-                                        choose(ui, &mut r.modifier, Modifier::ALL, &l.keys);
-                                        if r.modifier != Modifier::Always {
-                                            ui.checkbox(
-                                                &mut r.require_not_pressed,
-                                                l.invert[r.modifier as usize - 1],
-                                            );
-                                        }
-                                        lines(ui, &lang, &l, &mut r.lines);
-                                        ui.collapsing(l.remove, |ui| {
-                                            ui.colored_label(Color32::GOLD, l.warn);
-                                            ui.checkbox(&mut r.clear_existing, l.clear);
-                                            if !r.clear_existing {
-                                                r.remove_lines.retain_mut(|i| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.add(
-                                                            DragValue::new(i)
-                                                                .range(0..=i32::MAX as usize),
-                                                        );
-                                                        !ui.small_button(l.del).clicked()
-                                                    })
-                                                    .inner
-                                                });
-                                                if ui.add(mc_button(l.index)).clicked() {
-                                                    r.remove_lines.push(1)
-                                                }
-                                            }
-                                        });
-                                    }
-                                    _ => {
-                                        ui.weak(l.empty);
-                                    }
+                                    ui.label(l.note);
+                                    ui.text_edit_multiline(&mut r.note);
                                 }
-                            });
-                    });
-            });
+                                1 if *selected < doc.info.len() => {
+                                    let r = &mut doc.info[*selected];
+                                    choose(ui, &mut r.kind, &Kind::ALL[..2], &l.kinds);
+                                    picker.targets(ui, &l, r.kind, &mut r.targets);
+                                    ui.label(l.head);
+                                    lang.edit(ui, &mut r.title, false);
+                                    lines(ui, &lang, &l, &mut r.lines);
+                                }
+                                2 if *selected < doc.tooltips.len() => {
+                                    let r = &mut doc.tooltips[*selected];
+                                    picker.targets(ui, &l, Kind::Item, &mut r.targets);
+                                    choose(ui, &mut r.modifier, Modifier::ALL, &l.keys);
+                                    if r.modifier != Modifier::Always {
+                                        ui.checkbox(
+                                            &mut r.require_not_pressed,
+                                            l.invert[r.modifier as usize - 1],
+                                        );
+                                    }
+                                    lines(ui, &lang, &l, &mut r.lines);
+                                    ui.collapsing(l.remove, |ui| {
+                                        ui.colored_label(Color32::GOLD, l.warn);
+                                        ui.checkbox(&mut r.clear_existing, l.clear);
+                                        if !r.clear_existing {
+                                            r.remove_lines.retain_mut(|i| {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        DragValue::new(i)
+                                                            .range(0..=i32::MAX as usize),
+                                                    );
+                                                    !ui.small_button(l.del).clicked()
+                                                })
+                                                .inner
+                                            });
+                                            if ui.add(mc_button(l.index)).clicked() {
+                                                r.remove_lines.push(1)
+                                            }
+                                        }
+                                    });
+                                }
+                                _ => {
+                                    ui.weak(l.empty);
+                                }
+                            }
+                        });
+                });
         });
         back
     }
@@ -414,6 +410,7 @@ fn choose<T: Copy + PartialEq>(ui: &mut Ui, v: &mut T, values: &[T], labels: &[&
 }
 fn list<T>(
     ui: &mut Ui,
+    query: &str,
     l: &L,
     selected: &mut usize,
     rows: &mut Vec<T>,
@@ -422,6 +419,9 @@ fn list<T>(
     let mut del = None;
     for (i, r) in rows.iter_mut().enumerate() {
         let (enabled, title) = row(r);
+        if !title.to_lowercase().contains(query) {
+            continue;
+        }
         ui.horizontal(|ui| {
             ui.checkbox(enabled, "");
             let response = ui.add(mc_button("").red().fit(32.)).on_hover_text(l.del);

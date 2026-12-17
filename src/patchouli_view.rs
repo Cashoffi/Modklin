@@ -178,10 +178,36 @@ impl PatchouliView {
         if back {
             return Some(Action::Close);
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t.pack_language()[0]);
+            ComboBox::from_id_salt("pb_lang_select")
+                .width(200.)
+                .selected_text(lang_label(t, self.lang))
+                .show_ui(ui, |ui| {
+                    for l in BookLang::ALL {
+                        if ui
+                            .selectable_label(self.lang == l, lang_label(t, l))
+                            .clicked()
+                        {
+                            self.lang = l;
+                            self.selection = Selection::BookSettings;
+                            self.pick_target = None;
+                        }
+                    }
+                });
+            ui.add_space(8.);
+        });
         let height = ui.available_height();
         let mut visible_items = Vec::new();
         if self.books.is_empty() {
-            self.show_empty_state(ui, t);
+            let (mut list, mut editor, _) =
+                crate::config_editor::list_layout(ui, t, false, t.pb_create_book);
+            list.add_enabled(
+                false,
+                TextEdit::singleline(&mut String::new()).hint_text(t.stages().search),
+            );
+            list.weak(t.pb_empty_title);
+            crate::config_editor::empty_card(&mut editor, 224., |ui| self.show_empty_state(ui, t));
         } else {
             let footer_reserve = 56.;
             let body_height = (height - footer_reserve - 44.).max(200.);
@@ -191,53 +217,39 @@ impl PatchouliView {
                 let wide = ui.available_width() >= 860.;
                 if wide {
                     let avail = ui.available_width();
-                    let left_w = (avail * 0.21).clamp(220., 330.);
+                    let left_w = (avail * 0.23).clamp(260., 320.);
                     let right_w = (avail * 0.24).clamp(240., 400.);
                     let center_w = (avail - left_w - right_w - 24.).max(300.);
                     ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(left_w, body_height),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(left_w);
-                                self.show_left_tree(ui, t, &mut visible_items, body_height);
-                            },
-                        );
-                        ui.separator();
-                        ui.allocate_ui_with_layout(
-                            vec2(center_w, body_height),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(center_w);
-                                self.show_center_editor(
-                                    ui,
-                                    t,
-                                    &root,
-                                    mode,
-                                    mc_version,
-                                    registry,
-                                    &mut visible_items,
-                                    body_height,
-                                );
-                            },
-                        );
-                        ui.separator();
-                        ui.allocate_ui_with_layout(
-                            vec2(right_w, body_height),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(right_w);
-                                self.show_item_picker(
-                                    ui,
-                                    t,
-                                    project,
-                                    registry,
-                                    busy_registry,
-                                    &mut visible_items,
-                                    body_height,
-                                );
-                            },
-                        );
+                        crate::config_editor::column(ui, left_w, body_height, |ui| {
+                            let body_height = ui.available_height();
+                            self.show_left_tree(ui, t, &mut visible_items, body_height);
+                        });
+                        crate::config_editor::column(ui, center_w, body_height, |ui| {
+                            let body_height = ui.available_height();
+                            self.show_center_editor(
+                                ui,
+                                t,
+                                &root,
+                                mode,
+                                mc_version,
+                                registry,
+                                &mut visible_items,
+                                body_height,
+                            );
+                        });
+                        crate::config_editor::column(ui, right_w, body_height, |ui| {
+                            let body_height = ui.available_height();
+                            self.show_item_picker(
+                                ui,
+                                t,
+                                project,
+                                registry,
+                                busy_registry,
+                                &mut visible_items,
+                                body_height,
+                            );
+                        });
                     });
                 } else {
                     ScrollArea::vertical()
@@ -303,7 +315,7 @@ impl PatchouliView {
     }
 
     fn show_empty_state(&mut self, ui: &mut Ui, t: &Text) {
-        ui.add_space(40.);
+        ui.add_space(4.);
         ui.vertical_centered(|ui| {
             let (book_rect, _) = ui.allocate_exact_size(vec2(28., 28.), Sense::hover());
             crate::design::paint_book(ui.painter(), book_rect, ui.visuals().weak_text_color());
@@ -320,9 +332,9 @@ impl PatchouliView {
             );
         });
         ui.add_space(18.);
-        ui.horizontal(|ui| {
-            let btn_w = 140.;
-            let edit_w = (ui.available_width() - btn_w - 8.).max(120.);
+        ui.vertical_centered(|ui| {
+            let btn_w = 160.;
+            let edit_w = (ui.available_width() - 12.).min(380.);
             ui.add(
                 TextEdit::singleline(&mut self.new_book_name)
                     .hint_text(t.pb_book_name_hint)
@@ -341,7 +353,6 @@ impl PatchouliView {
                 self.create_book();
             }
         });
-        ui.add_space(60.);
     }
 
     fn create_book(&mut self) {
@@ -434,12 +445,16 @@ impl PatchouliView {
         if self.active_book >= self.books.len() {
             self.active_book = 0;
         }
+        let query = crate::config_editor::search(ui, t.stages().search);
         let cur_book_name = self.books[self.active_book].name.clone();
         ComboBox::from_id_salt("pb_book_select")
             .width(ui.available_width())
             .selected_text(cur_book_name)
             .show_ui(ui, |ui| {
                 for (idx, b) in self.books.iter().enumerate() {
+                    if !b.name.to_lowercase().contains(&query) {
+                        continue;
+                    }
                     if ui
                         .selectable_label(self.active_book == idx, &b.name)
                         .clicked()
@@ -452,23 +467,6 @@ impl PatchouliView {
                 }
             });
         ui.add_space(4.);
-
-        ComboBox::from_id_salt("pb_lang_select")
-            .width(ui.available_width())
-            .selected_text(lang_label(t, self.lang))
-            .show_ui(ui, |ui| {
-                for l in BookLang::ALL {
-                    if ui
-                        .selectable_label(self.lang == l, lang_label(t, l))
-                        .clicked()
-                    {
-                        self.lang = l;
-                        self.selection = Selection::BookSettings;
-                        self.pick_target = None;
-                    }
-                }
-            });
-        ui.add_space(8.);
 
         let bottom_reserve = 72.;
         let tree_h = (max_height - bottom_reserve - 68.).max(80.);

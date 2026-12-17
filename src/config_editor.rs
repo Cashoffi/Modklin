@@ -276,25 +276,122 @@ fn tool_card(ui: &mut Ui, t: &Text, tool: Tool, title: &str, width: f32) -> Resp
     }
 }
 pub fn tool_header(ui: &mut Ui, t: &Text, title: &str, dirty: bool, enabled: bool) -> (bool, bool) {
+    editor_header(ui, t, title, dirty, enabled, t.lt_save)
+}
+
+pub fn panel_frame(ui: &Ui) -> Frame {
+    crate::ui::mc_theme::mc_panel_frame(ui)
+        .fill(crate::ui::mc_theme::BG_PANEL)
+        .stroke(Stroke::new(1_f32, crate::design::BORDER_DARK))
+        .inner_margin(9)
+        .corner_radius(3)
+}
+
+pub fn pane(ui: &mut Ui, id: impl std::hash::Hash, rect: Rect) -> Ui {
+    framed_pane(ui, id, rect, panel_frame(ui))
+}
+pub fn framed_pane(ui: &mut Ui, id: impl std::hash::Hash, rect: Rect, frame: Frame) -> Ui {
+    let inner = rect.shrink(10.);
+    ui.painter().add(frame.paint(inner));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.shrink_clip_rect(rect.shrink(2.));
+    child
+}
+
+pub fn column(ui: &mut Ui, width: f32, height: f32, draw: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let mut child = pane(ui, ui.next_auto_id(), rect);
+    draw(&mut child);
+}
+
+pub fn list_layout(ui: &mut Ui, t: &Text, empty: bool, action: &str) -> (Ui, Ui, bool) {
+    let area = ui.available_rect_before_wrap();
+    let split = area.left() + (area.width() * 0.23).clamp(280., 320.);
+    let left = pane(ui, "list", area.with_max_x(split));
+    let mut right = pane(ui, "editor", area.with_min_x(split + 10.));
+    let mut add = false;
+    if empty {
+        empty_card(&mut right, 120., |ui| {
+            ui.add_space(6.);
+            ui.label(t.editor_empty());
+            ui.add_space(8.);
+            add = ui.add(mc_button(action).emerald()).clicked();
+        });
+    }
+    ui.advance_cursor_after_rect(area);
+    (left, right, add)
+}
+
+pub fn empty_card(ui: &mut Ui, height: f32, draw: impl FnOnce(&mut Ui)) {
+    let area = ui.available_rect_before_wrap();
+    let size = vec2(area.width().min(414.), height.min(area.height()));
+    let frame = panel_frame(ui).fill(crate::design::BG_CARD);
+    let mut card = framed_pane(
+        ui,
+        "empty",
+        Rect::from_center_size(area.center(), size),
+        frame,
+    );
+    card.vertical_centered(draw);
+}
+
+pub fn search(ui: &mut Ui, hint: &str) -> String {
+    let key = ui.id().with("list_filter");
+    let mut query = ui.data_mut(|d| d.get_temp::<String>(key).unwrap_or_default());
+    if ui
+        .add(
+            TextEdit::singleline(&mut query)
+                .hint_text(hint)
+                .desired_width(f32::INFINITY),
+        )
+        .changed()
+    {
+        ui.data_mut(|d| d.insert_temp(key, query.clone()));
+    }
+    query.trim().to_lowercase()
+}
+
+pub fn editor_header(
+    ui: &mut Ui,
+    t: &Text,
+    title: &str,
+    dirty: bool,
+    enabled: bool,
+    label: &str,
+) -> (bool, bool) {
     let mut back = false;
     let mut save = false;
-    ui.horizontal(|ui| {
-        back = crate::ui::mc_theme::back(ui, t, true);
-        ui.heading(title);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            save = ui
-                .add_enabled(
-                    enabled,
-                    crate::ui::mc_theme::mc_button(t.lt_save)
-                        .emerald()
-                        .min_size(vec2(110., 32.)),
-                )
-                .clicked();
+    let offset = (ui.clip_rect().left() - ui.next_widget_position().x).max(0.);
+    let width = ui.available_width().min(ui.clip_rect().width());
+    ui.allocate_ui_with_layout(
+        vec2(width + offset, 32.),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            if offset > 0. {
+                ui.add_space(offset);
+            }
+            back = crate::ui::mc_theme::back(ui, t, true);
+            ui.heading(title);
             if dirty {
                 ui.colored_label(ui.visuals().warn_fg_color, t.config_unsaved);
             }
-        });
-    });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                save = ui
+                    .add_enabled(
+                        enabled,
+                        crate::ui::mc_theme::mc_button(label)
+                            .emerald()
+                            .min_size(vec2(110., 32.)),
+                    )
+                    .clicked();
+            });
+        },
+    );
     ui.separator();
     (back, save)
 }
@@ -1296,6 +1393,34 @@ impl ConfigEditor {
         None
     }
     pub fn show_tools(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
+        let size = ui.available_size();
+        // Keep the item picker usable alongside the form at high zoom.
+        let min_width = if self.unifier.open || self.viewer.open || self.startup.open {
+            720.
+        } else {
+            930.
+        };
+        let min_height = if self.worldgen.open { 710. } else { 610. };
+        if !self.catalog_open()
+            && !self.recipe_visible
+            && !self.quests.open
+            && (size.x < min_width || size.y < min_height)
+        {
+            ScrollArea::both()
+                .id_salt(("editor_canvas", self.tool_title(t)))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let size = size.max(vec2(min_width, min_height));
+                    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_size(size);
+                        self.tools_content(ui, t, project);
+                    });
+                });
+        } else {
+            self.tools_content(ui, t, project);
+        }
+    }
+    fn tools_content(&mut self, ui: &mut Ui, t: &Text, project: &Project) {
         let Some(root) = project
             .prism_game
             .as_ref()
@@ -1762,6 +1887,125 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn editor_headers_and_languages_at_ui_scales() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("minecraft/mods"))?;
+        std::fs::write(
+            dir.path().join("mmc-pack.json"),
+            br#"{"components":[{"uid":"net.minecraft","version":"1.21.1"}]}"#,
+        )?;
+        let project = crate::project::open(dir.path().into())?;
+        for language in [Language::Russian, Language::English] {
+            let t = language.text();
+            for screen in 0..12 {
+                let mut editor = ConfigEditor::default();
+                editor.registry.index = Some(Default::default());
+                match screen {
+                    0 => editor.startup.open = true,
+                    1 => editor.viewer.open = true,
+                    2 => editor.stages.open = true,
+                    3 => editor.tags.open = true,
+                    4 => editor.worldgen.open = true,
+                    5 => editor.loot.open = true,
+                    6 => editor.unifier.open = true,
+                    _ => {
+                        editor.screen = Some(
+                            [
+                                ToolScreen::WorldRules,
+                                ToolScreen::StarterKit,
+                                ToolScreen::Trades,
+                                ToolScreen::Patchouli,
+                                ToolScreen::Advancements,
+                            ][screen - 7],
+                        )
+                    }
+                }
+                let title = editor.tool_title(t).unwrap();
+                let save = match screen {
+                    3 => t.tag_save,
+                    4 | 5 => t.loot.save,
+                    _ => t.lt_save,
+                };
+                let ctx = Context::default();
+                crate::design::apply_theme(&ctx, false);
+                for size in [vec2(1280., 720.), vec2(1920., 1080.)] {
+                    for scale in [0.85, 1., 1.5] {
+                        let bounds = Rect::from_min_size(Pos2::ZERO, size / scale);
+                        for attempt in 0..100 {
+                            let out = ctx.run(
+                                RawInput {
+                                    screen_rect: Some(bounds),
+                                    ..Default::default()
+                                },
+                                |ctx| {
+                                    SidePanel::left("sidebar")
+                                        .exact_width(230.)
+                                        .show(ctx, |_| {});
+                                    CentralPanel::default()
+                                        .show(ctx, |ui| editor.show_tools(ui, t, &project));
+                                },
+                            );
+                            let pos = |label: &str| {
+                                out.shapes.iter().find_map(|s| match &s.shape {
+                                    Shape::Text(x) if x.galley.text() == label => {
+                                        Some(Rect::from_min_size(x.pos, x.galley.size()))
+                                    }
+                                    _ => None,
+                                })
+                            };
+                            let lang = pos(t.pack_language()[0]);
+                            if attempt < 99
+                                && (attempt == 0
+                                    || pos(title).is_none()
+                                    || (screen < 3 && lang.is_none()))
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                continue;
+                            }
+                            let get = |label: &str| {
+                                pos(label)
+                                    .unwrap_or_else(|| panic!("{title} missing {label} {bounds:?}"))
+                            };
+                            let (back, name, button) = (get(t.tool_back), get(title), get(save));
+                            assert!(
+                                back.right() < name.left()
+                                    && name.right() < button.left()
+                                    && bounds.contains_rect(button)
+                                    && (button.center().y - back.center().y).abs() < 6.,
+                                "{title} {bounds:?} {back:?} {name:?} {button:?}"
+                            );
+                            if screen == 10 {
+                                let input = get(t.pb_book_name_hint);
+                                let action = get(t.pb_create_book);
+                                assert!(
+                                    get(t.pack_language()[0]).top() > back.bottom()
+                                        && input.bottom() < action.top()
+                                );
+                            }
+                            if screen < 3 {
+                                let empty = get(t.editor_empty());
+                                assert!(
+                                    empty.top() > lang.unwrap().bottom()
+                                        && empty.left() > back.right(),
+                                    "{title} {empty:?}"
+                                );
+                                let tab =
+                                    get([t.startup().items, t.viewer().tabs[0], t.stages().editor]
+                                        [screen]);
+                                assert!(
+                                    tab.top() > back.bottom() && lang.unwrap().top() > tab.bottom()
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn tools_catalog_round_trip_with_legacy_scripts() -> io::Result<()> {
         fn find(shape: &Shape, label: &str) -> Option<Rect> {
