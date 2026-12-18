@@ -1187,7 +1187,7 @@ impl Slots<'_> {
                     Color32::WHITE,
                 );
             } else {
-                design::paint_diamond(p, rect.shrink(8.), Color32::GRAY);
+                design::paint_sprite(p, rect, "ore");
                 if !id.is_empty() && ui.is_rect_visible(rect) {
                     self.visible.push((
                         id.clone(),

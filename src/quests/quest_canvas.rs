@@ -896,32 +896,8 @@ impl Editor {
                         .max_height((ui.ctx().content_rect().height() - 48.).min(480.))
                         .show(ui, |ui| {
                             for (kind, name) in forms::tasks(l) {
-                                let paint: Paint = match kind {
-                                    TaskKind::Checkmark => design::paint_check,
-                                    TaskKind::Item => design::paint_diamond,
-                                    TaskKind::Energy | TaskKind::Xp => design::paint_bolt,
-                                    TaskKind::Fluid => design::paint_bucket,
-                                    TaskKind::Observation => design::paint_search,
-                                    TaskKind::Kill => design::paint_clear,
-                                    TaskKind::Advancement => design::paint_book,
-                                    TaskKind::Custom => design::paint_gear,
-                                    TaskKind::Location => design::paint_pin,
-                                    TaskKind::Stat => design::paint_grid,
-                                    _ => design::paint_folder,
-                                };
-                                let color = match kind {
-                                    TaskKind::Energy | TaskKind::Kill => RED,
-                                    TaskKind::Xp | TaskKind::Checkmark => ACCENT,
-                                    TaskKind::Fluid | TaskKind::Item => Color32::LIGHT_BLUE,
-                                    _ => Color32::GOLD,
-                                };
-                                let icon = self.gui_icon(kind.name());
-                                if menu_row(ui, name, color, |p, r, c| {
-                                    if let Some(texture) = icon {
-                                        p.image(texture, r, UV, Color32::WHITE);
-                                    } else {
-                                        paint(p, r, c)
-                                    }
+                                if menu_row(ui, name, Color32::WHITE, |p, r, _| {
+                                    design::paint_sprite(p, r, kind.name())
                                 })
                                 .clicked()
                                 {
