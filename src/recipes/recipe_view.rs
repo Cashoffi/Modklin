@@ -1371,7 +1371,12 @@ impl RecipeView {
                                 )
                                 .summary,
                             );
-                        } else if slot.supports_chance {
+                        } else if slot.supports_chance
+                            && supports_probability(
+                                recipe["type"].as_str().unwrap_or_default(),
+                                slot.chance.is_some(),
+                            )
+                        {
                             let mut chance = slot.chance.unwrap_or(1.0).max(0.0);
                             ui.label(
                                 RichText::new(t.recipe_chance)
@@ -3540,26 +3545,14 @@ impl RecipeView {
             .or_else(|| b.current_recipe().map(|r| r.slots.as_slice()));
         let editable = b.slots[i].output()
             && b.category_id().is_some_and(|id| {
-                !id.starts_with("minecraft:")
-                    && (matches!(
-                        id,
-                        "create:crushing"
-                            | "create:milling"
-                            | "create:splashing"
-                            | "create:haunting"
-                            | "create:mixing"
-                            | "create:compacting"
-                            | "create:pressing"
-                            | "create:cutting"
-                            | "create:deploying"
-                            | "create:filling"
-                            | "create:emptying"
-                    ) || id.starts_with("thermal:")
-                        || b.slots[i].chance != 1.
+                supports_probability(
+                    id,
+                    b.slots[i].chance != 1.
                         || b.original_json.as_ref().is_some_and(|raw| {
                             crate::recipes::parse_machine_template(raw)
                                 .is_some_and(|t| t.results.iter().any(|r| r.chance.is_some()))
-                        }))
+                        }),
+                )
             })
             && match (&b.original_json, original, &b.data) {
                 (Some(raw), Some(slots), Some(data)) => {
@@ -6010,4 +6003,43 @@ mod tests {
         assert!(view.draft.fragment().unwrap().contains("event.shapeless("));
         Ok(())
     }
+}
+
+fn supports_probability(id: &str, explicit: bool) -> bool {
+    !id.starts_with("minecraft:")
+        && (explicit
+            || matches!(
+                id,
+                "create:crushing"
+                    | "create:milling"
+                    | "create:splashing"
+                    | "create:haunting"
+                    | "create:mixing"
+                    | "create:compacting"
+                    | "create:pressing"
+                    | "create:cutting"
+                    | "create:deploying"
+                    | "create:filling"
+                    | "create:emptying"
+                    | "thermal:centrifuge"
+                    | "thermal:pulverizer"
+                    | "thermal:smelter"
+                    | "thermal:sawmill"
+                    | "thermal:press"
+                    | "thermal:furnace"
+                    | "thermal:induction_smelter"
+            ))
+}
+#[test]
+fn deterministic_probability_controls() {
+    for id in [
+        "minecraft:smithing_transform",
+        "minecraft:smithing_trim",
+        "minecraft:smelting",
+        "example:fixed",
+    ] {
+        assert!(!supports_probability(id, false));
+    }
+    assert!(!supports_probability("minecraft:smithing_transform", true));
+    assert!(supports_probability("example:machine", true));
 }

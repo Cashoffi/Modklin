@@ -297,10 +297,24 @@ impl Browser {
     pub fn search_templates(&mut self) {
         let current = self.current;
         self.filter(None);
+        self.restore_template();
         self.current = current;
         self.editing = true;
     }
 
+    fn restore_template(&mut self) {
+        if self.query.trim().is_empty()
+            && let Some(origin) = &self.creation
+            && let Some((ci, recipes)) = origin.pages.get(origin.category)
+            && let Some(ri) = recipes.get(origin.page)
+            && let Some(category) = self.pages.iter().position(|(idx, _)| idx == ci)
+            && let Some(page) = self.pages[category].1.iter().position(|idx| idx == ri)
+        {
+            self.category = category;
+            self.offset = category;
+            self.page = page;
+        }
+    }
     pub fn clear_template(&mut self) {
         self.current = None;
         self.pick = None;
@@ -569,6 +583,7 @@ impl Browser {
         } else {
             self.page = 0;
         }
+        self.restore_template();
     }
     pub fn navigate(&mut self, item: Option<&str>, uses: bool) {
         let Some(d) = &self.data else { return };
