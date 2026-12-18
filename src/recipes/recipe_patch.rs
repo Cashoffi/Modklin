@@ -266,6 +266,165 @@ fn patch_grid(
     Some(())
 }
 
+#[derive(Clone)]
+pub enum StepEdit<'a> {
+    Up(usize),
+    Down(usize),
+    Duplicate(usize),
+    Remove(usize),
+    Amount(usize, usize, u64),
+    Replace(Option<(usize, usize, Option<usize>)>, &'a str),
+}
+
+pub fn simple_input(node: &Value) -> Option<String> {
+    let map = node.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let id = node["item"].as_str().or_else(|| node["tag"].as_str())?;
+    crate::recipes::valid_id(id).then(|| {
+        if map.contains_key("tag") {
+            format!("#{id}")
+        } else {
+            id.into()
+        }
+    })
+}
+
+// Reordering is safe only when every operation consumes and returns the same workpiece.
+pub fn workpiece(raw: &Value) -> Option<&str> {
+    let id = |v: &Value| {
+        v["id"]
+            .as_str()
+            .or_else(|| v["item"].as_str())
+            .map(str::to_owned)
+    };
+    let part = &raw["transitional_item"];
+    let key = part["id"].as_str().or_else(|| part["item"].as_str())?;
+    let steps = raw["sequence"].as_array()?;
+    (!steps.is_empty()
+        && steps.len() <= 64
+        && steps.iter().all(|step| {
+            step["type"].is_string()
+                && simple_input(&step["ingredients"][0]).as_deref() == Some(key)
+                && step["results"]
+                    .as_array()
+                    .is_some_and(|r| r.len() == 1 && id(&r[0]).as_deref() == Some(key))
+        }))
+    .then_some(key)
+}
+
+pub fn fluid_amount(node: &Value) -> Option<(&str, u64)> {
+    let amount = node["amount"].as_u64()?;
+    let fluid = node["fluid"].as_str()?;
+    (matches!(
+        node["type"].as_str(),
+        Some("neoforge:single" | "forge:single")
+    ) && (1..=i32::MAX as u64).contains(&amount))
+    .then_some((fluid, amount))
+}
+
+pub fn edit_step(raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
+    let part = workpiece(raw)?.to_owned();
+    if let StepEdit::Amount(i, j, amount) = action {
+        if j == 0 || !(1..=i32::MAX as u64).contains(&amount) {
+            return None;
+        }
+        let node = raw
+            .get_mut("sequence")?
+            .get_mut(i)?
+            .get_mut("ingredients")?
+            .get_mut(j)?;
+        fluid_amount(node)?;
+        node["amount"] = json!(amount);
+        return Some(());
+    }
+    if let StepEdit::Replace(path, value) = action {
+        let id = value.strip_prefix('#').unwrap_or(value);
+        if !crate::recipes::valid_id(id) || id == part {
+            return None;
+        }
+        let node = match path {
+            None => raw.get_mut("ingredient")?,
+            Some((_, 0, _)) => return None,
+            Some((i, j, choice)) => {
+                let input = raw
+                    .get_mut("sequence")?
+                    .get_mut(i)?
+                    .get_mut("ingredients")?
+                    .get_mut(j)?;
+                if let Some(k) = choice {
+                    input.get_mut(k)?
+                } else {
+                    input
+                }
+            }
+        };
+        if simple_input(node)? == part {
+            return None;
+        }
+        *node = if value.starts_with('#') {
+            json!({"tag":id})
+        } else {
+            json!({"item":id})
+        };
+        return Some(());
+    }
+    let steps = raw["sequence"].as_array_mut()?;
+    let n = steps.len();
+    match action {
+        StepEdit::Up(i) if i > 0 && i < n => steps.swap(i, i - 1),
+        StepEdit::Down(i) if i < n - 1 => steps.swap(i, i + 1),
+        StepEdit::Duplicate(i) if i < n && n < 64 => steps.insert(i + 1, steps[i].clone()),
+        StepEdit::Remove(i) if i < n && n > 1 => {
+            steps.remove(i);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+#[test]
+fn edit_sequence_without_losing_recipe_data() {
+    use StepEdit::*;
+    let mut raw = json!({"type":"demo:assembly","loops":5,"ingredient":{"tag":"demo:plates"},
+        "transitional_item":{"id":"demo:part"},"results":[{"id":"demo:out","chance":120}],
+        "sequence":[{"type":"demo:press","ingredients":[{"item":"demo:part"},{"item":"demo:a"}],
+        "results":[{"id":"demo:part"}],"extra":{"flag":true}}]});
+    let original = raw.clone();
+    assert!(edit_step(&mut raw, Remove(0)).is_none());
+    assert!(edit_step(&mut raw, Replace(Some((0, 0, None)), "demo:x")).is_none());
+    assert_eq!(raw, original);
+    edit_step(&mut raw, Duplicate(0)).unwrap();
+    edit_step(&mut raw, Replace(None, "demo:plate")).unwrap();
+    edit_step(&mut raw, Replace(Some((1, 1, None)), "#demo:gears")).unwrap();
+    edit_step(&mut raw, Up(1)).unwrap();
+    assert_eq!(raw["sequence"][0]["ingredients"][1]["tag"], "demo:gears");
+    assert_eq!(raw["sequence"][1], original["sequence"][0]);
+    edit_step(&mut raw, Down(0)).unwrap();
+    edit_step(&mut raw, Remove(0)).unwrap();
+    assert_eq!(
+        raw["sequence"][0]["extra"],
+        original["sequence"][0]["extra"]
+    );
+    assert_eq!(raw["results"], original["results"]);
+    assert_eq!(raw["ingredient"]["item"], "demo:plate");
+    raw["sequence"][0]["ingredients"] = json!([{"item":"demo:part"},[{"tag":"demo:a"},{"tag":"demo:b"}],{"fluid":"demo:lava","type":"neoforge:single","amount":500}]);
+    edit_step(&mut raw, Replace(Some((0, 1, Some(1))), "demo:c")).unwrap();
+    assert_eq!(
+        raw["sequence"][0]["ingredients"][1],
+        json!([{"tag":"demo:a"},{"item":"demo:c"}])
+    );
+    assert!(edit_step(&mut raw, Amount(0, 2, 0)).is_none());
+    edit_step(&mut raw, Amount(0, 2, 250)).unwrap();
+    assert_eq!(
+        fluid_amount(&raw["sequence"][0]["ingredients"][2]),
+        Some(("demo:lava", 250))
+    );
+    raw["sequence"][0]["results"][0]["id"] = json!("demo:other");
+    assert!(edit_step(&mut raw, Duplicate(0)).is_none());
+}
+
 pub fn requires_raw(raw: &Value) -> bool {
     raw["sequence"].is_array() || raw["type"] == "create:sequenced_assembly"
 }

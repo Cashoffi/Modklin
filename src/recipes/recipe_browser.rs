@@ -929,7 +929,8 @@ fn energy_label(amount: u64, unit: &str) -> String {
     }
     format!("{out} {unit}")
 }
-fn recipe_settings(
+fn recipe_settings<'a>(
+    held: Option<&'a str>,
     ui: &mut Ui,
     t: &Text,
     category: &recipe_dump::Category,
@@ -1039,20 +1040,101 @@ fn recipe_settings(
     for field in fields.iter().filter(|f| f.parent.is_empty()) {
         draw(ui, field);
     }
+    let mut action = None;
     if let Some(steps) = raw["sequence"].as_array() {
-        ui.collapsing(format!("{} ({})", names[4], steps.len()), |ui| {
-            for (i, step) in steps.iter().take(64).enumerate() {
-                ui.monospace(format!(
-                    "{}. {}",
-                    i + 1,
-                    step["type"].as_str().unwrap_or("?")
-                ));
-                let path = format!("/sequence/{i}");
-                for field in fields.iter().filter(|f| f.parent == path) {
-                    draw(ui, field);
+        use crate::recipe_patch::{StepEdit, simple_input, workpiece};
+        let labels = t.recipe_steps;
+        let part = workpiece(raw);
+        let can_edit = editable && part.is_some();
+        CollapsingHeader::new(format!("{} ({})", names[4], steps.len()))
+            .id_salt(("steps", editable))
+            .default_open(can_edit)
+            .show(ui, |ui| {
+                if let Some(part) = part {
+                    ui.label(format!("{} · {part}", labels[0]));
+                    if can_edit {
+                        ui.weak(labels[1]);
+                    }
                 }
-            }
-        });
+                let input = |ui: &mut Ui,
+                             node: &serde_json::Value,
+                             path: Option<(usize, usize, Option<usize>)>,
+                             action: &mut Option<StepEdit<'a>>| {
+                    let Some(id) = simple_input(node) else { return };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(&id);
+                        if can_edit
+                            && let Some(value) = held
+                            && value != id
+                            && Some(value) != part
+                            && ui.button(format!("{} {value}", labels[2])).clicked()
+                        {
+                            *action = Some(StepEdit::Replace(path, value));
+                        }
+                    });
+                };
+                if part.is_some() {
+                    ui.strong(labels[6]);
+                    input(ui, &raw["ingredient"], None, &mut action);
+                }
+                for (i, step) in steps.iter().take(64).enumerate() {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(format!(
+                            "{}. {}",
+                            i + 1,
+                            step["type"].as_str().unwrap_or("?")
+                        ));
+                        if can_edit {
+                            for (label, enabled, edit) in [
+                                (labels[3], i > 0, StepEdit::Up(i)),
+                                (labels[4], i + 1 < steps.len(), StepEdit::Down(i)),
+                                (labels[5], steps.len() < 64, StepEdit::Duplicate(i)),
+                                (t.delete, steps.len() > 1, StepEdit::Remove(i)),
+                            ] {
+                                if ui.add_enabled(enabled, Button::new(label)).clicked() {
+                                    action = Some(edit);
+                                }
+                            }
+                        }
+                    });
+                    let path = format!("/sequence/{i}");
+                    if part.is_some()
+                        && let Some(inputs) = step["ingredients"].as_array()
+                    {
+                        for (j, node) in inputs.iter().enumerate().skip(1) {
+                            if let Some(options) = node.as_array() {
+                                ui.weak(labels[7]);
+                                for (k, option) in options.iter().enumerate() {
+                                    input(ui, option, Some((i, j, Some(k))), &mut action);
+                                }
+                            } else if let Some((id, mut amount)) =
+                                crate::recipe_patch::fluid_amount(node)
+                            {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace(id);
+                                    if ui
+                                        .add_enabled(
+                                            can_edit,
+                                            DragValue::new(&mut amount)
+                                                .range(1..=i32::MAX as u64)
+                                                .suffix(" mB"),
+                                        )
+                                        .changed()
+                                    {
+                                        action = Some(StepEdit::Amount(i, j, amount));
+                                    }
+                                });
+                            } else {
+                                input(ui, node, Some((i, j, None)), &mut action);
+                            }
+                        }
+                    }
+                    for field in fields.iter().filter(|f| f.parent == path) {
+                        draw(ui, field);
+                    }
+                }
+            });
     }
     if fields.iter().any(|f| f.parent.starts_with("/ingredients/")) {
         ui.collapsing(names[12], |ui| {
@@ -1078,6 +1160,9 @@ fn recipe_settings(
                 });
             }
         });
+    }
+    if let Some(action) = action {
+        crate::recipe_patch::edit_step(edited.get_or_insert_with(|| raw.clone()), action);
     }
 }
 
@@ -1979,6 +2064,7 @@ impl RecipeView {
                 if let Some(raw) = source {
                     ui.push_id(&r.id, |ui| {
                         recipe_settings(
+                            self.held.as_deref().filter(|_| b.tab == Material::Item),
                             ui,
                             t,
                             c,
@@ -2092,9 +2178,6 @@ impl RecipeView {
                     {
                         ui.small(format!("{} {kind}", t.recipe_source_type))
                             .on_hover_text(t.recipe_source_effect);
-                    }
-                    if crate::recipe_patch::requires_raw(raw) {
-                        ui.weak(t.recipe_nested_json);
                     }
                 }
                 if !b.creating() && b.target(registry).is_none() && !d.bridge_v1() {
@@ -2296,7 +2379,8 @@ mod tests {
             ),
             (
                 json!({"type":"create:sequenced_assembly","ingredient":{"item":"demo:a"},
-                "sequence":[{"type":"create:deploying","ingredients":[{"item":"demo:a"}]}],
+                "transitional_item":{"id":"demo:part"},
+                "sequence":[{"type":"create:deploying","ingredients":[{"item":"demo:part"},{"tag":"demo:gears"}],"results":[{"id":"demo:part"}]}],
                 "results":[{"id":"demo:b","chance":120}]}),
                 "loops",
                 json!(5),
@@ -2317,6 +2401,7 @@ mod tests {
                     let _ = Context::default().run(Default::default(), |ctx| {
                         CentralPanel::default().show(ctx, |ui| {
                             recipe_settings(
+                                Some("demo:gear"),
                                 ui,
                                 lang.text(),
                                 &category.categories[0],
@@ -2346,6 +2431,13 @@ mod tests {
             let merged = with_draft_parameters(&raw, &current.to_string());
             assert_eq!(*merged, current);
             let custom = if key == "loops" {
+                use crate::recipe_patch::{StepEdit, edit_step};
+                edit_step(&mut current, StepEdit::Duplicate(0)).unwrap();
+                edit_step(
+                    &mut current,
+                    StepEdit::Replace(Some((1, 1, None)), "demo:gear"),
+                )
+                .unwrap();
                 current.to_string()
             } else {
                 crate::recipe_patch::patch_original(&merged, &[], &[], None, &Tags::new()).unwrap()
