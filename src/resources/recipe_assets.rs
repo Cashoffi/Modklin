@@ -246,7 +246,7 @@ impl Source {
         }
     }
 
-    pub fn gui_atlas(&self, namespace: &str, path: &str) -> Option<Icon> {
+    pub fn gui_atlas(&self, namespace: &str, path: &str, unit: u32) -> Option<Icon> {
         let mut files = Assets {
             source: self,
             opened: HashMap::new(),
@@ -261,7 +261,7 @@ impl Source {
         reader.limits(limits);
         let image = reader.decode().ok()?.into_rgba8();
         let (w, h) = image.dimensions();
-        (w == h && w.is_multiple_of(128)).then(|| Icon {
+        (w == h && unit > 0 && w.is_multiple_of(unit)).then(|| Icon {
             width: w as usize,
             height: h as usize,
             rgba: image.into_raw(),
@@ -944,7 +944,7 @@ mod tests {
             client: None,
             asset_sources: index.asset_sources,
         };
-        let atlas = source.gui_atlas("demo", path).unwrap();
+        let atlas = source.gui_atlas("demo", path, 128).unwrap();
         assert_eq!((atlas.width, atlas.height), (128, 128));
         Ok(())
     }

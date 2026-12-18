@@ -74,11 +74,11 @@ pub struct Languages {
 }
 
 impl Languages {
-    pub fn enchantment_names(&self) -> BTreeMap<String, Names> {
+    pub fn prefixed_names(&self, prefix: &str) -> BTreeMap<String, Names> {
         let mut names = BTreeMap::<String, Names>::new();
         for (lang, dict) in [("en_us", &self.english), ("ru_ru", &self.russian)] {
             for (key, value) in dict {
-                if let Some(key) = key.strip_prefix("enchantment.") {
+                if let Some(key) = key.strip_prefix(prefix) {
                     names
                         .entry(key.to_string())
                         .or_default()
@@ -128,6 +128,10 @@ impl Languages {
                 && (key.starts_with("item.")
                     || key.starts_with("block.")
                     || key.starts_with("enchantment.")
+                    || key.starts_with("multiblock.")
+                    || key.starts_with("occultism.jei.")
+                    || key.starts_with("job.occultism.")
+                    || key.starts_with("ritual.occultism.sacrifice.")
                     || key.starts_with("entity.")
                     || key.starts_with("tag."))
                 && let Value::String(label) = value

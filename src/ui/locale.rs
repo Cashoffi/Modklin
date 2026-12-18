@@ -2429,6 +2429,7 @@ pub struct Text {
     pub recipe_edit_exact: &'static str,
     pub recipe_source_type: &'static str,
     pub recipe_source_effect: &'static str,
+    pub occultism: [&'static str; 5],
     pub enchantments: [&'static str; 7],
     pub recipe_parameters: [&'static str; 21],
     pub recipe_steps: [&'static str; 12],
@@ -2964,6 +2965,7 @@ const ENGLISH: Text = Text {
     recipe_edit_exact: "Edit recipe",
     recipe_source_type: "Source recipe type ·",
     recipe_source_effect: "Editing or deleting affects the original recipe in every category.",
+    occultism: ["Min. tier", "Max. tier", "Weight", "Sacrifice", "Summon"],
     enchantments: [
         "Enchantment",
         "Search by name, ID or @mod",
@@ -3757,6 +3759,7 @@ const RUSSIAN: Text = Text {
     recipe_edit_exact: "Редактировать рецепт",
     recipe_source_type: "Тип исходного рецепта ·",
     recipe_source_effect: "Правка или удаление затронет исходный рецепт во всех категориях.",
+    occultism: ["Мин. уровень", "Макс. уровень", "Вес", "Жертва", "Призыв"],
     enchantments: [
         "Зачарование",
         "Поиск по названию, ID или @моду",

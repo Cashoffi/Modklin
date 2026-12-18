@@ -59,6 +59,8 @@ impl Entry {
 
 #[derive(Default)]
 pub struct Registry {
+    pub(crate) ritual_names: BTreeMap<String, Names>,
+    pub(crate) pentacles: BTreeMap<String, Vec<Vec<Option<String>>>>,
     pub(crate) enchantment_names: BTreeMap<String, Names>,
     pub(crate) entity_names: BTreeMap<String, Names>,
     pub entries: Vec<Entry>,
@@ -77,6 +79,35 @@ struct Builder {
     languages: Languages,
     embedded_bytes: u64,
     embedded_jars: usize,
+}
+
+fn pentacle(bytes: &[u8]) -> Option<Vec<Vec<Option<String>>>> {
+    let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let layer = data["pattern"][0].as_array()?;
+    if data["type"] != "modonomicon:dense" || !(1..=31).contains(&layer.len()) {
+        return None;
+    }
+    let mut grid = Vec::new();
+    for row in layer {
+        let text = row.as_str()?;
+        if text.chars().count() != layer.len() {
+            return None;
+        }
+        grid.push(
+            text.chars()
+                .map(|ch| {
+                    let cell = &data["mapping"][ch.to_string()];
+                    let id = cell["display"]
+                        .as_str()
+                        .or_else(|| cell["block"].as_str())
+                        .or_else(|| cell["tag"].as_str())?;
+                    (id.len() <= 160 && crate::recipes::valid_id(id.trim_start_matches('#')))
+                        .then(|| id.to_owned())
+                })
+                .collect(),
+        );
+    }
+    Some(grid)
 }
 
 impl Builder {
@@ -124,6 +155,38 @@ impl Builder {
                 && !namespaces.contains(namespace)
             {
                 namespaces.insert(namespace.to_owned());
+            }
+        }
+        // The illustration uses just the visible layer, not the foundation.
+        if namespaces.contains("occultism") {
+            let paths: Vec<_> = archive
+                .file_names()
+                .filter(|p| {
+                    p.starts_with("data/occultism/modonomicon/multiblocks/")
+                        && p.ends_with(".json")
+                        && p.len() < 256
+                })
+                .take(64)
+                .map(str::to_owned)
+                .collect();
+            for path in paths {
+                if self.report.pentacles.len() >= 64 {
+                    break;
+                }
+                let Some(id) = path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if let Ok(Some(bytes)) = crate::jar::read_entry(&mut archive, &path, 32768)
+                    && let Some(pattern) = pentacle(&bytes)
+                {
+                    self.report
+                        .pentacles
+                        .insert(format!("occultism:{id}"), pattern);
+                }
             }
         }
         let assets = Arc::make_mut(&mut self.report.asset_sources);
@@ -367,7 +430,20 @@ impl Builder {
         let english = alphabetical(false);
         let russian = alphabetical(true);
         self.report.picker_order = [emi, english, russian];
-        self.report.enchantment_names = self.languages.enchantment_names();
+        self.report.enchantment_names = self.languages.prefixed_names("enchantment.");
+        for prefix in [
+            "multiblock.",
+            "job.occultism.",
+            "occultism.jei.",
+            "ritual.occultism.sacrifice.",
+        ] {
+            self.report.ritual_names.extend(
+                self.languages
+                    .prefixed_names(prefix)
+                    .into_iter()
+                    .map(|(key, n)| (format!("{prefix}{key}"), n)),
+            );
+        }
         self.report.entity_names = self.languages.into_entity_names();
         self.report
     }

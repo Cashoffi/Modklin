@@ -3,6 +3,9 @@ use crate::recipe_dump::{self, Dump, Material, Slot, Substance, Tags};
 use crate::recipe_patch::{Grid as MechanicalGrid, MECHANICAL};
 use std::sync::Arc;
 
+#[path = "occultism.rs"]
+mod occultism;
+
 type PageKey = (usize, usize);
 
 fn slot_summary(slot: &Slot, display: &crate::recipe_ir::OutputDisplay) -> String {
@@ -797,19 +800,23 @@ impl Browser {
             let (tx, rx) = mpsc::channel();
             self.loading = Some(rx);
             let (game, name, ctx) = (game.to_owned(), name.to_owned(), ctx.clone());
-            let sources = if name == IE_GUI {
+            let sources = if name == IE_GUI || name == occultism::GLYPH {
                 Some(registry?.asset_sources.clone())
             } else {
                 None
             };
             std::thread::spawn(move || {
                 let icon = if let Some(asset_sources) = sources {
-                    Source {
+                    let source = Source {
                         game,
                         client: None,
                         asset_sources,
+                    };
+                    if name == IE_GUI {
+                        source.gui_atlas("immersiveengineering", &name, 128)
+                    } else {
+                        source.gui_atlas("occultism", &name, 16)
                     }
-                    .gui_atlas("immersiveengineering", &name)
                 } else {
                     recipe_dump::background(&game, &name)
                 };
@@ -1983,7 +1990,15 @@ impl RecipeView {
                                 c.height.max(r.height as u32).clamp(1, 4096) as f32,
                             )
                         };
-                        let positions = card_positions(&b.slots, size.x as i32);
+                        let occult = b.grid.is_none()
+                            && c.width == 168
+                            && occultism::supported(&c.id, &b.slots);
+                        let ritual = occult && c.id == "occultism:ritual";
+                        let positions = if ritual {
+                            occultism::positions(&b.slots)
+                        } else {
+                            card_positions(&b.slots, size.x as i32)
+                        };
                         let mut moved = false;
                         for (s, &(x, y)) in b.slots.iter().zip(&positions) {
                             moved |= (s.x, s.y) != (x, y);
@@ -2021,7 +2036,11 @@ impl RecipeView {
                         let bg = c
                             .background_png
                             .as_deref()
-                            .filter(|_| sprites.is_none() && b.grid.is_none() && !r.grid_fallback)
+                            .filter(|_| {
+                                sprites.is_none()
+                                    && b.grid.is_none()
+                                    && (!r.grid_fallback || occult)
+                            })
                             .and_then(|name| b.background(ui.ctx(), &d.game, name, registry));
                         let (area, _) = ui.allocate_exact_size(
                             vec2(ui.available_width(), size.y * scale),
@@ -2065,7 +2084,29 @@ impl RecipeView {
                             .raw_json
                             .as_ref()
                             .and_then(|raw| crate::recipe_patch::implicit_target(raw, &b.slots));
-                        if let Some(tex) = &bg
+                        if occult {
+                            let glyph = if ritual && registry.is_some() {
+                                b.background(ui.ctx(), &d.game, occultism::GLYPH, registry)
+                            } else {
+                                None
+                            };
+                            occultism::draw(
+                                ui,
+                                t,
+                                c,
+                                active_json
+                                    .as_ref()
+                                    .or(r.raw_json.as_ref())
+                                    .unwrap_or(&serde_json::Value::Null),
+                                origin,
+                                scale,
+                                bg.as_deref(),
+                                glyph.as_deref(),
+                                registry,
+                                &self.textures,
+                                visible,
+                            );
+                        } else if let Some(tex) = &bg
                             && !(tex.empty_center
                                 && r.raw_json.as_ref().is_some_and(|raw| {
                                     raw["sourceCost"].is_number()
@@ -2130,6 +2171,7 @@ impl RecipeView {
                             );
                         }
                         if !apparatus
+                            && !occult
                             && sprites.is_none()
                             && bg.is_none()
                             && b.grid.is_none()
@@ -2167,7 +2209,8 @@ impl RecipeView {
                         } else {
                             &c.frame_slots
                         };
-                        let dynamic = bg.is_some()
+                        let dynamic = !occult
+                            && bg.is_some()
                             && (moved
                                 || (!is_crafting
                                     && !c.id.starts_with("immersiveengineering:")
@@ -2261,6 +2304,16 @@ impl RecipeView {
                             if !rect.is_positive() {
                                 continue;
                             }
+                            if ritual && occultism::bowl(s) {
+                                if let Some(id) = s.entries.first() {
+                                    let bowl = Rect::from_center_size(
+                                        rect.center(),
+                                        Vec2::splat(15. * scale),
+                                    );
+                                    paint(ui, bowl, id, &self.textures, visible);
+                                }
+                                continue;
+                            }
                             let resp = ui.interact(rect, ui.id().with(("dump", i)), Sense::click());
                             resp.widget_info(|| {
                                 WidgetInfo::labeled(
@@ -2289,6 +2342,23 @@ impl RecipeView {
                                     rect,
                                     resp.hovered(),
                                     b.selected == Some(i),
+                                );
+                            } else if occult {
+                                let color = if s.output() {
+                                    Color32::from_rgb(208, 177, 106)
+                                } else {
+                                    Color32::from_rgb(132, 119, 155)
+                                };
+                                ui.painter().rect_filled(
+                                    rect.shrink(0.5),
+                                    2.,
+                                    Color32::from_rgb(134, 132, 145),
+                                );
+                                ui.painter().rect_stroke(
+                                    rect.shrink(0.5),
+                                    2.,
+                                    Stroke::new(1.5_f32, color),
+                                    StrokeKind::Inside,
                                 );
                             } else if atlas.is_none() && (dynamic || needs_frame(s)) {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
