@@ -59,6 +59,87 @@ fn card_positions(slots: &[Slot], width: i32) -> Vec<(i32, i32)> {
     placed
 }
 
+// Ars supplies a blank JEI drawable with recipe-specific captions at its edges.
+// Decorations are passive, so slot hit boxes and patch indices stay unchanged.
+fn apparatus_diagram(
+    ui: &Ui,
+    slots: &[Slot],
+    cells: &[Rect],
+    area: Rect,
+    scale: f32,
+    textures: &HashMap<String, Option<TextureHandle>>,
+    visible: &mut Vec<String>,
+) {
+    let Some(center) = slots.iter().position(|s| s.role == "input") else {
+        return;
+    };
+    let Some(output) = slots.iter().position(Slot::output) else {
+        return;
+    };
+    let origin = cells[center].center();
+    let radius = slots
+        .iter()
+        .enumerate()
+        .find(|(i, s)| *i != center && s.role == "input")
+        .map(|(i, _)| origin.distance(cells[i].center()))
+        .unwrap_or(0.);
+    if !(26. * scale..=40. * scale).contains(&radius)
+        || slots.iter().enumerate().any(|(i, s)| {
+            i != center
+                && s.role == "input"
+                && (origin.distance(cells[i].center()) - radius).abs() > 2. * scale
+        })
+    {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(area);
+    let gold = Color32::from_rgb(207, 163, 85);
+    let violet = Color32::from_rgb(127, 96, 164);
+    painter.circle_filled(origin, radius, Color32::from_black_alpha(30));
+    painter.circle_stroke(origin, radius, Stroke::new(scale * 0.6, violet));
+    for n in 0..16 {
+        let dir = Vec2::angled(n as f32 * std::f32::consts::TAU / 16.);
+        painter.circle_filled(origin + dir * radius, scale * 0.8, gold);
+    }
+    let target = cells[output].center();
+    let dir = (target - origin).normalized();
+    let start = origin + dir * scale * 15.;
+    let end = target - dir * scale * 16.;
+    if (end - start).dot(dir) > scale * 6.
+        && !cells
+            .iter()
+            .any(|r| r.intersects(Rect::from_two_pos(start, end)))
+    {
+        painter.arrow(start, end - start, Stroke::new(1.3 * scale, gold));
+    }
+    for (i, s) in slots.iter().enumerate() {
+        if s.role != "input" {
+            continue;
+        }
+        let (id, side) = if i == center {
+            ("ars_nouveau:enchanting_apparatus", 13.)
+        } else {
+            ("ars_nouveau:arcane_pedestal", 11.)
+        };
+        let rect = Rect::from_center_size(
+            cells[i].center_bottom() + vec2(0., (side * 0.5 + 0.5) * scale),
+            Vec2::splat(side * scale),
+        );
+        if !area.contains_rect(rect) || cells.iter().any(|r| rect.intersects(*r)) {
+            continue;
+        }
+        visible.push(id.into());
+        if let Some(Some(texture)) = textures.get(id) {
+            painter.image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
 struct Background {
     texture: TextureHandle,
     size: [usize; 2],
@@ -1893,7 +1974,32 @@ impl RecipeView {
                                 vec2(s.width as f32, s.height as f32) * scale,
                             )
                         };
-                        if bg.is_none()
+                        let apparatus = bg.as_ref().is_none_or(|image| image.empty_center)
+                            && b.grid.is_none()
+                            && !r.grid_fallback
+                            && category_icon_id(c) == "ars_nouveau:enchanting_apparatus"
+                            && r.raw_json
+                                .as_ref()
+                                .is_some_and(|v| v["pedestalItems"].is_array());
+                        if apparatus {
+                            let cells: Vec<_> = b
+                                .slots
+                                .iter()
+                                .zip(&positions)
+                                .map(|(s, &p)| rect_for(s, p))
+                                .collect();
+                            apparatus_diagram(
+                                ui,
+                                &b.slots,
+                                &cells,
+                                area,
+                                scale,
+                                &self.textures,
+                                visible,
+                            );
+                        }
+                        if !apparatus
+                            && bg.is_none()
                             && b.grid.is_none()
                             && !c.id.starts_with("minecraft:")
                             && b.slots.iter().all(|s| s.role == "input" || s.output())
@@ -3044,6 +3150,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn blank_apparatus_background_uses_actual_pedestals() {
+        for points in [vec![(47, 12), (47, 76)], vec![(47, 12), (74, 60), (19, 60)]] {
+            let cells: Vec<_> = [(47, 44), (89, 9)]
+                .into_iter()
+                .chain(points)
+                .map(|(x, y)| Rect::from_min_size(pos2(x as f32, y as f32), Vec2::splat(18.)))
+                .collect();
+            let slots:Vec<Slot>=cells.iter().enumerate().map(|(i,r)|serde_json::from_value(serde_json::json!({
+                "role":if i==1{"output"}else{"input"},"kind":"item","x":r.min.x as i32,"y":r.min.y as i32,"width":18,"height":18
+            })).unwrap()).collect();
+            let _ = Context::default().run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut visible = vec![];
+                    apparatus_diagram(
+                        ui,
+                        &slots,
+                        &cells,
+                        Rect::from_min_size(Pos2::ZERO, vec2(114., 108.)),
+                        1.,
+                        &HashMap::new(),
+                        &mut visible,
+                    );
+                    assert_eq!(visible[0], "ars_nouveau:enchanting_apparatus");
+                    assert_eq!(
+                        visible
+                            .iter()
+                            .filter(|s| s.as_str() == "ars_nouveau:arcane_pedestal")
+                            .count(),
+                        slots.len() - 2
+                    );
+                });
+            });
         }
     }
 
