@@ -2921,6 +2921,70 @@ mod tests {
     }
 
     #[test]
+    fn expanded_tag_machine_brush_round_trip() {
+        use serde_json::{Value, json};
+        let raw = json!({"type":"powah:energizing","energy":50000,"ingredients":[{"tag":"c:ores/uraninite_regular"}],"result":{"count":5,"id":"powah:uraninite"}});
+        let id = "powah:energizing/uraninite_from_ore";
+        let members = json!(["powah:uraninite_ore", "powah:deepslate_uraninite_ore"]);
+        let data=Arc::new(crate::bridge_v1::Snapshot{
+            manifest:json!({"mods":[]}),
+            sections:[
+                ("tags",json!([{"id":"c:ores/uraninite_regular","registry":"item","entries":members}])),
+                ("recipes",json!([{"id":id,"source":"recipe_manager","recipe_type":raw["type"],"raw_json":raw,"slots":[
+                    {"kind":"item","role":"input","entries":members,"x":3,"y":4,"width":18,"height":18},
+                    {"kind":"item","role":"output","id":"powah:uraninite","count":5,"x":136,"y":4,"width":18,"height":18},
+                    {"kind":"energy","role":"input","amount":50000,"unit":"FE","entries":[]}
+                ]}]))
+            ].into()
+        }.dump(std::path::Path::new(".")).unwrap());
+        let original = &data.categories[0].recipes[0].slots;
+        let mut v = RecipeView::default();
+        v.browser.data = Some(data.clone());
+        v.browser.pages = vec![(0, vec![0])];
+        v.browser.current = Some((0, 0));
+        v.browser.editing = true;
+        v.browser.slots = original.clone();
+        v.draft = Draft {
+            kind: Kind::Custom,
+            custom: raw.to_string(),
+            replaces: true,
+            id: id.into(),
+            ..Default::default()
+        };
+        v.browser.bind_original(&v.draft);
+        v.browser.selected = Some(0);
+        v.browser.pick = Some("minecraft:cherry_log".into());
+        let _ = Context::default().run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                v.dump_card(ui, Language::Russian.text(), None, &mut vec![])
+            });
+        });
+        assert!(!v.browser.patch_failed);
+        let mut expected = raw.clone();
+        expected["ingredients"][0] = json!({"item":"minecraft:cherry_log"});
+        assert_eq!(
+            serde_json::from_str::<Value>(&v.draft.recipe_json(Some("1.21.1")).unwrap()).unwrap(),
+            expected
+        );
+        let mut before = original.clone();
+        before[0].entries.reverse();
+        let patch = |slots: &[Slot], raw: &Value, tags: &Tags| {
+            crate::recipe_patch::patch_original(raw, slots, &v.browser.slots, None, tags)
+        };
+        assert!(patch(&before, &raw, &data.tags).is_some());
+        before[0].entries.pop();
+        assert!(patch(&before, &raw, &data.tags).is_none());
+        let mut tags = data.tags.clone();
+        tags.insert("demo:other".into(), original[0].entries.clone());
+        let mut ambiguous = raw.clone();
+        ambiguous["ingredients"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"tag":"demo:other"}));
+        assert!(patch(original, &ambiguous, &tags).is_none());
+    }
+
+    #[test]
     fn energy_edit_round_trip_ru_en() {
         use serde_json::{Value, json};
         let raw = json!({"type":"mekanism:reaction","energy_required":1000,"duration":60,"item_input":{"item":"demo:a"},"result":{"id":"demo:b","components":{"demo:data":42}}});

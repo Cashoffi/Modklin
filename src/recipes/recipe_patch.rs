@@ -76,15 +76,25 @@ pub fn craft_mode(raw: &Value) -> Option<Kind> {
     }
 }
 
-// EMI expands singleton tags into their only item.
+// A viewer can expand a tag into all its members, in any order.
 fn matches_id(s: &Slot, id: &str, tags: &Tags) -> bool {
-    s.entries.iter().any(|entry| {
-        entry == id
-            || (!s.fluid()
-                && tags
-                    .get(id)
-                    .is_some_and(|items| items.len() == 1 && &items[0] == entry))
-    })
+    if !id.starts_with('#') || s.material() != crate::recipe_dump::Material::Item {
+        return s.entries.iter().any(|entry| entry == id);
+    }
+    if s.entries.len() == 1 && s.entries[0] == id {
+        return true;
+    }
+    let Some(items) = crate::recipe_dump::members(tags, id) else {
+        return false;
+    };
+    if items.is_empty() || items.len() != s.entries.len() {
+        return false;
+    }
+    if items == &s.entries {
+        return true;
+    }
+    let mut remaining: std::collections::HashSet<_> = items.iter().collect();
+    remaining.len() == items.len() && s.entries.iter().all(|entry| remaining.remove(entry))
 }
 
 // Bind each occupied cell to its original ingredient, including shared pattern keys.
@@ -1437,6 +1447,16 @@ pub fn patch_original(
                         _ => fields.get(index),
                     }
                 })?;
+            // Different tags can have identical members. Their expanded slots do not
+            // identify which field should change, even if the viewer order looks right.
+            if field.id.starts_with('#')
+                && !before.entries.contains(&field.id)
+                && fields
+                    .iter()
+                    .any(|other| other.id != field.id && matches_id(before, &other.id))
+            {
+                return None;
+            }
             let fluid_tag = before.fluid()
                 && field.id_key == "tag"
                 && field.count == Some(before.count)
