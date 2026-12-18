@@ -1058,7 +1058,7 @@ fn recipe_settings<'a>(
         let can_edit = editable && part.is_some();
         CollapsingHeader::new(format!("{} ({})", names[4], steps.len()))
             .id_salt(("steps", editable))
-            .default_open(can_edit)
+            .default_open(false)
             .show(ui, |ui| {
                 if let Some(part) = part {
                     ui.label(format!("{} · {part}", labels[0]));
@@ -1067,58 +1067,51 @@ fn recipe_settings<'a>(
                     }
                 }
                 let mut slot = |ui: &mut Ui, id: &str, output: bool| {
-                    ui.horizontal_wrapped(|ui| {
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
-                        response.widget_info(|| {
-                            WidgetInfo::labeled(
-                                WidgetType::Button,
-                                true,
-                                if id.is_empty() { labels[2] } else { id },
-                            )
-                        });
-                        let allowed = can_edit
-                            && held.is_some_and(|v| {
-                                Some(v) != part && (!output || !v.starts_with('#'))
-                            });
-                        mc::mc_slot(
-                            ui.painter(),
-                            rect,
-                            response.hovered(),
-                            allowed && response.hovered(),
+                    let (rect, response) = ui.allocate_exact_size(Vec2::splat(44.), Sense::click());
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            true,
+                            if id.is_empty() { labels[2] } else { id },
+                        )
+                    });
+                    let allowed = can_edit
+                        && held
+                            .is_some_and(|v| Some(v) != part && (!output || !v.starts_with('#')));
+                    mc::mc_slot(
+                        ui.painter(),
+                        rect,
+                        response.hovered(),
+                        allowed && response.hovered(),
+                    );
+                    if id.is_empty() {
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            "+",
+                            FontId::proportional(22.),
+                            EMI_INK,
                         );
-                        if id.is_empty() {
-                            ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                "+",
-                                FontId::proportional(22.),
-                                EMI_INK,
-                            );
-                        } else {
-                            icon(ui, rect.shrink(4.), id);
-                        }
-                        let text = ui.add(
-                            Label::new(
-                                RichText::new(if id.is_empty() { labels[2] } else { id })
-                                    .monospace(),
-                            )
-                            .sense(Sense::click()),
-                        );
-                        allowed && (response.clicked() || text.clicked())
-                    })
-                    .inner
+                    } else {
+                        icon(ui, rect.shrink(4.), id);
+                    }
+                    allowed
+                        && response
+                            .on_hover_text(if id.is_empty() { labels[2] } else { id })
+                            .clicked()
                 };
                 if can_edit && let Some(results) = raw["results"].as_array() {
-                    ui.strong(t.recipe_output);
-                    for (i, node) in results.iter().enumerate() {
-                        if let Some(key) = crate::recipe_patch::result_key(node)
-                            && slot(ui, node[key].as_str().unwrap(), true)
-                            && let Some(value) = held
-                        {
-                            action = Some(StepEdit::Result(i, value));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(t.recipe_output);
+                        for (i, node) in results.iter().enumerate() {
+                            if let Some(key) = crate::recipe_patch::result_key(node)
+                                && slot(ui, node[key].as_str().unwrap(), true)
+                                && let Some(value) = held
+                            {
+                                action = Some(StepEdit::Result(i, value));
+                            }
                         }
-                    }
+                    });
                 }
                 let mut input =
                     |ui: &mut Ui,
@@ -1685,22 +1678,36 @@ impl RecipeView {
                                     && crate::recipe_patch::result_key(&raw["results"][0])
                                         .is_some()))
                     });
+                let editable = assembly
+                    || (b.editing && b.original_json.is_some() && self.draft.kind == Kind::Custom);
+                let mut active_json = if editable {
+                    serde_json::from_str::<serde_json::Value>(&self.draft.custom).ok()
+                } else {
+                    saved.filter(|_| !b.show_original).and_then(|(_, payload)| {
+                        serde_json::from_str(&payload.to_draft().custom).ok()
+                    })
+                };
+                let mut assembly_changed = false;
+                let bindings = if assembly
+                    && let (Some(template), Some(current)) = (&r.raw_json, &active_json)
+                {
+                    let creating = b.creating();
+                    b.slots.clone_from(&r.slots);
+                    crate::recipe_patch::assembly_slots(
+                        template,
+                        current,
+                        &mut b.slots,
+                        &d.tags,
+                        creating,
+                    )
+                } else {
+                    vec![]
+                };
                 let inner_frame = Frame::new()
-                    .fill(if assembly {
-                        Color32::TRANSPARENT
-                    } else {
-                        EMI_SURFACE
-                    })
-                    .stroke(if assembly {
-                        Stroke::NONE
-                    } else {
-                        Stroke::new(1.5_f32, Color32::from_gray(24))
-                    })
-                    .inner_margin(Margin::same(if assembly { 0 } else { 10 }))
+                    .fill(EMI_SURFACE)
+                    .stroke(Stroke::new(1.5_f32, Color32::from_gray(24)))
+                    .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        if assembly {
-                            return;
-                        }
                         *ui.visuals_mut() = crate::design::visuals(false);
                         ui.set_width(ui.available_width());
                         let mut size = if let Some(g) = b.grid {
@@ -1862,7 +1869,21 @@ impl RecipeView {
                                 WidgetInfo::labeled(
                                     WidgetType::Button,
                                     true,
-                                    s.entries.first().map_or(s.role.as_str(), String::as_str),
+                                    s.entries.first().map_or_else(
+                                        || match bindings.get(i) {
+                                            Some(Some(
+                                                crate::recipe_patch::AssemblySlot::Start,
+                                            )) => t.recipe_steps[6],
+                                            Some(Some(
+                                                crate::recipe_patch::AssemblySlot::Step(..),
+                                            )) => t.recipe_ingredient,
+                                            Some(Some(
+                                                crate::recipe_patch::AssemblySlot::Output(_),
+                                            )) => t.recipe_output,
+                                            _ => s.role.as_str(),
+                                        },
+                                        String::as_str,
+                                    ),
                                 )
                             });
                             if s.material().catalog(&d).is_some() {
@@ -1876,7 +1897,22 @@ impl RecipeView {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
+                            if assembly && let Some(Some(target)) = bindings.get(i) {
+                                if resp.middle_clicked() {
+                                    self.held = s.entries.first().cloned();
+                                }
+                                if resp.clicked()
+                                    && b.tab == Material::Item
+                                    && let Some(id) = self.held.as_deref()
+                                    && let Some(raw) = active_json.as_mut()
+                                    && crate::recipe_patch::edit_step(raw, target.edit(id))
+                                        .is_some()
+                                {
+                                    assembly_changed = true;
+                                }
+                            }
                             if b.editing
+                                && !assembly
                                 && !b
                                     .original_json
                                     .as_ref()
@@ -2140,15 +2176,10 @@ impl RecipeView {
                         slots_changed |= changed;
                     });
                 let _ = inner_frame;
-                let editable = assembly
-                    || (b.editing && b.original_json.is_some() && self.draft.kind == Kind::Custom);
-                let active_json = if editable {
-                    serde_json::from_str::<serde_json::Value>(&self.draft.custom).ok()
-                } else {
-                    saved.filter(|_| !b.show_original).and_then(|(_, payload)| {
-                        serde_json::from_str(&payload.to_draft().custom).ok()
-                    })
-                };
+
+                if assembly_changed && let Some(raw) = &active_json {
+                    self.draft.custom = serde_json::to_string_pretty(raw).unwrap();
+                }
                 let source = if editable {
                     active_json.as_ref()
                 } else {
@@ -2580,11 +2611,15 @@ mod tests {
             "transitional_item":{"id":"demo:part"},
             "sequence":[{"type":"create:deploying","ingredients":[{"item":"demo:part"},{"item":"demo:gear"}],"results":[{"id":"demo:part"}]}],
             "results":[{"id":"demo:old","chance":120},{"id":"demo:bonus","chance":30}]});
-        let data = Arc::new(bridge_catalog(
+        let mut data = Arc::new(bridge_catalog(
             json!([{"id":"demo:make","source":"recipe_manager","recipe_type":raw["type"],"raw_json":raw,
-            "slots":[{"kind":"item","role":"input","entries":["demo:plate"]},{"kind":"item","role":"output","entries":["demo:old"]}]}]),
+            "slots":[{"kind":"item","role":"input","x":10,"y":70,"width":18,"height":18,"entries":["demo:plate"]},{"kind":"item","role":"output","x":110,"y":70,"width":18,"height":18,"entries":["demo:old"]},{"kind":"item","role":"input","x":50,"y":10,"width":18,"height":18,"entries":["demo:gear"]}]}]),
             json!([]),
         ));
+        Arc::get_mut(&mut data)
+            .unwrap()
+            .tags
+            .insert("demo:plates".into(), vec!["demo:plate".into()]);
         for lang in [Language::Russian, Language::English] {
             for creating in [true, false] {
                 let mut v = RecipeView::default();
@@ -2633,7 +2668,11 @@ mod tests {
                 ] {
                     v.held = Some(id.into());
                     let label = if creating && !id.is_empty() {
-                        t.recipe_steps[2]
+                        match label {
+                            "demo:old" => t.recipe_output,
+                            "#demo:plates" => t.recipe_steps[6],
+                            _ => t.recipe_ingredient,
+                        }
                     } else {
                         label
                     };
@@ -2657,7 +2696,10 @@ mod tests {
                 let current: Value =
                     serde_json::from_str(&v.draft.recipe_json(Some("1.21.1")).unwrap()).unwrap();
                 assert_eq!(current["loops"], 6);
-                assert_eq!(current["ingredient"]["tag"], "demo:wood");
+                assert_eq!(
+                    current["ingredient"]["tag"], "demo:wood",
+                    "creating={creating} {current}"
+                );
                 assert_eq!(
                     current["sequence"][0]["ingredients"][1]["item"],
                     "demo:new_gear"

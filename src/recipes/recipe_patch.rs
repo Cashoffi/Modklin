@@ -325,6 +325,109 @@ pub fn fluid_amount(node: &Value) -> Option<(&str, u64)> {
     .then_some((fluid, amount))
 }
 
+#[derive(Clone, Copy)]
+pub enum AssemblySlot {
+    Start,
+    Step(usize, usize),
+    Output(usize),
+}
+
+impl AssemblySlot {
+    pub fn edit(self, id: &str) -> StepEdit<'_> {
+        match self {
+            Self::Start => StepEdit::Replace(None, id),
+            Self::Step(i, j) => StepEdit::Replace(Some((i, j, None)), id),
+            Self::Output(i) => StepEdit::Result(i, id),
+        }
+    }
+
+    fn item(self, raw: &Value) -> Option<String> {
+        let node = match self {
+            Self::Start => &raw["ingredient"],
+            Self::Step(i, j) => &raw["sequence"][i]["ingredients"][j],
+            Self::Output(i) => {
+                let node = &raw["results"][i];
+                return node[result_key(node)?].as_str().map(str::to_owned);
+            }
+        };
+        if node["item"] == "" {
+            Some(String::new())
+        } else {
+            simple_input(node)
+        }
+    }
+}
+
+// Bind against the unchanged viewer snapshot so replacing an item cannot change its target.
+pub fn assembly_slots(
+    template: &Value,
+    current: &Value,
+    slots: &mut [Slot],
+    tags: &Tags,
+    creating: bool,
+) -> Vec<Option<AssemblySlot>> {
+    use AssemblySlot::*;
+    let mut bindings = vec![None; slots.len()];
+    if workpiece(current).is_none() {
+        return bindings;
+    }
+    let mut targets = vec![Start];
+    for (i, step) in template["sequence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        for j in 1..step["ingredients"].as_array().map_or(0, Vec::len) {
+            targets.push(Step(i, j));
+        }
+    }
+    targets.extend((0..template["results"].as_array().map_or(0, Vec::len)).map(Output));
+    let mut ambiguous = vec![false; slots.len()];
+    for target in targets {
+        let Some(id) = target.item(template) else {
+            continue;
+        };
+        let mut found = slots.iter().enumerate().filter(|(_, slot)| {
+            slot.material() == crate::recipe_dump::Material::Item
+                && (if matches!(target, Output(_)) {
+                    slot.output()
+                } else {
+                    slot.role == "input"
+                })
+                && (slot.matches(&id, tags)
+                    || crate::recipe_dump::members(tags, &id)
+                        .is_some_and(|members| slot.entries.iter().any(|e| members.contains(e))))
+        });
+        if let Some((i, _)) = found.next()
+            && found.next().is_none()
+        {
+            if bindings[i].is_some() {
+                ambiguous[i] = true;
+            }
+            bindings[i] = Some(target);
+        }
+    }
+    for (i, slot) in slots.iter_mut().enumerate() {
+        if ambiguous[i] {
+            bindings[i] = None;
+        }
+        let Some(target) = bindings[i] else { continue };
+        let Some(id) = target.item(current) else {
+            bindings[i] = None;
+            slot.entries.clear();
+            continue;
+        };
+        slot.kind = slot.replacement_kind(&id).into();
+        slot.entries = if id.is_empty() { vec![] } else { vec![id] };
+        if creating && slot.output() {
+            slot.chance = 1.;
+            slot.count = 1;
+        }
+    }
+    bindings
+}
+
 pub fn result_key(node: &Value) -> Option<&'static str> {
     match (node["id"].is_string(), node["item"].is_string()) {
         (true, false) => Some("id"),
