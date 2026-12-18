@@ -1101,13 +1101,52 @@ fn recipe_settings<'a>(
                             .clicked()
                 };
                 if can_edit && let Some(results) = raw["results"].as_array() {
+                    let weights = crate::recipe_patch::AssemblyWeights::read(raw)
+                        .filter(|_| results.len() > 1);
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(t.recipe_output);
+                        if let Some(w) = &weights {
+                            ui.label(format!(
+                                "{} {:.2}%   ·   {} {:.2}%",
+                                labels[8],
+                                100. * w.share(0),
+                                labels[9],
+                                100. * (1. - w.share(0))
+                            ));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
                         for (i, node) in results.iter().enumerate() {
-                            if let Some(key) = crate::recipe_patch::result_key(node)
-                                && slot(ui, node[key].as_str().unwrap(), true)
-                                && let Some(value) = held
-                            {
+                            let Some(key) = crate::recipe_patch::result_key(node) else {
+                                continue;
+                            };
+                            let id = node[key].as_str().unwrap();
+                            let mut clicked = false;
+                            if let Some(w) = &weights {
+                                ui.allocate_ui_with_layout(
+                                    vec2(68., 78.),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        clicked = slot(ui, id, true);
+                                        let mut percent = w.share(i) * 100.;
+                                        let response = ui
+                                            .add(
+                                                DragValue::new(&mut percent)
+                                                    .range(0.0..=100.0)
+                                                    .speed(0.1)
+                                                    .max_decimals(2)
+                                                    .suffix("%"),
+                                            )
+                                            .on_hover_text(format!("{id}\n{}", labels[10]));
+                                        if response.changed() {
+                                            action = Some(StepEdit::Percent(i, percent));
+                                        }
+                                    },
+                                );
+                            } else {
+                                clicked = slot(ui, id, true);
+                            }
+                            if clicked && let Some(value) = held {
                                 action = Some(StepEdit::Result(i, value));
                             }
                         }
@@ -1688,8 +1727,9 @@ impl RecipeView {
                     })
                 };
                 let mut assembly_changed = false;
-                let bindings = if assembly
+                let bindings = if (assembly || !b.editing)
                     && let (Some(template), Some(current)) = (&r.raw_json, &active_json)
+                    && crate::recipe_patch::workpiece(template).is_some()
                 {
                     let creating = b.creating();
                     b.slots.clone_from(&r.slots);
@@ -2709,6 +2749,78 @@ mod tests {
                     assert_eq!(current["results"], json!([{"id":"demo:new"}]));
                 } else {
                     assert_eq!(current["results"][1], raw["results"][1]);
+                    let header = frame(&mut v, vec![])
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            Shape::Text(x)
+                                if x.galley.text().starts_with(t.recipe_parameters[4]) =>
+                            {
+                                Some(x.pos + x.galley.size() * 0.5)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    for pressed in [true, false] {
+                        frame(
+                            &mut v,
+                            vec![
+                                Event::PointerMoved(header),
+                                Event::PointerButton {
+                                    pos: header,
+                                    button: PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Modifiers::NONE,
+                                },
+                            ],
+                        );
+                    }
+                    for _ in 0..12 {
+                        frame(&mut v, vec![]);
+                    }
+                    let output = frame(&mut v, vec![]);
+                    assert!(output.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(x) if x.galley.text().contains("80.00%") && x.galley.text().contains("20.00%"))));
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&v.draft.custom).unwrap(),
+                        current
+                    );
+                    let output = frame(&mut v, vec![]);
+                    let pos = output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            Shape::Text(x)
+                                if x.pos.x < 400.
+                                    && x.galley.text().starts_with("80")
+                                    && x.galley.text().ends_with('%') =>
+                            {
+                                Some(x.pos + x.galley.size() * 0.5)
+                            }
+                            _ => None,
+                        })
+                        .max_by(|a, b| a.y.total_cmp(&b.y))
+                        .expect("editable percentage underneath the first result");
+                    let button = |pos, pressed| Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    frame(&mut v, vec![Event::PointerMoved(pos), button(pos, true)]);
+                    frame(&mut v, vec![Event::PointerMoved(pos + vec2(12., 0.))]);
+                    let end = pos + vec2(50., 0.);
+                    frame(&mut v, vec![Event::PointerMoved(end)]);
+                    frame(&mut v, vec![button(end, false)]);
+                    frame(&mut v, vec![]);
+                    let saved: Value =
+                        serde_json::from_str(&v.draft.recipe_json(Some("1.21.1")).unwrap())
+                            .unwrap();
+                    let share = crate::recipe_patch::AssemblyWeights::read(&saved)
+                        .unwrap()
+                        .share(0);
+                    assert!(share > 0.8, "{share} at {pos:?}");
+                    let shown = v.browser.slots.iter().find(|s| s.output()).unwrap().chance;
+                    assert!((shown - share).abs() < 1e-8);
                 }
             }
         }

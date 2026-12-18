@@ -273,6 +273,7 @@ pub enum StepEdit<'a> {
     Duplicate(usize),
     Remove(usize),
     Result(usize, &'a str),
+    Percent(usize, f64),
     Amount(usize, usize, u64),
     Replace(Option<(usize, usize, Option<usize>)>, &'a str),
 }
@@ -371,6 +372,7 @@ pub fn assembly_slots(
     if workpiece(current).is_none() {
         return bindings;
     }
+    let weights = AssemblyWeights::read(current);
     let mut targets = vec![Start];
     for (i, step) in template["sequence"]
         .as_array()
@@ -420,6 +422,11 @@ pub fn assembly_slots(
         };
         slot.kind = slot.replacement_kind(&id).into();
         slot.entries = if id.is_empty() { vec![] } else { vec![id] };
+        if let Output(index) = target
+            && let Some(weights) = &weights
+        {
+            slot.chance = weights.share(index);
+        }
         if creating && slot.output() {
             slot.chance = 1.;
             slot.count = 1;
@@ -477,8 +484,72 @@ pub fn missing_assembly_field(raw: &Value) -> Option<crate::recipes::Error> {
     None
 }
 
+// Only this serializer treats result chances as weights in one exclusive draw.
+pub struct AssemblyWeights {
+    values: Vec<f64>,
+    total: f64,
+}
+
+impl AssemblyWeights {
+    pub fn read(raw: &Value) -> Option<Self> {
+        if raw["type"] != "create:sequenced_assembly" {
+            return None;
+        }
+        let results = raw["results"].as_array()?;
+        let mut values = Vec::with_capacity(results.len());
+        for node in results {
+            result_key(node)?;
+            let w = match node.get("chance") {
+                Some(n) => n.as_f64()?,
+                None => 1.,
+            };
+            if w < 0. {
+                return None;
+            }
+            values.push(w);
+        }
+        let total: f64 = values.iter().sum();
+        (total.is_finite() && total > 0.).then_some(Self { values, total })
+    }
+
+    pub fn share(&self, i: usize) -> f64 {
+        self.values[i] / self.total
+    }
+
+    fn set_percent(&self, raw: &mut Value, index: usize, percent: f64) -> Option<()> {
+        if self.values.len() < 2 || index >= self.values.len() || !(0.0..=100.0).contains(&percent)
+        {
+            return None;
+        }
+        let others: f64 = self
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .map(|(_, w)| *w)
+            .sum();
+        let chosen = self.total * (percent / 100.);
+        for (i, node) in raw["results"].as_array_mut()?.iter_mut().enumerate() {
+            let weight = if i == index {
+                chosen
+            } else if others > 0. {
+                (self.total - chosen) * (self.values[i] / others)
+            } else {
+                (self.total - chosen) / (self.values.len() - 1) as f64
+            };
+            if weight != self.values[i] {
+                node["chance"] = json!(weight);
+            }
+        }
+        Some(())
+    }
+}
+
 pub fn edit_step(raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
     let part = workpiece(raw)?.to_owned();
+    if let StepEdit::Percent(i, p) = action {
+        return AssemblyWeights::read(raw)?.set_percent(raw, i, p);
+    }
     if let StepEdit::Result(i, value) = action {
         if !crate::recipes::valid_id(value) || value == part {
             return None;
@@ -544,6 +615,37 @@ pub fn edit_step(raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
         _ => return None,
     }
     Some(())
+}
+
+#[test]
+fn assembly_percentages_preserve_the_other_weight_ratios() {
+    let mut raw = json!({"type":"create:sequenced_assembly","loops":5,"transitional_item":{"id":"demo:part"},
+        "sequence":[{"type":"create:deploying","ingredients":[{"item":"demo:part"}],"results":[{"id":"demo:part"}]}],
+        "results":[{"id":"demo:out","chance":120,"components":{"demo:key":42}},{"id":"demo:a","chance":8},{"id":"demo:b","chance":8},
+        {"id":"demo:c","chance":5},{"id":"demo:d","chance":3},{"id":"demo:e","chance":2},{"id":"demo:f","chance":2},{"id":"demo:g"},{"id":"demo:h"}]});
+    let original = raw.clone();
+    let w = AssemblyWeights::read(&raw).unwrap();
+    assert_eq!(w.total, 150.);
+    assert_eq!(w.share(0), 0.8);
+    assert_eq!(w.share(8), 1. / 150.);
+    for (index, percent) in [(0, 90.), (8, 3.5), (1, 0.), (0, 100.), (0, 80.)] {
+        edit_step(&mut raw, StepEdit::Percent(index, percent)).unwrap();
+        let w = AssemblyWeights::read(&raw).unwrap();
+        assert!((w.share(index) * 100. - percent).abs() < 1e-9);
+        assert!((w.total - 150.).abs() < 1e-9);
+        if percent == 90. {
+            assert_eq!(raw["results"][0]["chance"], 135.);
+            assert_eq!(raw["results"][1]["chance"], 4.);
+            assert_eq!(raw["results"][8]["chance"], 0.5);
+        }
+    }
+    assert_eq!(raw["sequence"], original["sequence"]);
+    assert_eq!(
+        raw["results"][0]["components"],
+        original["results"][0]["components"]
+    );
+    raw["type"] = json!("demo:independent");
+    assert!(edit_step(&mut raw, StepEdit::Percent(0, 20.)).is_none());
 }
 
 #[test]
