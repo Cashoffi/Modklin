@@ -36,6 +36,7 @@ const RULES: &[&str] = &[
     "launcher_accounts.json",
     "servers.dat",
     "options.txt",
+    "command_history.txt",
     "usercache.json",
     "usernamecache.json",
     "local/",
@@ -250,6 +251,8 @@ pub enum Action {
     Fetch,
     Status,
     Init,
+    Connect(String),
+    Send(String),
     Commit(String),
     Push,
     Pull,
@@ -261,6 +264,7 @@ pub enum Action {
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Done,
+    Collisions(Vec<String>),
     Repositories(Vec<String>),
     Invitation(github::Invitation),
 }
@@ -454,7 +458,11 @@ impl Repo {
         Ok(())
     }
     fn bind(&self, name: &str, exists: bool) -> Result<()> {
-        let url = github_url(name)?;
+        let url = if clean_github(name) || (cfg!(test) && Path::new(name).is_absolute()) {
+            name.to_owned()
+        } else {
+            github_url(name)?
+        };
         // A separate push URL would keep sending commits to the previous destination.
         if exists
             && (self
@@ -556,7 +564,7 @@ impl Repo {
         self.run(&args).map_err(|_| Error::InvalidBranch)?;
         Ok(())
     }
-    fn transfer(&self, branch: &str, action: &Action) -> Result<()> {
+    fn transfer(&self, branch: &str, action: &Action) -> Result<Vec<u8>> {
         let push = matches!(action, Action::Push);
         if branch.is_empty() && !matches!(action, Action::Fetch) {
             return Err(Error::Branch);
@@ -600,6 +608,8 @@ impl Repo {
                 "origin",
                 &format!("HEAD:refs/heads/{branch}"),
             ]);
+        } else if matches!(action, Action::Connect(_)) {
+            cmd.args(["ls-remote", "--symref", "origin", "HEAD"]);
         } else if matches!(action, Action::Fetch) {
             cmd.args([
                 "fetch",
@@ -634,7 +644,76 @@ impl Repo {
             self.run(&["merge", "--ff-only", "--no-overwrite-ignore", &fetched])
                 .map_err(|_| Error::Conflict)?;
         }
-        Ok(())
+        Ok(out.stdout)
+    }
+    fn connect(&self, state: &State, name: &str) -> Result<Outcome> {
+        if state.head.is_some() {
+            return Err(Error::Changed);
+        }
+        if !state.initialized {
+            self.run(&["init", "-b", "main", "."])?;
+        }
+        if !self.run(&["ls-files", "-z"])?.is_empty() {
+            return Err(Error::Dirty);
+        }
+        self.bind(name, state.origin.is_some())?;
+        self.transfer("", &Action::Fetch)?;
+        let refs = self.transfer("HEAD", &Action::Connect(name.into()))?;
+        let branch = std::str::from_utf8(&refs)
+            .map_err(|_| Error::Branch)?
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ref: refs/heads/")?
+                    .strip_suffix("\tHEAD")
+            })
+            .ok_or(Error::Branch)?;
+        if branch.starts_with('-') || branch == "HEAD" {
+            return Err(Error::InvalidBranch);
+        }
+        let target = format!("refs/remotes/origin/{branch}");
+        let mut conflicts = Vec::new();
+        for entry in self
+            .run(&["ls-tree", "-rz", "--name-only", &target])?
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+        {
+            let path = std::str::from_utf8(entry).map_err(|_| Error::Conflict)?;
+            let mut local = self.root.clone();
+            for component in Path::new(path).components() {
+                if !matches!(component, std::path::Component::Normal(_)) {
+                    return Err(Error::Protected);
+                }
+                local.push(component);
+                match fs::symlink_metadata(&local) {
+                    Ok(meta)
+                        if !meta.is_dir() || meta.is_symlink() || local == self.root.join(path) =>
+                    {
+                        conflicts.push(path.to_owned());
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => return Err(Error::Io),
+                    _ => {}
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            return Ok(Outcome::Collisions(conflicts));
+        }
+        self.check_checkout(&target)?;
+        self.run(&[
+            "checkout",
+            "--no-overwrite-ignore",
+            "-b",
+            branch,
+            "--track",
+            &target,
+        ])
+        .map_err(|_| Error::Conflict)?;
+        if self.settings.ignore {
+            ignore(&self.root)?;
+        }
+        Ok(Outcome::Done)
     }
     pub fn apply(&self, action: &Action, expected: &State) -> Result<Outcome> {
         if matches!(action, Action::List) {
@@ -646,6 +725,25 @@ impl Repo {
         let state = self.status()?;
         if state != *expected {
             return Err(Error::Changed);
+        }
+        if let Action::Connect(name) = action {
+            return self.connect(&state, name);
+        }
+        if let Action::Send(msg) = action {
+            if state.origin.is_none() {
+                return Err(Error::Remote);
+            }
+            if !state.changes.is_empty() {
+                self.apply(
+                    &Action::Commit(if msg.trim().is_empty() {
+                        "Update modpack".into()
+                    } else {
+                        msg.clone()
+                    }),
+                    expected,
+                )?;
+            }
+            return self.apply(&Action::Push, &self.status()?);
         }
         if matches!(action, Action::Init) {
             if state.initialized {
@@ -704,7 +802,9 @@ impl Repo {
                     .map_err(|_| Error::InvalidBranch)?;
             }
             Action::Switch(branch) => self.switch(&state, branch)?,
-            Action::Fetch => self.transfer(&state.branch, action)?,
+            Action::Fetch => {
+                self.transfer(&state.branch, action)?;
+            }
             Action::Commit(message) => self.commit(message)?,
             Action::Revert => {
                 if state.head.is_none() {
@@ -877,6 +977,51 @@ mod tests {
         r.apply(&Action::Switch(main), &state)?;
         assert!(!file.exists());
         assert_eq!(r.status()?.branch, "main");
+        Ok(())
+    }
+    #[test]
+    fn connect_and_send() -> Result<()> {
+        let bare = tempfile::tempdir()?;
+        let src = tempfile::tempdir()?;
+        let dst = tempfile::tempdir()?;
+        repo(bare.path()).run(&["init", "--bare", "-b", "pack", "."])?;
+        let a = repo(src.path());
+        let b = repo(dst.path());
+        let url = bare.path().to_str().unwrap();
+        a.run(&["init", "-b", "pack", "."])?;
+        a.run(&["remote", "add", "origin", url])?;
+        fs::write(a.root.join("config.txt"), "remote")?;
+        a.apply(&Action::Send(String::new()), &a.status()?)?;
+        assert_eq!(
+            a.value(&["log", "-1", "--format=%s"]).unwrap(),
+            "Update modpack"
+        );
+        fs::write(b.root.join("config.txt"), "local")?;
+        fs::create_dir(b.root.join("mods"))?;
+        fs::write(b.root.join("mods/a.jar"), "jar")?;
+        let connect = Action::Connect(url.into());
+        assert_eq!(
+            b.apply(&connect, &b.status()?)?,
+            Outcome::Collisions(vec!["config.txt".into()])
+        );
+        assert_eq!(fs::read(b.root.join("config.txt"))?, b"local");
+        fs::rename(b.root.join("config.txt"), b.root.join("backup"))?;
+        b.apply(&connect, &b.status()?)?;
+        assert_eq!(b.status()?.branch, "pack");
+        assert_eq!(fs::read(b.root.join("mods/a.jar"))?, b"jar");
+        for folder in ["minecraft", ".minecraft"] {
+            for path in [
+                "options.txt",
+                "command_history.txt",
+                "saves/a",
+                "logs/a",
+                "screenshots/a",
+                "crash-reports/a",
+                ".modklin/a",
+            ] {
+                b.run(&["check-ignore", &format!("{folder}/{path}")])?;
+            }
+        }
         Ok(())
     }
     #[test]

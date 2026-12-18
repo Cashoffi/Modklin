@@ -693,6 +693,8 @@ pub enum Language {
 }
 
 pub struct GitText {
+    pub send: &'static str,
+    pub connect: &'static str,
     pub team: &'static str,
     pub invite: &'static str,
     pub username: &'static str,
@@ -774,6 +776,11 @@ impl Text {
     pub fn git(&self) -> GitText {
         let pick = |ru, en| if self.russian { ru } else { en };
         GitText {
+            send: pick("Сохранить и отправить", "Save & Send"),
+            connect: pick(
+                "Подключиться к существующему репозиторию",
+                "Connect to an existing repository",
+            ),
             title: pick("Git", "Git"),
             team: pick("Совместная работа", "Collaboration"),
             invite: pick("Пригласить", "Invite"),
@@ -832,7 +839,7 @@ impl Text {
             files: pick("Файлы коммита", "Files in commit"),
             no_matches: pick("Ветки не найдены", "No matching branches"),
             detached: pick("Ветка не выбрана", "Detached HEAD"),
-            none: pick("Нет origin", "No origin"),
+            none: pick("GitHub не подключён", "GitHub not connected"),
             link: pick("Привязать GitHub", "Connect GitHub"),
             list: pick("Загрузить репозитории", "Load repositories"),
             create: pick("Создать и привязать", "Create and link"),
@@ -844,7 +851,7 @@ impl Text {
             message: pick("Сообщение коммита", "Commit message"),
             commit: pick("Коммит всех изменений", "Commit all"),
             push: pick("Отправить", "Push"),
-            pull: pick("Принять", "Pull"),
+            pull: pick("Получить изменения", "Pull changes"),
             revert: pick("Откатить изменения", "Revert changes"),
             confirm: pick("Подтвердить", "Confirm"),
             warn: pick(
@@ -922,7 +929,7 @@ impl Text {
                 "Сначала выберите ветку в Git.",
                 "Select a branch in Git first.",
             ),
-            new: pick("Новый", "New"),
+            new: pick("Добавлен", "Added"),
             removed: pick("Удалён", "Deleted"),
             edited: pick("Изменён", "Modified"),
             renamed: pick("Переименован", "Renamed"),

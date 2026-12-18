@@ -292,6 +292,7 @@ pub struct GitView {
     name: String,
     repos: Option<Vec<String>>,
     selected: String,
+    collisions: Vec<String>,
     confirm: Option<Action>,
     done: Option<Action>,
     active: bool,
@@ -376,7 +377,14 @@ impl GitView {
                 None
             }
         };
+        if matches!(result.action, Action::Connect(_)) {
+            self.collisions.clear();
+        }
         match result.result {
+            Ok(Outcome::Collisions(paths)) => {
+                self.collisions = paths;
+                false
+            }
             Err(e) => {
                 self.error = Some(e);
                 false
@@ -390,7 +398,7 @@ impl GitView {
                     self.selected = repos.first().cloned().unwrap_or_default();
                     self.repos = Some(repos);
                 }
-                if matches!(result.action, Action::Commit(_)) {
+                if matches!(result.action, Action::Commit(_) | Action::Send(_)) {
                     self.message.clear();
                 }
                 if matches!(result.action, Action::Create(_)) {
@@ -401,7 +409,7 @@ impl GitView {
                 }
                 let reload = matches!(
                     result.action,
-                    Action::Pull | Action::Revert | Action::Switch(_)
+                    Action::Connect(_) | Action::Pull | Action::Revert | Action::Switch(_)
                 );
                 if !matches!(result.action, Action::Status | Action::List) {
                     self.done = Some(result.action);
@@ -459,6 +467,39 @@ impl GitView {
         egui::ScrollArea::vertical().show(ui, |ui| {
             let Some(state) = &self.state else { return };
             ui.add_enabled_ui(free && !blocked, |ui| {
+                if state.head.is_none() {
+                    ui.strong(l.connect);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.selected)
+                                .desired_width(300.)
+                                .hint_text("https://github.com/owner/repo.git"),
+                        );
+                        if ui.add(mc_button(l.list)).clicked() {
+                            next = Some(Action::List)
+                        }
+                        if let Some(repos) = &self.repos {
+                            egui::ComboBox::from_id_salt("join_repo")
+                                .selected_text(l.repo)
+                                .show_ui(ui, |ui| {
+                                    for name in repos {
+                                        ui.selectable_value(&mut self.selected, name.clone(), name);
+                                    }
+                                });
+                        }
+                        if ui
+                            .add_enabled(!self.selected.trim().is_empty(), mc_button(l.bind))
+                            .clicked()
+                        {
+                            next = Some(Action::Connect(self.selected.trim().into()))
+                        }
+                    });
+                    if !self.collisions.is_empty() {
+                        ui.strong(l.conflict);
+                        ui.monospace(self.collisions.join("\n"));
+                    }
+                    ui.separator();
+                }
                 if !state.initialized {
                     ui.label(l.init_hint);
                     if settings.ignore {
@@ -470,6 +511,15 @@ impl GitView {
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
+                    if state.origin.is_some() && self.collisions.is_empty() {
+                        if ui.add(mc_button(l.pull).emerald()).clicked() {
+                            next = Some(Action::Pull)
+                        }
+                        if ui.add(mc_button(l.send).emerald()).clicked() {
+                            next = Some(Action::Send(self.message.clone()))
+                        }
+                        ui.separator();
+                    }
                     self.picker.show(ui, &l, state, &mut next);
                     ui.separator();
                     ui.label(state.origin.as_deref().unwrap_or(l.none));
@@ -484,12 +534,6 @@ impl GitView {
                         .clicked()
                     {
                         next = Some(Action::Push);
-                    }
-                    if ui
-                        .add_enabled(state.origin.is_some(), mc_button(l.pull))
-                        .clicked()
-                    {
-                        next = Some(Action::Pull);
                     }
                 });
                 ui.collapsing(l.team, |ui| {
@@ -660,7 +704,6 @@ impl GitView {
                     l.edited
                 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.monospace(&change.code);
                     ui.label(label);
                     if let Some(old) = &change.from {
                         ui.weak(old);
