@@ -54,6 +54,10 @@ pub struct AdvancementsView {
 }
 
 impl AdvancementsView {
+    fn discard(&mut self) {
+        // A fresh scan also restores translations and positions after deletions.
+        *self = Self::default();
+    }
     pub fn invalidate(&mut self) {
         if self.languages.dirty
             || self.layout_dirty
@@ -210,7 +214,39 @@ impl AdvancementsView {
             || !self.modified.is_empty()
             || !self.removed.is_empty()
             || self.layout_dirty;
-        let (back, save) = crate::config_editor::tool_header(ui, t, t.adv_title, dirty, dirty);
+        let mut discard = false;
+        let (back, save) = crate::config_editor::editor_header_with_actions(
+            ui,
+            t,
+            t.adv_title,
+            dirty,
+            dirty,
+            t.lt_save,
+            |ui| {
+                ui.menu_button(t.git().changes, |ui| {
+                    ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                        let mut ids = self.modified.union(&self.removed).collect::<Vec<_>>();
+                        ids.sort();
+                        for id in ids {
+                            ui.label(id);
+                        }
+                        if self.layout_dirty {
+                            ui.label("advancements_layout.json");
+                        }
+                        if self.languages.dirty {
+                            ui.label("advancements_lang.json");
+                        }
+                    });
+                    ui.separator();
+                    discard = ui.button(t.adv_revert).clicked();
+                });
+            },
+        );
+        if discard {
+            self.discard();
+            self.ensure_loaded(ctx, &root, project, &assets);
+            return action;
+        }
         if back {
             return Some(Action::Close);
         }
@@ -990,9 +1026,10 @@ impl AdvancementsView {
                             .inner_margin(Margin::same(8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let combo_w = (ui.available_width() - 56.).max(100.);
+                                    let combo_w = (ui.available_width() - 94.).max(32.);
                                     ComboBox::from_id_salt(("adv_crit_kind", &selected_id, c_idx))
                                         .width(combo_w)
+                                        .truncate()
                                         .selected_text(crit_label(t, crit.kind))
                                         .show_ui(ui, |ui| {
                                             for k in CriterionKind::ALL {
@@ -1153,7 +1190,7 @@ impl AdvancementsView {
                         self.xp_draft = doc.reward_xp.to_string();
                     }
                     let xp_resp =
-                        ui.add(TextEdit::singleline(&mut self.xp_draft).desired_width(80.));
+                        ui.add_sized([100., 28.], TextEdit::singleline(&mut self.xp_draft));
                     if xp_resp.changed()
                         && let Ok(parsed) = self.xp_draft.trim().parse::<i32>()
                     {
@@ -1289,6 +1326,7 @@ impl AdvancementsView {
                         ui.weak(t.registry_hint);
                     }
                 }
+                ui.add_space(24.);
             });
 
         if mark_modified {
@@ -1558,6 +1596,24 @@ mod tests {
     use std::time::Duration;
     use zip::write::SimpleFileOptions;
 
+    #[test]
+    fn discard_pending_advancements() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = AdvancementsView::default();
+        v.loaded_root = Some(dir.path().to_owned());
+        v.modified.insert("demo:edit".into());
+        v.removed.insert("demo:gone".into());
+        v.layout_dirty = true;
+        v.languages.dirty = true;
+        v.discard();
+        assert!(
+            v.loaded_root.is_none()
+                && v.modified.is_empty()
+                && v.removed.is_empty()
+                && !v.layout_dirty
+                && !v.languages.dirty
+        );
+    }
     #[test]
     fn parent_choices_exclude_descendants_and_delete_reparents() {
         let mut v = AdvancementsView {

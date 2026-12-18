@@ -343,6 +343,17 @@ pub fn editor_header(
     enabled: bool,
     label: &str,
 ) -> (bool, bool) {
+    editor_header_with_actions(ui, t, title, dirty, enabled, label, |_| {})
+}
+pub fn editor_header_with_actions(
+    ui: &mut Ui,
+    t: &Text,
+    title: &str,
+    dirty: bool,
+    enabled: bool,
+    label: &str,
+    actions: impl FnOnce(&mut Ui),
+) -> (bool, bool) {
     let mut back = false;
     let mut save = false;
     let offset = (ui.clip_rect().left() - ui.next_widget_position().x).max(0.);
@@ -358,6 +369,7 @@ pub fn editor_header(
             ui.heading(title);
             if dirty {
                 ui.colored_label(ui.visuals().warn_fg_color, t.config_unsaved);
+                actions(ui);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 save = ui

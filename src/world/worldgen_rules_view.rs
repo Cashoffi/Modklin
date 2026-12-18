@@ -43,7 +43,7 @@ fn clear(ui: &mut Ui) -> bool {
 fn field(ui: &mut Ui, s: &mut String, hint: &str) -> Response {
     ui.add(
         TextEdit::singleline(s)
-            .desired_width((ui.available_width() - 10.).max(40.))
+            .desired_width((ui.available_width() - 20.).max(1.))
             .hint_text(hint),
     )
 }
@@ -230,6 +230,9 @@ impl WorldgenView {
         ui.horizontal_wrapped(|ui| {
             crate::ui::mc_theme::choice(ui, &mut self.ores, false, l.mobs);
             crate::ui::mc_theme::choice(ui, &mut self.ores, true, l.ores);
+            ui.add_space(10.);
+            ui.separator();
+            ui.add_space(10.);
             ui.horizontal(|ui| {
                 for (v, s) in [
                     (Backend::ForgeDatapack, l.backend_forge),
@@ -590,15 +593,20 @@ fn filters(ui: &mut Ui, t: &Text, b: &mut Browser, hint: &str, labels: &[&str], 
     field(ui, &mut b.query, hint);
     let mut options = labels.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     options.push(format!("{} ({n})", t.wg.edits));
-    for (row, chunk) in options.chunks(3).enumerate() {
+    let cols = if options.len() == 4 { 2 } else { 3 };
+    for (row, chunk) in options.chunks(cols).enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            let width = (ui.available_width() - 6.) / 3.;
+            let width = (ui.available_width() - 6.) / cols as f32;
             for (col, label) in chunk.iter().enumerate() {
-                let index = row * 3 + col;
+                let index = row * cols + col;
                 if ui
                     .add(mc_button(label).selected(b.filter == index).fit(width))
-                    .on_hover_text(label)
+                    .on_hover_text(if label == t.wg.features {
+                        t.wg.features_help
+                    } else {
+                        label.as_str()
+                    })
                     .clicked()
                 {
                     b.filter = index;
@@ -612,7 +620,7 @@ fn manual_id(ui: &mut Ui, l: &Labels, b: &mut Browser, hint: &str) {
         let input = ui.add(
             TextEdit::singleline(&mut b.manual)
                 .hint_text(hint)
-                .desired_width(ui.available_width() - 58.),
+                .desired_width(ui.available_width() - 84.),
         );
         if ui.small_button(l.id).clicked()
             || input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
@@ -934,7 +942,7 @@ fn mob_form(
         let mut keep = true;
         ui.push_id(&r.id, |ui| {
             card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width((ui.available_width() - 8.).max(1.));
                 let replace = matches!(r.action, M::ReplaceSpawn { .. });
                 let label = match r.action {
                     M::AddSpawn { .. } => l.add,
@@ -943,7 +951,7 @@ fn mob_form(
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut r.enabled, label.trim_start_matches("+ "));
-                    keep = !clear(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keep = !clear(ui));
                 });
                 if ids.len() > 1 {
                     ui.weak(format!("{} · {}", l.shared, ids.join(", ")));
@@ -1011,7 +1019,7 @@ fn biomes(ui: &mut Ui, l: &Labels, value: &mut BiomeSelector, reg: Option<&Regis
             ComboBox::from_id_salt("biome_tag")
                 .width(ui.available_width())
                 .truncate()
-                .selected_text(tag.as_str())
+                .selected_text(l.tag)
                 .show_ui(ui, |ui| {
                     let mut tags = std::collections::BTreeSet::new();
                     for id in [OVER, "minecraft:is_nether", "minecraft:is_end"]
@@ -1045,7 +1053,7 @@ fn biomes(ui: &mut Ui, l: &Labels, value: &mut BiomeSelector, reg: Option<&Regis
                 let response = ui.add(
                     TextEdit::singleline(&mut query)
                         .hint_text(l.manual)
-                        .desired_width((ui.available_width() - 58.).max(40.)),
+                        .desired_width((ui.available_width() - 84.).max(40.)),
                 );
                 if ui.small_button(l.id).clicked()
                     || response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
@@ -1285,7 +1293,7 @@ fn ore_form(
         let mut keep = true;
         ui.push_id(&r.id, |ui| {
             card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_width((ui.available_width() - 8.).max(1.));
                 let label = match &r.action {
                     O::RemoveFeature { .. } => l.disable,
                     O::OverrideStandardOre { .. } => l.override_label,
@@ -1295,7 +1303,7 @@ fn ore_form(
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(label);
                     ui.checkbox(&mut r.enabled, l.active);
-                    keep = !clear(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| keep = !clear(ui));
                 });
                 if matches!(r.action, O::OverrideStandardOre { .. }) {
                     ui.weak(l.fallback);
@@ -1340,7 +1348,8 @@ fn ore_form(
                         }
                     }
                 }
-                ui.label(l.step);
+                ui.separator();
+                ui.strong(l.step);
                 use GenerationStep::*;
                 ComboBox::from_id_salt("step")
                     .selected_text(format!("{:?}", r.step))
@@ -1370,7 +1379,7 @@ fn ore_form(
     add
 }
 fn ore_fields(ui: &mut Ui, l: &Labels, key: &str, ore: &mut StandardOre, slots: &mut Slots) {
-    ui.label(l.block);
+    ui.strong(l.block);
     slots.block(ui, key, None, &mut ore.block_id, l);
     ui.strong(l.targets);
     let mut remove = None;
@@ -1382,7 +1391,7 @@ fn ore_fields(ui: &mut Ui, l: &Labels, key: &str, ore: &mut StandardOre, slots: 
             };
             ui.horizontal(|ui| {
                 ComboBox::from_id_salt("target")
-                    .width((ui.available_width() - 38.).max(40.))
+                    .width((ui.available_width() - 54.).max(40.))
                     .truncate()
                     .selected_text(&label)
                     .show_ui(ui, |ui| {
@@ -1448,7 +1457,8 @@ fn ore_fields(ui: &mut Ui, l: &Labels, key: &str, ore: &mut StandardOre, slots: 
         ui.label(l.to);
         ui.add(DragValue::new(&mut ore.max_y));
     });
-    ui.label(l.distribution);
+    ui.separator();
+    ui.strong(l.distribution);
     ui.horizontal_wrapped(|ui| {
         crate::ui::mc_theme::choice(
             ui,
