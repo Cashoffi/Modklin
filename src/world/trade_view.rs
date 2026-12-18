@@ -41,6 +41,7 @@ pub struct TradeView {
     loading: Option<Receiver<io::Result<Vec<ProfessionTrades>>>>,
     saving: Option<Receiver<io::Result<Option<String>>>>,
     entries: Vec<ProfessionTrades>,
+    selected_level: u8,
     selected_prof: String,
     new_prof_id: String,
     active_slot: Option<ActiveSlot>,
@@ -59,6 +60,7 @@ impl Default for TradeView {
             loading: None,
             saving: None,
             entries: Vec::new(),
+            selected_level: 1,
             selected_prof: "minecraft:armorer".to_owned(),
             new_prof_id: String::new(),
             active_slot: None,
@@ -389,6 +391,9 @@ impl TradeView {
                     };
                     if profession_row(ui, prof_id, &caption, selected).clicked() {
                         self.selected_prof = prof_id.clone();
+                        self.selected_level = 1;
+                        self.active_slot = None;
+                        self.num_drafts.clear();
                     }
                 }
             });
@@ -454,7 +459,29 @@ impl TradeView {
             .max_height((max_height - 52.).max(100.))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    for &(n, label) in levels {
+                        let count = prof_copy
+                            .levels
+                            .iter()
+                            .find(|level| level.level == n)
+                            .map_or(0, |l| l.trades.len());
+                        if ui
+                            .add(
+                                mc_button(&format!("{label} ({count})"))
+                                    .selected(self.selected_level == n),
+                            )
+                            .clicked()
+                        {
+                            self.selected_level = n;
+                            self.active_slot = None;
+                        }
+                    }
+                });
                 for &(level_num, level_name) in levels {
+                    if self.selected_level != level_num {
+                        continue;
+                    }
                     let lvl_idx = prof_copy.levels.iter().position(|l| l.level == level_num);
                     let mut rule = lvl_idx
                         .map(|idx| prof_copy.levels[idx].clone())
@@ -475,7 +502,7 @@ impl TradeView {
                         .inner_margin(vec2(12., 10.))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.strong(level_name);
                                 ui.add_space(8.);
                                 if ui
@@ -521,34 +548,97 @@ impl TradeView {
                                     }
 
                                     ui.horizontal_wrapped(|ui| {
-                                        let slot_a = ActiveSlot {
-                                            profession: prof_id.clone(),
-                                            level: level_num,
-                                            trade_idx,
-                                            kind: SlotKind::CostA,
-                                        };
-                                        let active_a = self.active_slot.as_ref() == Some(&slot_a);
-                                        if trade_slot_box(
-                                            ui,
-                                            registry,
-                                            &self.textures,
-                                            &offer.cost_a.id,
-                                            t.vt_cost_label,
-                                            active_a,
-                                            t.russian,
-                                        )
-                                        .clicked()
+                                        ui.spacing_mut().item_spacing.x = 5.;
+                                        ui.vertical(|ui| {
+                                            let slot_a = ActiveSlot {
+                                                profession: prof_id.clone(),
+                                                level: level_num,
+                                                trade_idx,
+                                                kind: SlotKind::CostA,
+                                            };
+                                            let active_a =
+                                                self.active_slot.as_ref() == Some(&slot_a);
+                                            if trade_slot_box(
+                                                ui,
+                                                registry,
+                                                &self.textures,
+                                                &offer.cost_a.id,
+                                                t.vt_cost_label,
+                                                active_a,
+                                                t.russian,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.active_slot = Some(slot_a);
+                                            }
+                                            count_pair(
+                                                ui,
+                                                t,
+                                                drafts,
+                                                Id::new(("cost_a", level_num, trade_idx)),
+                                                &mut offer.cost_a,
+                                                &mut rule_changed,
+                                            );
+                                        });
+                                        if let Some(cost_b) = &mut offer.cost_b {
+                                            let mut clear_b = false;
+                                            ui.vertical(|ui| {
+                                                let slot_b = ActiveSlot {
+                                                    profession: prof_id.clone(),
+                                                    level: level_num,
+                                                    trade_idx,
+                                                    kind: SlotKind::CostB,
+                                                };
+                                                let active_b =
+                                                    self.active_slot.as_ref() == Some(&slot_b);
+                                                if trade_slot_box(
+                                                    ui,
+                                                    registry,
+                                                    &self.textures,
+                                                    &cost_b.id,
+                                                    t.vt_cost_label,
+                                                    active_b,
+                                                    t.russian,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.active_slot = Some(slot_b);
+                                                }
+                                                count_pair(
+                                                    ui,
+                                                    t,
+                                                    drafts,
+                                                    Id::new(("cost_b", level_num, trade_idx)),
+                                                    cost_b,
+                                                    &mut rule_changed,
+                                                );
+                                                if ui
+                                                    .small_button("×")
+                                                    .on_hover_text(t.recipe_remove)
+                                                    .clicked()
+                                                {
+                                                    clear_b = true;
+                                                }
+                                            });
+                                            if clear_b {
+                                                offer.cost_b = None;
+                                                rule_changed = true;
+                                            }
+                                        } else if ui
+                                            .add(mc_button(t.vt_add_second_cost))
+                                            .on_hover_text(t.vt_second_hint)
+                                            .clicked()
                                         {
-                                            self.active_slot = Some(slot_a);
+                                            offer.cost_b = Some(TradeCost::default());
+                                            self.active_slot = Some(ActiveSlot {
+                                                profession: prof_id.clone(),
+                                                level: level_num,
+                                                trade_idx,
+                                                kind: SlotKind::CostB,
+                                            });
+                                            rule_changed = true;
                                         }
-                                        count_pair(
-                                            ui,
-                                            t,
-                                            drafts,
-                                            Id::new(("cost_a", level_num, trade_idx)),
-                                            &mut offer.cost_a,
-                                            &mut rule_changed,
-                                        );
+
                                         let (cr, _) =
                                             ui.allocate_exact_size(vec2(14., 18.), Sense::hover());
                                         crate::design::paint_chevron(
@@ -557,109 +647,51 @@ impl TradeView {
                                             true,
                                             ui.visuals().weak_text_color(),
                                         );
-                                        let slot_out = ActiveSlot {
-                                            profession: prof_id.clone(),
-                                            level: level_num,
-                                            trade_idx,
-                                            kind: SlotKind::Output,
-                                        };
-                                        let active_out =
-                                            self.active_slot.as_ref() == Some(&slot_out);
-                                        if trade_slot_box(
-                                            ui,
-                                            registry,
-                                            &self.textures,
-                                            &offer.output_id,
-                                            t.vt_output_placeholder,
-                                            active_out,
-                                            t.russian,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.active_slot = Some(slot_out);
-                                        }
                                         ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 3.;
-                                            ui.add(Label::new(
-                                                RichText::new(t.vt_count_label)
-                                                    .size(11.)
-                                                    .color(ui.visuals().weak_text_color()),
-                                            ));
-                                            if let Some(cnt) = int_field(
-                                                ui,
-                                                drafts,
-                                                Id::new(("out_cnt", level_num, trade_idx)),
-                                                offer.output_count,
-                                                1..=64,
-                                                48.,
-                                            ) {
-                                                offer.output_count = cnt;
-                                                rule_changed = true;
-                                            }
-                                        });
-                                    });
-
-                                    ui.add_space(6.);
-                                    if let Some(cost_b) = &mut offer.cost_b {
-                                        let mut clear_b = false;
-                                        ui.horizontal_wrapped(|ui| {
-                                            let slot_b = ActiveSlot {
+                                            let slot_out = ActiveSlot {
                                                 profession: prof_id.clone(),
                                                 level: level_num,
                                                 trade_idx,
-                                                kind: SlotKind::CostB,
+                                                kind: SlotKind::Output,
                                             };
-                                            let active_b =
-                                                self.active_slot.as_ref() == Some(&slot_b);
+                                            let active_out =
+                                                self.active_slot.as_ref() == Some(&slot_out);
                                             if trade_slot_box(
                                                 ui,
                                                 registry,
                                                 &self.textures,
-                                                &cost_b.id,
-                                                t.vt_cost_label,
-                                                active_b,
+                                                &offer.output_id,
+                                                t.vt_output_placeholder,
+                                                active_out,
                                                 t.russian,
                                             )
                                             .clicked()
                                             {
-                                                self.active_slot = Some(slot_b);
+                                                self.active_slot = Some(slot_out);
                                             }
-                                            count_pair(
-                                                ui,
-                                                t,
-                                                drafts,
-                                                Id::new(("cost_b", level_num, trade_idx)),
-                                                cost_b,
-                                                &mut rule_changed,
-                                            );
-                                            if ui
-                                                .small_button("×")
-                                                .on_hover_text(t.recipe_remove)
-                                                .clicked()
-                                            {
-                                                clear_b = true;
-                                            }
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 3.;
+                                                ui.add(Label::new(
+                                                    RichText::new(t.vt_count_label)
+                                                        .size(11.)
+                                                        .color(ui.visuals().weak_text_color()),
+                                                ));
+                                                if let Some(cnt) = int_field(
+                                                    ui,
+                                                    drafts,
+                                                    Id::new(("out_cnt", level_num, trade_idx)),
+                                                    offer.output_count,
+                                                    1..=64,
+                                                    48.,
+                                                ) {
+                                                    offer.output_count = cnt;
+                                                    rule_changed = true;
+                                                }
+                                            });
                                         });
-                                        if clear_b {
-                                            offer.cost_b = None;
-                                            rule_changed = true;
-                                        }
-                                    } else if ui
-                                        .add(mc_button(t.vt_add_second_cost).emerald())
-                                        .clicked()
-                                    {
-                                        offer.cost_b = Some(TradeCost::default());
-                                        self.active_slot = Some(ActiveSlot {
-                                            profession: prof_id.clone(),
-                                            level: level_num,
-                                            trade_idx,
-                                            kind: SlotKind::CostB,
-                                        });
-                                        rule_changed = true;
-                                    }
-
+                                    });
                                     ui.add_space(6.);
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.;
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 3.;
@@ -667,7 +699,8 @@ impl TradeView {
                                                 RichText::new(t.vt_uses_label)
                                                     .size(11.)
                                                     .color(ui.visuals().weak_text_color()),
-                                            ));
+                                            ))
+                                            .on_hover_text(t.vt_uses_hint);
                                             if let Some(uses) = int_field(
                                                 ui,
                                                 drafts,
@@ -686,7 +719,8 @@ impl TradeView {
                                                 RichText::new(t.vt_xp_label)
                                                     .size(11.)
                                                     .color(ui.visuals().weak_text_color()),
-                                            ));
+                                            ))
+                                            .on_hover_text(t.vt_xp_hint);
                                             if let Some(xp) = int_field(
                                                 ui,
                                                 drafts,
@@ -705,7 +739,8 @@ impl TradeView {
                                                 RichText::new(t.vt_price_mult_label)
                                                     .size(11.)
                                                     .color(ui.visuals().weak_text_color()),
-                                            ));
+                                            ))
+                                            .on_hover_text(t.vt_price_mult_hint);
                                             if let Some(mult) = float_field(
                                                 ui,
                                                 drafts,
@@ -886,7 +921,7 @@ fn trade_slot_box(
     active: bool,
     russian: bool,
 ) -> Response {
-    let slot_w = 190.;
+    let slot_w = 44.;
     let slot_h = 44.;
     let (rect, response) = ui.allocate_exact_size(vec2(slot_w, slot_h), Sense::click());
     let bg = if active || response.hovered() {
@@ -951,35 +986,13 @@ fn trade_slot_box(
                 |entry| entry.display_name(russian).to_owned(),
             )
     };
-    let sub = if item_id.is_empty() {
-        placeholder
-    } else {
-        item_id
-    };
-    let left_x = rect.left() + 44.;
-    for (text_val, size, color, y) in [
-        (
-            title.as_str(),
-            13.,
-            ui.visuals().text_color(),
-            rect.top() + 6.,
-        ),
-        (sub, 10.5, ui.visuals().weak_text_color(), rect.top() + 23.),
-    ] {
-        let mut job = text::LayoutJob::simple_singleline(
-            text_val.to_owned(),
-            FontId::proportional(size),
-            color,
-        );
-        job.wrap.max_width = (rect.width() - 50.).max(0.);
-        job.wrap.max_rows = 1;
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        painter.galley(pos2(left_x, y), galley, color);
+    if tex.is_none() && !item_id.is_empty() && !item_id.starts_with('#') {
+        design::paint_sprite(&painter, icon_rect, "item");
     }
     response.on_hover_text(if item_id.is_empty() {
-        placeholder
+        title
     } else {
-        item_id
+        format!("{title}\n{item_id}")
     })
 }
 
@@ -998,16 +1011,35 @@ fn profession_row(ui: &mut Ui, id: &str, caption: &str, selected: bool) -> Respo
             design::ACCENT,
         );
     }
+    let sprite = match id.rsplit(':').next().unwrap_or(id) {
+        "librarian" => "advancement",
+        "cleric" => "xp",
+        "weaponsmith" => "kill",
+        "cartographer" => "biome",
+        "mason" => "structure",
+        "fisherman" => "fluid",
+        "shepherd" => "checkmark",
+        "leatherworker" => "interaction",
+        "butcher" => "toolsmith",
+        "wandering_trader" => "gamestage",
+        name @ ("armorer" | "farmer" | "fletcher" | "toolsmith") => name,
+        _ => "item",
+    };
+    design::paint_sprite(
+        &painter,
+        Rect::from_center_size(rect.left_center() + vec2(16., 0.), Vec2::splat(16.)),
+        sprite,
+    );
     let mut job = text::LayoutJob::simple_singleline(
         caption.to_owned(),
         FontId::proportional(13.),
         ui.visuals().text_color(),
     );
-    job.wrap.max_width = (rect.width() - 14.).max(0.);
+    job.wrap.max_width = (rect.width() - 36.).max(0.);
     job.wrap.max_rows = 1;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     painter.galley(
-        pos2(rect.left() + 8., rect.center().y - 8.),
+        pos2(rect.left() + 30., rect.center().y - 8.),
         galley,
         ui.visuals().text_color(),
     );
