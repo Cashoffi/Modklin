@@ -274,6 +274,8 @@ pub enum StepEdit<'a> {
     Remove(usize),
     Result(usize, &'a str),
     Percent(usize, f64),
+    AddResult(Option<&'a str>),
+    RemoveResult(usize),
     Amount(usize, usize, u64),
     Replace(Option<(usize, usize, Option<usize>)>, &'a str),
 }
@@ -428,7 +430,9 @@ pub fn assembly_slots(
             slot.chance = weights.share(index);
         }
         if creating && slot.output() {
-            slot.chance = 1.;
+            if weights.is_none() {
+                slot.chance = 1.;
+            }
             slot.count = 1;
         }
     }
@@ -516,6 +520,46 @@ impl AssemblyWeights {
         self.values[i] / self.total
     }
 
+    // Keep the primary weight and split the existing secondary pool by relative weight.
+    fn change_secondary(mut self, raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
+        let results = raw["results"].as_array_mut()?;
+        let pool: f64 = self.values[1..].iter().sum();
+        match action {
+            StepEdit::AddResult(id) => {
+                let key = result_key(&results[0])?;
+                let weight = if pool > 0. {
+                    pool / (results.len() - 1) as f64
+                } else {
+                    1.
+                };
+                results.push(json!({(key):id.unwrap_or_default()}));
+                self.values.push(weight);
+                if pool == 0. {
+                    return self.set_percent(raw, self.values.len() - 1, 10.);
+                }
+            }
+            StepEdit::RemoveResult(i) if i > 0 && i < results.len() => {
+                results.remove(i);
+                self.values.remove(i);
+                if results.len() == 1 {
+                    results[0]["chance"] = json!(self.total);
+                    return Some(());
+                }
+            }
+            _ => return None,
+        }
+        let remaining: f64 = self.values[1..].iter().sum();
+        for (node, w) in results[1..].iter_mut().zip(&self.values[1..]) {
+            let share = if remaining > 0. {
+                *w / remaining
+            } else {
+                1. / (self.values.len() - 1) as f64
+            };
+            node["chance"] = json!(pool * share);
+        }
+        Some(())
+    }
+
     fn set_percent(&self, raw: &mut Value, index: usize, percent: f64) -> Option<()> {
         if self.values.len() < 2 || index >= self.values.len() || !(0.0..=100.0).contains(&percent)
         {
@@ -547,6 +591,14 @@ impl AssemblyWeights {
 
 pub fn edit_step(raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
     let part = workpiece(raw)?.to_owned();
+    if matches!(action, StepEdit::AddResult(_) | StepEdit::RemoveResult(_)) {
+        if let StepEdit::AddResult(Some(id)) = action
+            && (!crate::recipes::valid_id(id) || id == part)
+        {
+            return None;
+        }
+        return AssemblyWeights::read(raw)?.change_secondary(raw, action);
+    }
     if let StepEdit::Percent(i, p) = action {
         return AssemblyWeights::read(raw)?.set_percent(raw, i, p);
     }
@@ -615,6 +667,33 @@ pub fn edit_step(raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
         _ => return None,
     }
     Some(())
+}
+
+#[test]
+fn assembly_secondary_results_keep_the_primary_share() {
+    use StepEdit::*;
+    let mut raw = json!({"type":"create:sequenced_assembly","transitional_item":{"item":"demo:part"},
+        "sequence":[{"type":"create:deploying","ingredients":[{"item":"demo:part"}],"results":[{"item":"demo:part"}]}],
+        "results":[{"item":"demo:main","components":{"demo:data":2}}]});
+    let share = |raw: &Value, i| AssemblyWeights::read(raw).unwrap().share(i);
+    assert!(edit_step(&mut raw, RemoveResult(0)).is_none());
+    assert!(edit_step(&mut raw, AddResult(Some("#demo:tag"))).is_none());
+    edit_step(&mut raw, AddResult(None)).unwrap();
+    assert!(missing_assembly_field(&raw).is_some());
+    edit_step(&mut raw, Result(1, "demo:extra")).unwrap();
+    assert_eq!(share(&raw, 1), 0.1);
+    edit_step(&mut raw, Percent(0, 80.)).unwrap();
+    edit_step(&mut raw, AddResult(Some("demo:other"))).unwrap();
+    assert_eq!(raw["results"][2]["item"], "demo:other");
+    assert_eq!(share(&raw, 0), 0.8);
+    assert!((share(&raw, 2) - 0.1).abs() < 1e-9);
+    edit_step(&mut raw, RemoveResult(1)).unwrap();
+    assert_eq!(raw["results"][1]["item"], "demo:other");
+    assert_eq!(share(&raw, 0), 0.8);
+    edit_step(&mut raw, Percent(1, 100.)).unwrap();
+    edit_step(&mut raw, RemoveResult(1)).unwrap();
+    assert_eq!(share(&raw, 0), 1.);
+    assert_eq!(raw["results"][0]["components"]["demo:data"], 2);
 }
 
 #[test]

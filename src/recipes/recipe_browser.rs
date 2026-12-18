@@ -1095,14 +1095,12 @@ fn recipe_settings<'a>(
                     } else {
                         icon(ui, rect.shrink(4.), id);
                     }
-                    allowed
-                        && response
-                            .on_hover_text(if id.is_empty() { labels[2] } else { id })
-                            .clicked()
+                    let response =
+                        response.on_hover_text(if id.is_empty() { labels[2] } else { id });
+                    (allowed && response.clicked(), response.secondary_clicked())
                 };
                 if can_edit && let Some(results) = raw["results"].as_array() {
-                    let weights = crate::recipe_patch::AssemblyWeights::read(raw)
-                        .filter(|_| results.len() > 1);
+                    let weights = crate::recipe_patch::AssemblyWeights::read(raw);
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(t.recipe_output);
                         if let Some(w) = &weights {
@@ -1121,8 +1119,10 @@ fn recipe_settings<'a>(
                                 continue;
                             };
                             let id = node[key].as_str().unwrap();
-                            let mut clicked = false;
-                            if let Some(w) = &weights {
+                            let mut clicked = (false, false);
+                            if let Some(w) = &weights
+                                && results.len() > 1
+                            {
                                 ui.allocate_ui_with_layout(
                                     vec2(68., 78.),
                                     Layout::top_down(Align::Center),
@@ -1146,11 +1146,32 @@ fn recipe_settings<'a>(
                             } else {
                                 clicked = slot(ui, id, true);
                             }
-                            if clicked && let Some(value) = held {
+                            if clicked.1 && i > 0 && weights.is_some() {
+                                action = Some(StepEdit::RemoveResult(i));
+                            } else if clicked.0
+                                && let Some(value) = held
+                            {
                                 action = Some(StepEdit::Result(i, value));
                             }
                         }
+                        if weights.is_some() {
+                            let item =
+                                held.filter(|id| crate::recipes::valid_id(id) && Some(*id) != part);
+                            let add = ui.add_sized(
+                                Vec2::splat(44.),
+                                Button::new(RichText::new("+").size(22.)),
+                            );
+                            add.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Button, true, t.recipe_add_output)
+                            });
+                            if add.on_hover_text(t.recipe_add_output).clicked() {
+                                action = Some(StepEdit::AddResult(item));
+                            }
+                        }
                     });
+                    if weights.is_some() {
+                        ui.weak(labels[11]);
+                    }
                 }
                 let mut input =
                     |ui: &mut Ui,
@@ -1166,7 +1187,7 @@ fn recipe_settings<'a>(
                         };
                         if !can_edit {
                             ui.monospace(id);
-                        } else if slot(ui, &id, false)
+                        } else if slot(ui, &id, false).0
                             && let Some(value) = held
                         {
                             *action = Some(StepEdit::Replace(path, value));
@@ -2821,6 +2842,40 @@ mod tests {
                     assert!(share > 0.8, "{share} at {pos:?}");
                     let shown = v.browser.slots.iter().find(|s| s.output()).unwrap().chance;
                     assert!((shown - share).abs() < 1e-8);
+                    v.held = Some("demo:extra".into());
+                    for (label, button, len) in [
+                        (t.recipe_add_output, PointerButton::Primary, 3),
+                        ("demo:extra", PointerButton::Secondary, 2),
+                    ] {
+                        let pos = crate::item_picker::item_position(&frame(&mut v, vec![]), label)
+                            .unwrap_or_else(|| panic!("missing {label}"));
+                        for pressed in [true, false] {
+                            frame(
+                                &mut v,
+                                vec![
+                                    Event::PointerMoved(pos),
+                                    Event::PointerButton {
+                                        pos,
+                                        button,
+                                        pressed,
+                                        modifiers: Modifiers::NONE,
+                                    },
+                                ],
+                            );
+                        }
+                        let updated: Value =
+                            serde_json::from_str(&v.draft.recipe_json(Some("1.21.1")).unwrap())
+                                .unwrap();
+                        assert_eq!(updated["results"].as_array().unwrap().len(), len);
+                        assert!(
+                            (crate::recipe_patch::AssemblyWeights::read(&updated)
+                                .unwrap()
+                                .share(0)
+                                - share)
+                                .abs()
+                                < 1e-8
+                        );
+                    }
                 }
             }
         }
