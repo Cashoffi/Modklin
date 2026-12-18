@@ -321,7 +321,17 @@ impl Builder {
                 .then_some(index)
             })
             .collect();
-        emi.sort_by_cached_key(|&index| crate::item_sort::emi_sort_key(&entries[index].id));
+        let ranks = bridge.map(|b| b.item_order()).unwrap_or_default();
+        emi.sort_by_cached_key(|&index| {
+            let id = &entries[index].id;
+            let rank = ranks.get(id);
+            (
+                rank.is_none(),
+                rank.copied(),
+                !id.starts_with("minecraft:"),
+                crate::item_sort::emi_sort_key(id),
+            )
+        });
         let alphabetical = |russian| {
             let mut order = emi.clone();
             order.sort_by_cached_key(|&index| {
@@ -748,4 +758,19 @@ mod tests {
         assert!(build(&game, Some(&instance), Some("../.."), &[]).missing_client);
         Ok(())
     }
+}
+
+#[test]
+fn jei_order_with_legacy_tail() {
+    let snapshot=crate::bridge_v1::Snapshot{manifest:serde_json::Value::Null,sections:[("registries",serde_json::json!([
+        {"kind":"item","id":"a:later"},{"kind":"item","id":"minecraft:stone"},{"kind":"item","id":"a:second","sort_order":4},{"kind":"item","id":"z:first","sort_order":0}
+    ]))].into()};
+    let reg = Builder::default().finish(Some(&snapshot));
+    assert_eq!(
+        reg.picker_order[0]
+            .iter()
+            .map(|&i| reg.entries[i].id.as_str())
+            .collect::<Vec<_>>(),
+        ["z:first", "a:second", "minecraft:stone", "a:later"]
+    );
 }

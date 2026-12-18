@@ -297,7 +297,11 @@ fn load_at(game: &Path) -> Result<Dump, String> {
                     {
                         s.count = amount;
                     }
-                    s.chance = s.chance.max(0.);
+                    s.chance = if s.output() && r.category_id.starts_with("minecraft:") {
+                        1.
+                    } else {
+                        s.chance.max(0.)
+                    };
                 }
                 // EMI Loot reports negative heights for empty drops. Keep the visible slot bounds.
                 if r.height <= 0 {

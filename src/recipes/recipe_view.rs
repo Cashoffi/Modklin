@@ -1519,6 +1519,7 @@ impl RecipeView {
                     );
                 }
                 if role == Role::Output
+                    && chance != 1.
                     && let Some(percent) = &display.badge
                 {
                     painter.text(
@@ -3538,6 +3539,28 @@ impl RecipeView {
             .as_deref()
             .or_else(|| b.current_recipe().map(|r| r.slots.as_slice()));
         let editable = b.slots[i].output()
+            && b.category_id().is_some_and(|id| {
+                !id.starts_with("minecraft:")
+                    && (matches!(
+                        id,
+                        "create:crushing"
+                            | "create:milling"
+                            | "create:splashing"
+                            | "create:haunting"
+                            | "create:mixing"
+                            | "create:compacting"
+                            | "create:pressing"
+                            | "create:cutting"
+                            | "create:deploying"
+                            | "create:filling"
+                            | "create:emptying"
+                    ) || id.starts_with("thermal:")
+                        || b.slots[i].chance != 1.
+                        || b.original_json.as_ref().is_some_and(|raw| {
+                            crate::recipes::parse_machine_template(raw)
+                                .is_some_and(|t| t.results.iter().any(|r| r.chance.is_some()))
+                        }))
+            })
             && match (&b.original_json, original, &b.data) {
                 (Some(raw), Some(slots), Some(data)) => {
                     crate::recipe_patch::editable_chance(raw, slots, i, &data.tags)

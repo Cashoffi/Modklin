@@ -426,6 +426,13 @@ impl Snapshot {
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
+    pub fn item_order(&self) -> BTreeMap<String, i64> {
+        self.rows("registries")
+            .iter()
+            .filter(|v| v["kind"] == "item")
+            .filter_map(|v| Some((stack(v)?, v["sort_order"].as_i64()?)))
+            .collect()
+    }
     pub fn items(&self) -> impl Iterator<Item = String> + '_ {
         self.rows("registries")
             .iter()
@@ -743,6 +750,12 @@ impl Snapshot {
             let assembly_weight = (ir.recipe_type == "create:sequenced_assembly")
                 .then(|| ir.outputs.iter().map(|out| out.chance).sum::<f64>());
             for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
+                if ir.recipe_type.starts_with("minecraft:")
+                    || r.category_id.starts_with("minecraft:")
+                {
+                    slot.chance = 1.;
+                    continue;
+                }
                 if slot.extra.contains_key("amount") {
                     continue;
                 }

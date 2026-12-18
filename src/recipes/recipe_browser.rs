@@ -523,6 +523,8 @@ impl Browser {
                 self.pages.push((i, pages));
             }
         }
+        self.pages
+            .sort_by_key(|(i, _)| !d.categories[*i].id.starts_with("minecraft:"));
         // A fresh dump can already reflect the script, so removed recipes
         // may no longer have a station. Keep their project entries reachable.
         if item_filter.is_none() {
@@ -610,6 +612,8 @@ impl Browser {
                 self.pages.push((i, pages))
             }
         }
+        self.pages
+            .sort_by_key(|(i, _)| !d.categories[*i].id.starts_with("minecraft:"));
     }
     fn background(&mut self, ctx: &Context, game: &Path, name: &str) -> Option<Arc<Background>> {
         if let Some(tex) = self.backgrounds.get(name) {
@@ -777,6 +781,8 @@ pub(super) fn category_title<'a>(c: &'a recipe_dump::Category, t: &Text) -> &'a 
         "minecraft:campfire_cooking" => t.bridge_categories[5],
         "minecraft:stonecutting" => t.bridge_categories[6],
         "minecraft:smithing" => t.bridge_categories[7],
+        "minecraft:smithing_transform" => t.bridge_categories[8],
+        "minecraft:smithing_trim" => t.bridge_categories[9],
         "minecraft:smelting" => t.recipe_smelting,
         _ => &c.title,
     }
@@ -1730,9 +1736,7 @@ impl RecipeView {
                                     )
                                 }
                                 if s.output()
-                                    && (kind == Material::Item
-                                        || s.extra.contains_key("amount")
-                                        || s.chance != 1.)
+                                    && s.chance != 1.
                                     && let Some(percent) = &display.badge
                                 {
                                     badge(
@@ -2093,6 +2097,21 @@ mod tests {
     }
 
     #[test]
+    fn smithing_ignores_viewer_probability() {
+        use serde_json::json;
+        for chance in [None, Some(0.1)] {
+            let mut slot = json!({"role":"output","kind":"item","entries":["minecraft:netherite_helmet"],"x":1,"y":1,"width":18,"height":18});
+            if let Some(v) = chance {
+                slot["chance"] = json!(v);
+            }
+            let d = bridge_catalog(
+                json!([{"id":"minecraft:netherite_helmet_smithing","recipe_type":"minecraft:smithing_transform","slots":[slot]}]),
+                json!([]),
+            );
+            assert_eq!(d.categories[0].recipes[0].slots[0].chance, 1.);
+        }
+    }
+    #[test]
     fn bridge_station_visibility_with_partial_or_complete_categories() {
         use serde_json::json;
         let row = |ty: &str, populated: bool| {
@@ -2148,9 +2167,9 @@ mod tests {
                 assert_eq!(
                     ids,
                     [
+                        "minecraft:crafting_shaped",
                         "create:milling",
                         "farmersdelight:dough",
-                        "minecraft:crafting_shaped",
                         "sliceanddice:cutting"
                     ],
                     "{status}"
@@ -2452,6 +2471,16 @@ mod tests {
             ("campfire_cooking", "Костёр", "Campfire"),
             ("stonecutting", "Камнерез", "Stonecutter"),
             ("smithing", "Кузнечный стол", "Smithing Table"),
+            (
+                "smithing_transform",
+                "Стол кузнеца (улучшение)",
+                "Smithing Table (Upgrade)",
+            ),
+            (
+                "smithing_trim",
+                "Стол кузнеца (отделка)",
+                "Smithing Table (Trim)",
+            ),
         ];
         for (ty, _, _) in names {
             rows.push(json!({"id":format!("demo:{ty}"),"recipe_type":format!("minecraft:{ty}")}));
