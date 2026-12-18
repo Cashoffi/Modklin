@@ -82,7 +82,10 @@ impl From<github::Error> for Error {
     }
 }
 fn ignore(root: &Path) -> Result<()> {
-    let path = root.join(".gitignore");
+    append_rules(root, ".gitignore")
+}
+fn append_rules(root: &Path, file: &str) -> Result<()> {
+    let path = root.join(file);
     let exists = path.try_exists()?;
     if exists {
         let meta = fs::symlink_metadata(&path)?;
@@ -710,8 +713,12 @@ impl Repo {
             &target,
         ])
         .map_err(|_| Error::Conflict)?;
+        // Joining a pack must not dirty its tracked .gitignore or block the first pull.
         if self.settings.ignore {
-            ignore(&self.root)?;
+            let info = self.root.join(".git/info");
+            if info.is_dir() {
+                append_rules(&info, "exclude")?;
+            }
         }
         Ok(Outcome::Done)
     }
@@ -1008,6 +1015,19 @@ mod tests {
         fs::rename(b.root.join("config.txt"), b.root.join("backup"))?;
         b.apply(&connect, &b.status()?)?;
         assert_eq!(b.status()?.branch, "pack");
+        assert_eq!(
+            b.status()?
+                .changes
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>(),
+            ["backup"]
+        );
+        assert_eq!(
+            b.value(&["rev-parse", "--abbrev-ref", "@{upstream}"])
+                .as_deref(),
+            Some("origin/pack")
+        );
         assert_eq!(fs::read(b.root.join("mods/a.jar"))?, b"jar");
         for folder in ["minecraft", ".minecraft"] {
             for path in [

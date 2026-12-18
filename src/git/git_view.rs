@@ -323,6 +323,7 @@ impl GitView {
         self.active = false;
         self.repos = None;
         self.selected.clear();
+        self.collisions.clear();
         self.confirm = None;
     }
     fn start(&mut self, ctx: &Context, root: &Path, settings: Settings, action: Action) {
@@ -725,6 +726,7 @@ fn git_screen_languages() {
             active: true,
             state: Some(State {
                 initialized: true,
+                origin: Some("https://github.com/demo/pack.git".into()),
                 branch: "main".into(),
                 ..Default::default()
             }),
@@ -743,6 +745,8 @@ fn git_screen_languages() {
             t.git().history,
             t.git().push,
             t.git().pull,
+            t.git().send,
+            t.git().connect,
             t.git().fetch,
             t.git().branch,
         ] {
