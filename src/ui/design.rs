@@ -140,77 +140,67 @@ fn locked_navigation_reserves_space_for_lock() {
     }
 }
 
-fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
-    let pt = |x, y| origin + vec2(x, y);
-    let line = |a, b| {
-        p.line_segment([a, b], s);
-    };
-    match page {
-        Page::Projects => {
-            for x in [1., 9.] {
-                for y in [1., 9.] {
-                    p.rect_stroke(
-                        Rect::from_min_size(pt(x, y), Vec2::splat(6.)),
-                        1,
-                        s,
-                        StrokeKind::Inside,
-                    );
-                }
+// Each word is one scanline. Keep navigation tint for active and locked pages.
+fn paint_mask(p: &Painter, rect: Rect, color: Color32, rows: &[u16]) {
+    let scale = p.pixels_per_point();
+    let step = (rect.width().min(rect.height()) * scale / 16.)
+        .floor()
+        .max(1.);
+    let origin =
+        (rect.center().to_vec2() * scale - vec2(8., rows.len() as f32 / 2.) * step).round();
+    let mut mesh = Mesh::default();
+    for (y, &row) in rows.iter().enumerate() {
+        for x in 0..16 {
+            if row & (0x8000u16 >> x) == 0 {
+                continue;
             }
-        }
-        Page::Files => {
-            p.add(Shape::closed_line(
-                vec![
-                    pt(2., 2.),
-                    pt(6., 2.),
-                    pt(8., 4.),
-                    pt(15., 4.),
-                    pt(15., 14.),
-                    pt(2., 14.),
-                ],
-                s,
-            ));
-            line(pt(2., 7.), pt(15., 7.));
-        }
-        Page::Git => {
-            line(pt(4., 5.), pt(4., 12.));
-            line(pt(4., 10.), pt(12., 6.));
-            line(pt(12., 6.), pt(12., 5.));
-            for (x, y) in [(4., 3.), (12., 3.), (4., 14.)] {
-                p.circle_stroke(pt(x, y), 2., s);
-            }
-        }
-        Page::Diagnostics => {
-            p.circle_stroke(pt(8., 8.), 6.6, s);
-            line(pt(8., 4.), pt(8., 9.));
-            p.circle_filled(pt(8., 11.5), 0.9, s.color);
-        }
-        Page::Configs => {
-            line(pt(5., 4.), pt(1., 8.));
-            line(pt(1., 8.), pt(5., 12.));
-            line(pt(11., 4.), pt(15., 8.));
-            line(pt(15., 8.), pt(11., 12.));
-        }
-        Page::Tools => {
-            p.rect_stroke(
-                Rect::from_min_max(pt(2., 5.), pt(14., 14.)),
-                2,
-                s,
-                StrokeKind::Inside,
+            let min = origin + vec2(x as f32, y as f32) * step;
+            mesh.add_colored_rect(
+                Rect::from_min_size((min / scale).to_pos2(), Vec2::splat(step / scale)),
+                color,
             );
-            line(pt(6., 5.), pt(6., 2.));
-            line(pt(6., 2.), pt(10., 2.));
-            line(pt(10., 2.), pt(10., 5.));
-            line(pt(2., 9.), pt(14., 9.));
-        }
-        Page::Settings => {
-            for (x, y) in [(5., 4.), (11., 12.)] {
-                line(pt(1., y), pt(x - 2., y));
-                line(pt(x + 2., y), pt(15., y));
-                p.circle_stroke(pt(x, y), 2., s);
-            }
         }
     }
+    p.add(Shape::mesh(mesh));
+}
+
+fn icon(p: &Painter, page: Page, origin: Pos2, s: Stroke) {
+    let rows: &[u16] = match page {
+        Page::Projects => &[
+            0x7e7e, 0x7e7e, 0x6666, 0x6666, 0x7e7e, 0x7e7e, 0, 0, 0x7e7e, 0x7e7e, 0x6666, 0x6666,
+            0x7e7e, 0x7e7e,
+        ],
+        Page::Files => &[
+            0x7c00, 0x7e00, 0x63fe, 0x6006, 0x7ffe, 0x7ffe, 0x6006, 0x6006, 0x6006, 0x6006, 0x7ffe,
+            0x7ffe,
+        ],
+        Page::Git => &[
+            0x3800, 0x6c1c, 0x6c36, 0x3836, 0x181c, 0x1818, 0x1838, 0x1ff0, 0x1fc0, 0x1800, 0x3800,
+            0x6c00, 0x6c00, 0x3800,
+        ],
+        Page::Diagnostics => &[
+            0x0180, 0x03c0, 0x0660, 0x0660, 0x0c30, 0x0db0, 0x1998, 0x1998, 0x300c, 0x318c, 0x6006,
+            0x7ffe,
+        ],
+        Page::Configs => &[
+            0x3fc0, 0x3fe0, 0x30f0, 0x30f8, 0x30fc, 0x300c, 0x37ec, 0x300c, 0x37ec, 0x300c, 0x37ec,
+            0x300c, 0x3ffc, 0x3ffc,
+        ],
+        Page::Tools => &[
+            0x00e0, 0x01c2, 0x0386, 0x030e, 0x039e, 0x03fc, 0x07f8, 0x0fc0, 0x1e00, 0x3c00, 0x7800,
+            0x7000, 0x2000,
+        ],
+        Page::Settings => &[
+            0x0e00, 0x1100, 0xf1ff, 0xf1ff, 0x1100, 0x0e00, 0, 0x0070, 0x0088, 0xff8f, 0xff8f,
+            0x0088, 0x0070,
+        ],
+    };
+    paint_mask(
+        p,
+        Rect::from_min_size(origin, Vec2::splat(16.)),
+        s.color,
+        rows,
+    );
 }
 
 fn status_text(
@@ -326,11 +316,14 @@ pub fn paint_heap_slider(ui: &Ui, response: &Response, fraction: f32, color: Col
 }
 
 pub fn paint_check(p: &Painter, rect: Rect, color: Color32) {
-    let point = |x: f32, y: f32| rect.min + vec2(rect.width() * x, rect.height() * y);
-    p.add(eframe::egui::Shape::line(
-        vec![point(0.1, 0.52), point(0.39, 0.8), point(0.92, 0.2)],
-        Stroke::new(1.9_f32, color),
-    ));
+    paint_mask(
+        p,
+        rect,
+        color,
+        &[
+            0x0006, 0x000e, 0x001c, 0x0038, 0x0070, 0x60e0, 0x71c0, 0x3b80, 0x1f00, 0x0e00, 0x0400,
+        ],
+    );
 }
 
 pub fn paint_lock(p: &Painter, rect: Rect, color: Color32) {
@@ -358,27 +351,26 @@ pub fn paint_lock(p: &Painter, rect: Rect, color: Color32) {
 }
 
 pub fn paint_search(p: &Painter, rect: Rect, color: Color32) {
-    let (o, s) = square_in(rect);
-    let u = s / 16.;
-    let stroke = Stroke::new(1.4_f32, color);
-    p.circle_stroke(o + vec2(6.8 * u, 6.8 * u), 4.3 * u, stroke);
-    p.line_segment(
-        [o + vec2(10.0 * u, 10.0 * u), o + vec2(13.8 * u, 13.8 * u)],
-        stroke,
+    paint_mask(
+        p,
+        rect,
+        color,
+        &[
+            0x1e00, 0x3f00, 0x7380, 0x6180, 0x6180, 0x6180, 0x7380, 0x3fc0, 0x1fe0, 0x0070, 0x0038,
+            0x001c, 0x0008,
+        ],
     );
 }
 
 pub fn paint_clear(p: &Painter, rect: Rect, color: Color32) {
-    let (o, s) = square_in(rect);
-    let u = s / 14.;
-    let stroke = Stroke::new(1.4_f32, color);
-    p.line_segment(
-        [o + vec2(3.5 * u, 3.5 * u), o + vec2(10.5 * u, 10.5 * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(10.5 * u, 3.5 * u), o + vec2(3.5 * u, 10.5 * u)],
-        stroke,
+    paint_mask(
+        p,
+        rect,
+        color,
+        &[
+            0x300c, 0x381c, 0x1c38, 0x0e70, 0x07e0, 0x03c0, 0x03c0, 0x07e0, 0x0e70, 0x1c38, 0x381c,
+            0x300c,
+        ],
     );
 }
 
@@ -417,30 +409,14 @@ pub fn paint_chevron_down(p: &Painter, rect: Rect, down: bool, color: Color32) {
 }
 
 pub fn paint_copy(p: &Painter, rect: Rect, color: Color32) {
-    let (o, s) = square_in(rect);
-    let u = s / 16.;
-    let stroke = Stroke::new(1.3_f32, color);
-    p.rect_stroke(
-        Rect::from_min_max(o + vec2(5.5 * u, 2.5 * u), o + vec2(13.5 * u, 11.5 * u)),
-        1.5,
-        stroke,
-        StrokeKind::Inside,
-    );
-    p.line_segment(
-        [o + vec2(5.5 * u, 5.5 * u), o + vec2(2.5 * u, 5.5 * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(2.5 * u, 5.5 * u), o + vec2(2.5 * u, 13.5 * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(2.5 * u, 13.5 * u), o + vec2(10.5 * u, 13.5 * u)],
-        stroke,
-    );
-    p.line_segment(
-        [o + vec2(10.5 * u, 13.5 * u), o + vec2(10.5 * u, 11.5 * u)],
-        stroke,
+    paint_mask(
+        p,
+        rect,
+        color,
+        &[
+            0x07fe, 0x07fe, 0x0606, 0x3606, 0x3606, 0x3606, 0x3606, 0x37fe, 0x37fe, 0x3000, 0x3ff0,
+            0x3ff0,
+        ],
     );
 }
 
@@ -606,22 +582,6 @@ pub fn paint_pencil(p: &Painter, rect: Rect, color: Color32) {
         ],
         stroke,
     ));
-}
-
-pub fn paint_bucket(p: &Painter, rect: Rect, color: Color32) {
-    let (o, s) = square_in(rect);
-    let u = s / 16.;
-    let stroke = Stroke::new(1.3_f32, color);
-    p.add(Shape::closed_line(
-        vec![
-            o + vec2(3. * u, 8. * u),
-            o + vec2(8. * u, 3. * u),
-            o + vec2(12. * u, 7. * u),
-            o + vec2(7. * u, 12. * u),
-        ],
-        stroke,
-    ));
-    p.circle_filled(o + vec2(12.5 * u, 12. * u), 1.4 * u, color);
 }
 
 pub fn paint_book(p: &Painter, rect: Rect, color: Color32) {

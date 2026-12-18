@@ -273,11 +273,11 @@ impl WorldgenView {
             (area.bottom() - if self.expanded { 255. } else { 150. }).max(area.top() + 80.);
         let body = area.with_max_y(bottom - 7.);
         let right = if self.ores {
-            (body.width() * 0.28).clamp(360., 440.)
+            (body.width() * 0.28).clamp(230., 440.)
         } else {
             0.
         };
-        let column = body.with_max_x(body.left() + (body.width() * 0.30).clamp(280., 320.));
+        let column = body.with_max_x(body.left() + (body.width() * 0.27).clamp(226., 320.));
         let split = column.bottom() - 84.;
         let mut left = child(ui, "wg_left", column.with_max_y(split));
         let mut manual = child(ui, "wg_manual", column.with_min_y(split));

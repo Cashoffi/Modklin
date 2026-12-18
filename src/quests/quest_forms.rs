@@ -64,7 +64,7 @@ fn tile(
     item: Option<&QuestItemStack>,
     name: &str,
     count: Option<i64>,
-    paint: fn(&Painter, Rect, Color32),
+    paint: Option<fn(&Painter, Rect, Color32)>,
 ) -> Response {
     let (r, response) = ui.allocate_exact_size(Vec2::splat(42.), Sense::click());
     let p = ui.painter();
@@ -93,18 +93,22 @@ fn tile(
         plus(p, r.shrink(7.), ACCENT)
     } else if let Some(item) = item {
         res.item(p, r.shrink(5.), &item.id)
+    } else if paint.is_none() {
+        design::paint_sprite(p, r.shrink(5.), kind);
     } else if let Some(id) = editor.gui_icon(kind) {
         p.image(id, r.shrink(5.), UV, Color32::WHITE);
     } else {
-        paint(
-            p,
-            r.shrink(10.),
-            if selected {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(179, 185, 217)
-            },
-        )
+        if let Some(paint) = paint {
+            paint(
+                p,
+                r.shrink(10.),
+                if selected {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(179, 185, 217)
+                },
+            )
+        }
     }
     if let Some(n) = count {
         let label = if n > 9999 {
@@ -862,7 +866,7 @@ impl Editor {
                                             r.item.as_ref().map_or(1, |s| i64::from(s.count)),
                                         )
                                     }),
-                                    paint,
+                                    Some(paint),
                                 );
                                 #[cfg(test)]
                                 if i == 0 {
@@ -877,16 +881,6 @@ impl Editor {
                         } else {
                             for (i, t) in q.tasks.iter().enumerate() {
                                 let key = Tile::Task(i);
-                                let paint = match t.kind {
-                                    TaskKind::Xp | TaskKind::Energy => design::paint_bolt,
-                                    TaskKind::Checkmark => design::paint_check,
-                                    TaskKind::Item => design::paint_diamond,
-                                    TaskKind::Kill => design::paint_clear,
-                                    TaskKind::Observation => design::paint_search,
-                                    TaskKind::Fluid => design::paint_bucket,
-                                    TaskKind::Location => design::paint_folder,
-                                    _ => design::paint_book,
-                                };
                                 let response = tile(
                                     self,
                                     t.kind.name(),
@@ -899,7 +893,7 @@ impl Editor {
                                         .or(t.value)
                                         .or(t.amount)
                                         .or_else(|| (t.kind == TaskKind::Item).then_some(1)),
-                                    paint,
+                                    None,
                                 );
                                 #[cfg(test)]
                                 if i == 0 {
@@ -921,7 +915,7 @@ impl Editor {
                             None,
                             if reward { l.reward } else { l.task },
                             None,
-                            plus,
+                            None,
                         );
                         #[cfg(test)]
                         if reward {
