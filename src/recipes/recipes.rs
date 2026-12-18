@@ -384,7 +384,11 @@ pub fn parse_machine_template(recipe: &Value) -> Option<MachineTemplate> {
             continue;
         }
         let ptr = format!("/{}", pointer_segment(key));
-        if is_ingredient_key(key) {
+        if kind_id == "occultism:ritual" && key == "activation_item" {
+            if let Some(slot) = extract_machine_slot(value, &ptr, None, false) {
+                ingredients.insert(0, slot);
+            }
+        } else if is_ingredient_key(key) {
             match value {
                 Value::Array(items) => {
                     if ingredients_array.is_none() {

@@ -1127,6 +1127,8 @@ fn recipe_settings<'a>(
             "source" | "sourcecost" => names[19],
             "exp" => names[20],
             "level" => t.enchantments[3],
+            "summonnumber" => t.occultism[8],
+            "spiritmaxage" => t.occultism[9],
             "consume" => names[13],
             "duration" | "processingtime" | "ticks" => names[3],
             _ => field.key.as_str(),
@@ -1145,6 +1147,7 @@ fn recipe_settings<'a>(
                         let min = if offset != 0
                             || name == "level"
                             || name == "loops"
+                            || name == "summonnumber"
                             || name == "duration"
                         {
                             1
@@ -1788,7 +1791,10 @@ impl RecipeView {
                             b.grid = None;
                             b.slots = recipe_dump::empty_slots(&c.id, &r.slots);
                             self.draft = recipe_dump::new_draft(&c.id, &b.slots, modern);
-                            if managed(r)
+                            if let Some(raw) = occultism::template(r) {
+                                b.slots = r.slots.clone();
+                                self.draft = occultism::new_ritual(r, raw, modern);
+                            } else if managed(r)
                                 && let Some(raw) = r
                                     .raw_json
                                     .as_ref()
@@ -1936,7 +1942,11 @@ impl RecipeView {
                                     && crate::recipe_patch::result_key(&raw["results"][0])
                                         .is_some()))
                     });
+                let new_ritual = b.creating()
+                    && occultism::template(r).is_some()
+                    && self.draft.kind == Kind::Custom;
                 let editable = assembly
+                    || new_ritual
                     || (b.editing && b.original_json.is_some() && self.draft.kind == Kind::Custom);
                 let mut active_json = if editable {
                     serde_json::from_str::<serde_json::Value>(&self.draft.custom).ok()
@@ -1947,8 +1957,11 @@ impl RecipeView {
                 };
                 let modern_stacks =
                     self.profile.format == crate::mc_version_profile::Format::Components;
-                let creating_stack =
-                    b.creating() && modern_stacks && !assembly && b.original_json.is_none();
+                let creating_stack = b.creating()
+                    && modern_stacks
+                    && !assembly
+                    && !new_ritual
+                    && b.original_json.is_none();
                 if creating_stack {
                     active_json = if self.draft.kind == Kind::Custom {
                         serde_json::from_str(&self.draft.custom).ok()
@@ -2379,6 +2392,8 @@ impl RecipeView {
                                 }
                             }
                             if b.editing
+                                && !(c.id == "occultism:ritual"
+                                    && crate::recipe_patch::ritual_auxiliary(s))
                                 && (creating
                                     || (Some(i) != implicit && !(implicit.is_some() && s.output())))
                                 && !assembly
@@ -2722,6 +2737,14 @@ impl RecipeView {
                         )
                     });
                 }
+                if editable
+                    && occultism::template(r).is_some()
+                    && let Some(raw) = source
+                {
+                    ui.push_id((&r.id, "ritual"), |ui| {
+                        occultism::editor(ui, t, c, registry, raw, &mut edited)
+                    });
+                }
                 if modern_stacks
                     && (editable || creating_stack)
                     && let Some(raw) = active_json.as_ref()
@@ -2976,7 +2999,13 @@ impl RecipeView {
                 )
                 .unwrap_or_default();
             b.patch_failed = false;
-        } else if let Some(raw) = &b.original_json {
+        } else if let Some(raw) = b.original_json.as_ref().or_else(|| {
+            if b.creating() {
+                occultism::template(r)
+            } else {
+                None
+            }
+        }) {
             let original = b
                 .edit_base
                 .clone()

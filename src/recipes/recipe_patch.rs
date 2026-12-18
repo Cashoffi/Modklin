@@ -1245,6 +1245,8 @@ pub fn parameters(raw: &Value, modern: bool) -> Vec<Parameter> {
             let name = key.replace('_', "").to_ascii_lowercase();
             if (value.is_u64()
                 && (name == "sourcecost"
+                    || (ty == "occultism:ritual"
+                        && matches!(name.as_str(), "summonnumber" | "spiritmaxage"))
                     || (name == "source" && obj["pedestalItems"].is_array())
                     || (name == "level" && obj["enchantment"].is_string())
                     || (name == "exp" && obj["inputs"].is_array())))
@@ -1322,6 +1324,23 @@ pub fn with_draft_parameters<'a>(raw: &'a Value, draft: &str) -> std::borrow::Co
         && current["type"] == raw["type"]
     {
         crate::enchantments::carry(base.to_mut(), &current);
+        if raw["type"] == "occultism:ritual" && raw["ritual_type"] == current["ritual_type"] {
+            for key in [
+                "pentacle_id",
+                "entity_to_summon",
+                "entity_tag_to_summon",
+                "spirit_job_type",
+                "entity_to_sacrifice",
+            ] {
+                if (raw[key].is_string() && current[key].is_string())
+                    || (key == "entity_to_sacrifice"
+                        && raw[key].is_object()
+                        && current[key].is_object())
+                {
+                    base.to_mut()[key] = current[key].clone();
+                }
+            }
+        }
         for field in parameters(raw, current.get("heat_requirement").is_some()) {
             if let Some(value) = current
                 .pointer(&field.parent)
@@ -1390,6 +1409,17 @@ fn energy_formats_and_units() {
     assert_eq!(recipe["result"]["components"]["a:energy"], 1);
 }
 
+// JEI displays extra drops, a lookup item, bowls and an optional tool outside the ring.
+pub fn ritual_auxiliary(s: &Slot) -> bool {
+    matches!((s.x, s.y), (45 | 120, 71) | (120, 46) | (151, 3 | 12))
+        || (s.output()
+            && s.x == 0
+            && s.y == 0
+            && s.entries
+                .iter()
+                .any(|id| id.starts_with("occultism:ritual_dummy")))
+}
+
 pub fn patch_original(
     raw: &Value,
     original: &[Slot],
@@ -1402,6 +1432,17 @@ pub fn patch_original(
         set_machine_slot_id,
     };
     let mut json = raw.clone();
+    let ritual = raw["type"] == "occultism:ritual";
+    if ritual
+        && (original.len() != edited.len()
+            || original.iter().zip(edited).any(|(a, b)| {
+                (ritual_auxiliary(a)
+                    && (a.entries != b.entries || a.count != b.count || a.chance != b.chance))
+                    || (!a.entries.is_empty() && b.entries.is_empty())
+            }))
+    {
+        return None;
+    }
     let added = edited.get(original.len()..)?;
     let removed: Vec<_> = original
         .iter()
@@ -1452,6 +1493,7 @@ pub fn patch_original(
             .zip(edited)
             .enumerate()
             .filter_map(|(i, pair)| (Some(i) != implicit).then_some(pair))
+            .filter(|(s, _)| !ritual || !ritual_auxiliary(s))
             .filter(|(s, _)| s.role == if output { "output" } else { "input" })
             .collect();
         for (index, &(before, after)) in pairs.iter().enumerate() {
@@ -1629,6 +1671,7 @@ pub fn project_slots(category: &str, draft: &Draft, slots: &mut Vec<Slot>) -> Op
             .iter_mut()
             .enumerate()
             .filter_map(|(i, s)| (Some(i) != implicit).then_some(s))
+            .filter(|s| raw["type"] != "occultism:ritual" || !ritual_auxiliary(s))
             .filter(|s| s.role == role && s.material() != crate::recipe_dump::Material::Energy)
             .enumerate()
         {

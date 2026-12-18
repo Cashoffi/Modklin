@@ -260,9 +260,225 @@ pub(super) fn draw(
         }
     }
 }
+pub(super) fn template(r: &recipe_dump::Recipe) -> Option<&Value> {
+    let raw = r.raw_json.as_ref()?;
+    (r.source == recipe_dump::Source::RecipeManager
+        && r.category_id == "occultism:ritual"
+        && raw["type"] == "occultism:ritual"
+        && raw["ritual_type"].is_string()
+        && raw["pentacle_id"].is_string())
+    .then_some(raw)
+}
+
+pub(super) fn new_ritual(r: &recipe_dump::Recipe, raw: &Value, modern: bool) -> Draft {
+    let mut draft = recipe_dump::new_draft(&r.category_id, &r.slots, modern);
+    draft.kind = Kind::Custom;
+    draft.custom = serde_json::to_string_pretty(raw).unwrap();
+    draft
+}
+
+fn choice<'a>(raw: &'a Value, key: &str) -> Option<&'a str> {
+    if key == "entity_to_sacrifice" {
+        raw[key]["tag"].as_str()
+    } else {
+        raw[key].as_str()
+    }
+}
+
+fn apply_choice(raw: &mut Value, key: &str, other: &Value) {
+    match key {
+        "entity_to_sacrifice" => {
+            for field in ["tag", "display_name"] {
+                raw[key][field] = other[key][field].clone();
+            }
+        }
+        "entity_to_summon" if raw["spirit_job_type"].is_string() => {
+            raw[key] = other[key].clone();
+            raw["spirit_job_type"] = other["spirit_job_type"].clone();
+        }
+        _ => raw[key] = other[key].clone(),
+    }
+}
+
+pub(super) fn editor(
+    ui: &mut Ui,
+    t: &Text,
+    c: &recipe_dump::Category,
+    registry: Option<&Registry>,
+    raw: &Value,
+    edited: &mut Option<Value>,
+) {
+    if raw["type"] != "occultism:ritual" {
+        return;
+    }
+    let labels = t.occultism;
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(labels[11]);
+        ui.monospace(raw["ritual_type"].as_str().unwrap_or_default());
+    });
+    let candidates: Vec<_> = c.recipes.iter().filter_map(template).collect();
+    for (key, label) in [
+        ("pentacle_id", 5),
+        ("entity_to_summon", 4),
+        ("spirit_job_type", 6),
+        ("entity_tag_to_summon", 7),
+        ("entity_to_sacrifice", 3),
+    ] {
+        let Some(current) = choice(raw, key) else {
+            continue;
+        };
+        let name = |v: &Value| {
+            let id = choice(v, key).unwrap_or_default();
+            let path = id.replace(':', ".");
+            let localized = registry
+                .and_then(|reg| match key {
+                    "pentacle_id" => reg.ritual_names.get(&format!("multiblock.{path}")),
+                    "entity_to_summon" => reg.entity_names.get(&path),
+                    "spirit_job_type" => reg.ritual_names.get(&format!("job.{path}")),
+                    "entity_to_sacrifice" => reg.ritual_names.get(v[key]["display_name"].as_str()?),
+                    _ => None,
+                })
+                .and_then(|n| n.display(t.russian));
+            localized.map_or_else(|| id.to_owned(), |s| format!("{s} · {id}"))
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(labels[label]).on_hover_text(key);
+            ComboBox::from_id_salt(key)
+                .width(340.)
+                .selected_text(name(raw))
+                .show_ui(ui, |ui| {
+                    let mut options = std::collections::BTreeMap::new();
+                    for &v in &candidates {
+                        let Some(id) = choice(v, key) else { continue };
+                        if id.is_empty()
+                            || match key {
+                                "entity_to_summon" => {
+                                    v["ritual_type"] != raw["ritual_type"]
+                                        || v["spirit_job_type"].is_string()
+                                            != raw["spirit_job_type"].is_string()
+                                }
+                                "spirit_job_type" => {
+                                    v["ritual_type"] != raw["ritual_type"]
+                                        || v["entity_to_summon"] != raw["entity_to_summon"]
+                                }
+                                "entity_tag_to_summon" => v["ritual_type"] != raw["ritual_type"],
+                                "entity_to_sacrifice" => !v[key]["display_name"].is_string(),
+                                _ => false,
+                            }
+                        {
+                            continue;
+                        }
+                        options.entry(id).or_insert(v);
+                    }
+                    for (id, v) in options {
+                        if ui.selectable_label(current == id, name(v)).clicked() && current != id {
+                            apply_choice(edited.get_or_insert_with(|| raw.clone()), key, v);
+                        }
+                    }
+                });
+        });
+    }
+    if raw["entity_to_summon"].is_string() || raw["entity_tag_to_summon"].is_string() {
+        ui.small(labels[10]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ritual_template_and_replacement() {
+        use crate::mc_version_profile::VersionProfile;
+        use crate::recipe_export::RecipeExportBackend::{KubeJsV6, KubeJsV7};
+        use serde_json::json;
+        let mut c: recipe_dump::Category = serde_json::from_value(
+            json!({"id":"occultism:ritual","title":"Test","width":168,"height":120}),
+        )
+        .unwrap();
+        let raw = json!({"type":"occultism:ritual","ritual_type":"occultism:summon_spirit_with_job",
+            "pentacle_id":"occultism:summon_marid","entity_to_summon":"occultism:marid","spirit_job_type":"occultism:smelt_tier4",
+            "activation_item":{"item":"occultism:book_of_binding_bound_marid"},"ingredients":[{"item":"minecraft:stone"},{"item":"minecraft:stone"}],
+            "result":{"id":"occultism:spawn_egg/marid","components":{"minecraft:lore":["test"]}},
+            "ritual_dummy":{"id":"occultism:ritual_dummy/summon_marid_smelter"},"duration":240,"custom":{"extra":true}});
+        let id = "occultism:ritual/summon_marid_smelter";
+        let bowl = "occultism:golden_sacrificial_bowl";
+        let slots:Vec<_>=[(45,66,"occultism:book_of_binding_bound_marid"),(45,71,bowl),(45,36,"minecraft:stone"),(75,66,"minecraft:stone"),(120,66,"occultism:spawn_egg/marid"),(120,71,bowl),(0,0,"occultism:ritual_dummy/summon_marid_smelter")].iter().enumerate().map(|(i,(x,y,item))|json!({"x":x,"y":y,"width":18,"height":18,"kind":"item","role":if i==4||i==6{"output"}else{"input"},"entries":[item],"count":1})).collect();
+        c.recipes.push(serde_json::from_value(json!({"id":id,"category_id":c.id,"source":"recipe_manager","slots":slots,"raw_json":raw})).unwrap());
+        let r = &c.recipes[0];
+        let mut draft = new_ritual(r, template(r).unwrap(), true);
+        assert!(draft.id.is_empty() && !draft.replaces);
+        let mut next = raw.clone();
+        let alt =
+            json!({"pentacle_id":"occultism:other","spirit_job_type":"occultism:crush_tier4"});
+        for key in ["pentacle_id", "spirit_job_type"] {
+            apply_choice(&mut next, key, &alt);
+        }
+        next["duration"] = json!(360);
+        let base = crate::recipe_patch::with_draft_parameters(&raw, &next.to_string());
+        assert_eq!(*base, next);
+        let mut changed = r.slots.clone();
+        changed[3].entries = vec!["minecraft:gold_block".into()];
+        draft.custom =
+            crate::recipe_patch::patch_original(&base, &r.slots, &changed, None, &Tags::new())
+                .unwrap();
+        next["ingredients"][1]["item"] = json!("minecraft:gold_block");
+        assert_eq!(serde_json::from_str::<Value>(&draft.custom).unwrap(), next);
+        let mut reopened = r.slots.clone();
+        crate::recipe_patch::project_slots(&c.id, &draft, &mut reopened);
+        for (a, b) in reopened.iter().zip(&changed) {
+            assert_eq!(a.entries, b.entries);
+        }
+        for (backend, version, loader) in [
+            (KubeJsV6, "1.20.1", "forge"),
+            (KubeJsV7, "1.21.1", "neoforge"),
+            (KubeJsV7, "26.1.2", "neoforge"),
+        ] {
+            let profile = VersionProfile::detect(Some(version), Some(loader));
+            let script = backend.preview(&draft, profile, "demo:new").unwrap();
+            assert!(
+                script.contains("event.custom")
+                    && script.contains("crush_tier4")
+                    && !script.contains("event.remove")
+            );
+            let mut replace = Draft {
+                kind: Kind::Custom,
+                custom: draft.custom.clone(),
+                ..Default::default()
+            };
+            replace.id = id.into();
+            replace.replaces = true;
+            let script = backend.preview(&replace, profile, "demo:new").unwrap();
+            assert!(script.contains("event.remove") && script.contains(id));
+        }
+        for lang in [
+            crate::locale::Language::Russian,
+            crate::locale::Language::English,
+        ] {
+            let _ = Context::default().run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut edited = None;
+                    editor(ui, lang.text(), &c, None, &next, &mut edited);
+                    assert!(edited.is_none());
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn sacrifice_and_job_keep_paired_fields() {
+        use serde_json::json;
+        let mut v = json!({"entity_to_sacrifice":{"tag":"c:cows","display_name":"old","other":1},"entity_to_summon":"a:b","spirit_job_type":"a:c"});
+        let other = json!({"entity_to_sacrifice":{"tag":"c:pigs","display_name":"new"},"entity_to_summon":"a:d","spirit_job_type":"a:e"});
+        for key in ["entity_to_sacrifice", "entity_to_summon"] {
+            apply_choice(&mut v, key, &other);
+        }
+        assert_eq!(
+            v["entity_to_sacrifice"],
+            json!({"tag":"c:pigs","display_name":"new","other":1})
+        );
+        assert_eq!(v["spirit_job_type"], "a:e");
+        assert_eq!(v["entity_to_summon"], "a:d");
+    }
     #[test]
     fn pentacle_from_local_jar_in_both_languages() -> std::io::Result<()> {
         use crate::locale::Language;
