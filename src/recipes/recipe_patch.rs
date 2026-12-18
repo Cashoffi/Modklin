@@ -409,6 +409,269 @@ pub fn editable_chance(raw: &Value, original: &[Slot], index: usize, tags: &Tags
         && can_set_chance(raw, field, slot)
 }
 
+/// Bind only to explicit recipe properties, never to incidental item components.
+#[derive(Debug)]
+pub struct EnergyField {
+    pub path: String,
+    pub unit: String,
+    pub output: bool,
+    pub per_tick: bool,
+}
+
+const ENERGY_UNITS: [&str; 5] = [
+    "unit",
+    "energy_unit",
+    "energyUnit",
+    "energy_type",
+    "energyType",
+];
+
+fn energy_unit(value: &Value) -> Option<&str> {
+    ENERGY_UNITS
+        .into_iter()
+        .find_map(|k| value[k].as_str().filter(|s| !s.trim().is_empty()))
+}
+pub fn slot_energy_unit(slot: &Slot) -> Option<&str> {
+    ENERGY_UNITS
+        .into_iter()
+        .find_map(|k| slot.extra.get(k)?.as_str().filter(|s| !s.trim().is_empty()))
+}
+pub fn slot_per_tick(slot: &Slot) -> bool {
+    ["per_tick", "perTick"]
+        .iter()
+        .any(|k| slot.extra.get(*k).and_then(Value::as_bool) == Some(true))
+}
+
+// Keep the exact separator and unit when a codec stores e.g. "120 RF/t".
+fn energy_string(s: &str) -> Option<(&str, &str)> {
+    if s.parse::<f64>().is_ok_and(f64::is_finite) {
+        return Some((s, ""));
+    }
+    let i = s.find(|c: char| c.is_ascii_alphabetic() || c.is_whitespace())?;
+    let (n, suffix) = s.split_at(i);
+    if !n.parse::<f64>().is_ok_and(f64::is_finite)
+        || !matches!(
+            suffix.trim().to_ascii_lowercase().as_str(),
+            "fe" | "rf" | "eu" | "j" | "mj" | "fe/t" | "rf/t" | "eu/t" | "j/t" | "mj/t" | "mana"
+        )
+    {
+        return None;
+    }
+    Some((n, suffix))
+}
+
+fn energy_shape(key: &str) -> Option<(&'static str, Option<bool>, bool)> {
+    let key = key.replace('_', "").to_ascii_lowercase();
+    let tick = key.ends_with("pertick")
+        || matches!(
+            key.as_str(),
+            "eut" | "fet" | "rft" | "eu/t" | "fe/t" | "rf/t"
+        );
+    let base = key.strip_suffix("pertick").unwrap_or(&key);
+    let (unit, out) = match base {
+        "energy" | "totalenergy" => ("", None),
+        "energyrequired" | "energycost" | "energyusage" | "energyinput" | "inputenergy"
+        | "energyconsumption" | "energyin" => ("", Some(false)),
+        "energyoutput" | "outputenergy" | "energyproduced" | "energygeneration"
+        | "energygenerated" | "energyout" => ("", Some(true)),
+        "fe" | "fet" | "fe/t" | "fecost" => ("FE", None),
+        "rf" | "rft" | "rf/t" | "rfcost" => ("RF", None),
+        "eu" | "eut" | "eu/t" | "eucost" => ("EU", None),
+        "joules" => ("J", None),
+        "mana" | "manacost" => ("mana", None),
+        _ => return None,
+    };
+    Some((unit, out, tick))
+}
+
+pub fn energy_fields(raw: &Value, slots: &[Slot]) -> Vec<EnergyField> {
+    let mut fields = Vec::new();
+    let Some(map) = raw.as_object() else {
+        return fields;
+    };
+    let mut add = |path: String, unit: &str, role: Option<bool>, per_tick: bool| {
+        let Some(v) = raw.pointer(&path) else { return };
+        let suffix = v.as_str().and_then(energy_string);
+        if !v.is_number() && suffix.is_none() {
+            return;
+        }
+        let unit = suffix
+            .map(|(_, s)| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(unit);
+        let mut candidates = slots.iter().filter(|s| {
+            s.material() == crate::recipe_dump::Material::Energy
+                && role.is_none_or(|out| out == s.output())
+        });
+        let slot = candidates.next().filter(|_| candidates.next().is_none());
+        let unit = if !unit.is_empty() {
+            unit
+        } else {
+            energy_unit(raw)
+                .or_else(|| slot.and_then(slot_energy_unit))
+                .unwrap_or(if slot.is_some() { "FE" } else { "" })
+        };
+        fields.push(EnergyField {
+            path,
+            unit: unit.into(),
+            output: role.unwrap_or_else(|| slot.is_some_and(Slot::output)),
+            per_tick: per_tick || unit.ends_with("/t") || slot.is_some_and(slot_per_tick),
+        });
+    };
+    for (key, value) in map {
+        if let Some((unit, role, tick)) = energy_shape(key) {
+            let path = format!("/{}", key.replace('~', "~0").replace('/', "~1"));
+            if value.is_object() {
+                let unit = energy_unit(value).unwrap_or(unit);
+                let tick = tick || value["per_tick"] == true || value["perTick"] == true;
+                for (sub, dir, rate) in [
+                    ("amount", role, tick),
+                    ("value", role, tick),
+                    ("input", Some(false), tick),
+                    ("output", Some(true), tick),
+                    ("per_tick", role, true),
+                    ("perTick", role, true),
+                ] {
+                    add(format!("{path}/{sub}"), unit, dir, rate);
+                }
+            } else {
+                add(path, unit, role, tick);
+            }
+        }
+    }
+    for (key, output) in [("tickInputs", false), ("tickOutputs", true)] {
+        if let Some(rows) = raw[key]["eu"].as_array() {
+            for i in 0..rows.len() {
+                add(format!("/{key}/eu/{i}/content"), "EU", Some(output), true);
+            }
+        }
+    }
+    fields
+}
+
+impl EnergyField {
+    pub fn text(&self, raw: &Value) -> String {
+        let Some(v) = raw.pointer(&self.path) else {
+            return String::new();
+        };
+        v.as_str()
+            .and_then(energy_string)
+            .map(|(amount, _)| amount.to_owned())
+            .unwrap_or_else(|| v.to_string())
+    }
+    pub fn set(&self, raw: &mut Value, text: &str) -> bool {
+        let Some(v) = raw.pointer_mut(&self.path) else {
+            return false;
+        };
+        let text = text.trim().replace(',', ".");
+        let signed =
+            matches!(self.unit.to_ascii_lowercase().as_str(), "eu" | "eu/t") && self.per_tick;
+        if text.is_empty() || (!signed && text.starts_with('-')) {
+            return false;
+        }
+        let (old, suffix) = v.as_str().and_then(energy_string).unwrap_or_default();
+        let decimal = v.is_f64() || old.contains(['.', 'E', 'e']);
+        let new = if decimal {
+            let Ok(n) = text.parse::<f64>() else {
+                return false;
+            };
+            if !n.is_finite() {
+                return false;
+            }
+            json!(n)
+        } else if signed {
+            let Ok(n) = text.parse::<i64>() else {
+                return false;
+            };
+            json!(n)
+        } else {
+            let Ok(n) = text.parse::<u64>() else {
+                return false;
+            };
+            json!(n)
+        };
+        *v = if v.is_string() {
+            // Typing the first digit of a decimal must not lock later keystrokes to integers.
+            let fraction = if decimal && !text.contains(['.', 'e', 'E']) {
+                ".0"
+            } else {
+                ""
+            };
+            Value::String(format!("{text}{fraction}{suffix}"))
+        } else {
+            new
+        };
+        true
+    }
+}
+
+/// Slot edits rebuild the recipe from the original. Carry only the energy paths
+/// from the active draft, keeping the original available for Discard.
+pub fn with_draft_energy<'a>(raw: &'a Value, draft: &str) -> std::borrow::Cow<'a, Value> {
+    let mut base = std::borrow::Cow::Borrowed(raw);
+    let fields = energy_fields(raw, &[]);
+    if !fields.is_empty()
+        && let Ok(current) = serde_json::from_str::<Value>(draft)
+    {
+        for field in fields {
+            if let (Some(dst), Some(src)) = (
+                base.to_mut().pointer_mut(&field.path),
+                current.pointer(&field.path),
+            ) && ((dst.is_number() && src.is_number()) || (dst.is_string() && src.is_string()))
+            {
+                *dst = src.clone();
+            }
+        }
+    }
+    base
+}
+
+#[test]
+fn energy_suffixes_preserve_codec() {
+    let mut raw = json!({"energy":"120 RF/t","energy_output":"2.75MJ","energy_cost":"unknown","extra":{"energy":99}});
+    let fields = energy_fields(&raw, &[]);
+    assert_eq!(fields.len(), 2);
+    for f in fields {
+        if f.output {
+            assert!(f.set(&mut raw, "3"));
+            assert_eq!(raw["energy_output"], "3.0MJ");
+            assert!(f.set(&mut raw, "3.25"));
+        } else {
+            assert_eq!(f.text(&raw), "120");
+            assert!(f.per_tick);
+            assert!(f.set(&mut raw, "240"));
+        }
+    }
+    assert_eq!(
+        raw,
+        json!({"energy":"240 RF/t","energy_output":"3.25MJ","energy_cost":"unknown","extra":{"energy":99}})
+    );
+}
+
+#[test]
+fn energy_formats_and_units() {
+    let mut recipe = json!({"energy_required":1000,"energyPerTick":15,"rf_per_tick":450,"EUt":-16,
+        "energy":{"input":"12.50","output":7,"unit":"MJ","other":9},"tickOutputs":{"eu":[{"content":64}]},
+        "result":{"components":{"a:energy":1}}});
+    let fields = energy_fields(&recipe, &[]);
+    assert_eq!(fields.len(), 7);
+    let get = |key: &str| fields.iter().find(|f| f.path == key).unwrap();
+    assert!(get("/energyPerTick").per_tick);
+    assert_eq!(get("/rf_per_tick").unit, "RF");
+    assert!(get("/tickOutputs/eu/0/content").output);
+    assert_eq!(get("/energy/output").unit, "MJ");
+    assert!(get("/energy/input").set(&mut recipe, "25,75"));
+    assert!(get("/EUt").set(&mut recipe, "-128"));
+    let cost = get("/energy_required");
+    for invalid in ["", "-2", "5.5", "NaN", "18446744073709551616"] {
+        assert!(!cost.set(&mut recipe, invalid));
+    }
+    assert_eq!(recipe["energy_required"], 1000);
+    assert_eq!(recipe["energy"]["input"], "25.75");
+    assert_eq!(recipe["EUt"], -128);
+    assert_eq!(recipe["result"]["components"]["a:energy"], 1);
+}
+
 pub fn patch_original(
     raw: &Value,
     original: &[Slot],
@@ -625,7 +888,11 @@ pub fn project_slots(category: &str, draft: &Draft, slots: &mut Vec<Slot>) -> Op
             .iter()
             .flat_map(|(_, cells)| cells.iter())
             .filter(|s| !s.output() && !s.entries.is_empty());
-        for (i, s) in slots.iter_mut().filter(|s| s.role == role).enumerate() {
+        for (i, s) in slots
+            .iter_mut()
+            .filter(|s| s.role == role && s.material() != crate::recipe_dump::Material::Energy)
+            .enumerate()
+        {
             if role == "input"
                 && let Some((grid, cells)) = &pattern
             {

@@ -2230,6 +2230,9 @@ impl RecipeView {
                     ui.colored_label(ui.visuals().warn_fg_color, t.recipe_slot_mismatch);
                     return;
                 }
+                if this.browser.energy_invalid {
+                    return;
+                }
                 if this.browser.creating() && this.browser.pages.is_empty() {
                     return;
                 }
@@ -4047,6 +4050,7 @@ impl RecipeView {
                     this.show_edit_parameters_card(ui, t, minecraft);
                     ui.add_space(8.);
                     if !this.browser.patch_failed
+                        && !this.browser.energy_invalid
                         && let Some(next) = this.show_edit_script_and_actions(
                             ui,
                             t,

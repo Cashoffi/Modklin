@@ -161,6 +161,8 @@ pub(super) struct Browser {
     pub(super) original_json: Option<serde_json::Value>,
     pub grid: Option<MechanicalGrid>,
     pub patch_failed: bool,
+    energy_inputs: HashMap<String, String>,
+    pub energy_invalid: bool,
     creation: Option<Creation>,
     pub uses: Option<bool>,
     pub filter_kind: Material,
@@ -335,6 +337,8 @@ impl Browser {
             .original_json
             .as_ref()
             .and_then(crate::recipe_patch::craft_mode);
+        self.energy_inputs.clear();
+        self.energy_invalid = false;
         self.patch_failed = false;
         self.pick = None;
         self.selected = None;
@@ -346,6 +350,8 @@ impl Browser {
         self.grid = None;
         self.original_json = None;
         self.craft_mode = None;
+        self.energy_inputs.clear();
+        self.energy_invalid = false;
         self.patch_failed = false;
         if let Some(origin) = self.creation.take() {
             self.query = origin.query;
@@ -912,7 +918,7 @@ fn paint_substance(
         );
     }
 }
-fn energy_label(amount: u64) -> String {
+fn energy_label(amount: u64, unit: &str) -> String {
     let n = amount.to_string();
     let mut out = String::new();
     for (i, c) in n.chars().enumerate() {
@@ -921,7 +927,7 @@ fn energy_label(amount: u64) -> String {
         }
         out.push(c)
     }
-    format!("{out} FE")
+    format!("{out} {unit}")
 }
 impl RecipeView {
     pub(super) fn resource_picker(
@@ -1800,28 +1806,104 @@ impl RecipeView {
                         slots_changed |= changed;
                     });
                 let _ = inner_frame;
-                for s in b.slots.iter().filter(|s| s.material() == Material::Energy) {
-                    let (rect, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width().min(280.), 26.),
-                        Sense::hover(),
-                    );
-                    mc::mc_slot(ui.painter(), rect, false, false);
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(rect.min + vec2(5., 5.), vec2(6., 16.)),
-                        0.,
-                        if s.output() { mc::ACCENT } else { mc::GOLD },
-                    );
-                    ui.painter().text(
-                        rect.left_center() + vec2(18., 0.),
-                        Align2::LEFT_CENTER,
-                        format!(
-                            "{}  {}",
-                            t.energy_roles[usize::from(s.output())],
-                            energy_label(s.count)
-                        ),
-                        FontId::monospace(13.),
-                        Color32::WHITE,
-                    );
+                let editable =
+                    b.editing && b.original_json.is_some() && self.draft.kind == Kind::Custom;
+                let active_json = if editable {
+                    serde_json::from_str::<serde_json::Value>(&self.draft.custom).ok()
+                } else {
+                    saved.filter(|_| !b.show_original).and_then(|(_, payload)| {
+                        serde_json::from_str(&payload.to_draft().custom).ok()
+                    })
+                };
+                let source = if editable {
+                    active_json.as_ref()
+                } else {
+                    active_json.as_ref().or(r.raw_json.as_ref())
+                };
+                let fields = source
+                    .map(|raw| crate::recipe_patch::energy_fields(raw, &b.slots))
+                    .unwrap_or_default();
+                b.energy_invalid = false;
+                if !fields.is_empty()
+                    && let Some(source) = source
+                {
+                    let mut edited = None;
+                    for field in fields {
+                        let unit = if field.per_tick && !field.unit.contains('/') {
+                            format!("{}{}", field.unit, t.energy_editor[1])
+                        } else {
+                            field.unit.clone()
+                        };
+                        let amount = field.text(source);
+                        ui.push_id((&r.id, &field.path), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let (icon, _) =
+                                    ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                                crate::design::paint_sprite(ui.painter(), icon, "forge_energy");
+                                ui.strong(t.energy_editor[0]);
+                                ui.colored_label(
+                                    if field.output { mc::ACCENT } else { mc::GOLD },
+                                    t.energy_roles[usize::from(field.output)],
+                                );
+                                if editable {
+                                    let text = b
+                                        .energy_inputs
+                                        .entry(field.path.clone())
+                                        .or_insert_with(|| amount.clone());
+                                    let response = ui.add(
+                                        TextEdit::singleline(text)
+                                            .desired_width(112.)
+                                            .font(TextStyle::Monospace),
+                                    );
+                                    if text != &amount
+                                        && !field
+                                            .set(edited.get_or_insert_with(|| source.clone()), text)
+                                    {
+                                        b.energy_invalid = true;
+                                    } else if !response.has_focus() {
+                                        b.energy_inputs.remove(&field.path);
+                                    }
+                                    ui.label(unit);
+                                } else {
+                                    ui.monospace(
+                                        amount
+                                            .parse::<u64>()
+                                            .map(|n| energy_label(n, &unit))
+                                            .unwrap_or_else(|_| format!("{amount} {unit}")),
+                                    );
+                                }
+                                ui.weak(field.path.trim_start_matches('/'));
+                            });
+                        });
+                    }
+                    if b.energy_invalid {
+                        ui.colored_label(ui.visuals().error_fg_color, t.energy_editor[2]);
+                    }
+                    if let Some(raw) = edited
+                        && raw != *source
+                    {
+                        self.draft.custom = serde_json::to_string_pretty(&raw).unwrap();
+                    }
+                } else {
+                    for slot in b.slots.iter().filter(|s| s.material() == Material::Energy) {
+                        let mut unit = crate::recipe_patch::slot_energy_unit(slot)
+                            .unwrap_or("FE")
+                            .to_owned();
+                        if crate::recipe_patch::slot_per_tick(slot) && !unit.contains('/') {
+                            unit.push_str(t.energy_editor[1]);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let (icon, _) =
+                                ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                            crate::design::paint_sprite(ui.painter(), icon, "forge_energy");
+                            ui.strong(t.energy_editor[0]);
+                            ui.label(t.energy_roles[usize::from(slot.output())]);
+                            ui.monospace(energy_label(slot.count, &unit));
+                        });
+                        if b.editing {
+                            ui.weak(t.energy_editor[3]);
+                        }
+                    }
                 }
                 if b.grid.is_some() {
                     ui.small(format!(
@@ -1929,6 +2011,8 @@ impl RecipeView {
             .cloned();
         b.craft_mode = crate::recipe_patch::craft_mode(raw);
         b.grid = None;
+        b.energy_inputs.clear();
+        b.energy_invalid = false;
         b.patch_failed = false;
         b.picking_output = false;
         b.bonus_slot = None;
@@ -1976,7 +2060,7 @@ impl RecipeView {
             });
             if known_fluids
                 && let Some(json) = crate::recipe_patch::patch_original(
-                    raw,
+                    &crate::recipe_patch::with_draft_energy(raw, &self.draft.custom),
                     &original,
                     &b.slots,
                     b.craft_mode,
@@ -2030,6 +2114,66 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn energy_edit_round_trip_ru_en() {
+        use serde_json::{Value, json};
+        let raw = json!({"type":"mekanism:reaction","energy_required":1000,"duration":60,"item_input":{"item":"demo:a"},"result":{"id":"demo:b","components":{"demo:data":42}}});
+        let data = Arc::new(bridge_catalog(
+            json!([{"id":"mekanism:reaction/test","source":"recipe_manager","recipe_type":"mekanism:reaction","raw_json":raw,"slots":[
+                {"kind":"item","role":"input","id":"demo:a"},{"kind":"item","role":"output","id":"demo:b"},{"kind":"energy","role":"input","amount":1000,"unit":"J"}
+            ]}]),
+            json!([]),
+        ));
+        for lang in [Language::Russian, Language::English] {
+            let mut v = RecipeView::default();
+            v.browser.data = Some(data.clone());
+            v.browser.slots = data.categories[0].recipes[0].slots.clone();
+            v.browser.pages = vec![(0, vec![0])];
+            v.browser.current = Some((0, 0));
+            v.browser.editing = true;
+            v.draft = Draft {
+                kind: Kind::Custom,
+                custom: raw.to_string(),
+                id: "mekanism:reaction/test".into(),
+                replaces: true,
+                ..Default::default()
+            };
+            v.browser.bind_original(&v.draft);
+            let ctx = Context::default();
+            let render = |v: &mut RecipeView| {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        v.dump_card(ui, lang.text(), None, &mut vec![]);
+                    });
+                });
+            };
+            let fields = crate::recipe_patch::energy_fields(&raw, &v.browser.slots);
+            assert_eq!(fields[0].unit, "J");
+            v.browser
+                .energy_inputs
+                .insert("/energy_required".into(), "-3".into());
+            render(&mut v);
+            assert!(v.browser.energy_invalid);
+            v.browser
+                .energy_inputs
+                .insert("/energy_required".into(), "2500".into());
+            render(&mut v);
+            assert!(!v.browser.energy_invalid);
+            v.browser.slots[1].count = 2;
+            v.sync_browser_slots();
+            assert!(!v.browser.patch_failed);
+            let mut expected = raw.clone();
+            expected["energy_required"] = json!(2500);
+            expected["result"]["count"] = json!(2);
+            assert_eq!(
+                serde_json::from_str::<Value>(&v.draft.custom).unwrap(),
+                expected
+            );
+            assert!(v.draft.script().unwrap().contains("2500"));
+            v.discard_slot_edits();
+            assert_eq!(serde_json::from_str::<Value>(&v.draft.custom).unwrap(), raw);
+        }
+    }
+    #[test]
     fn material_search_navigation_and_card_ru_en() {
         use serde_json::json;
         let data=Arc::new(crate::bridge_v1::Snapshot{
@@ -2044,7 +2188,7 @@ mod tests {
                 ]}]))
             ].into()
         }.dump(Path::new(".")).unwrap());
-        assert_eq!(energy_label(5000), "5 000 FE");
+        assert_eq!(energy_label(5000, "FE"), "5 000 FE");
         for (kind, uses, queries) in [
             (
                 Material::Fluid,
