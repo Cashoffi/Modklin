@@ -434,6 +434,21 @@ pub fn parse_machine_template(recipe: &Value) -> Option<MachineTemplate> {
         }
     }
 
+    // JEI lists the central reagent before the surrounding pedestals.
+    if let Some(items) = root.get("pedestalItems").and_then(Value::as_array) {
+        if let Some(reagent) = root.get("reagent") {
+            ingredients.push(extract_machine_slot(reagent, "/reagent", None, false)?);
+        }
+        for (i, item) in items.iter().enumerate() {
+            ingredients.push(extract_machine_slot(
+                item,
+                &format!("/pedestalItems/{i}"),
+                Some(("/pedestalItems", i)),
+                false,
+            )?);
+        }
+    }
+
     Some(MachineTemplate {
         kind_id,
         ingredients,

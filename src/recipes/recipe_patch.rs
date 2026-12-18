@@ -1205,6 +1205,24 @@ impl Parameter {
     }
 }
 
+// Some viewers show a sample upgrade target before the actual pedestal ingredients.
+pub fn implicit_target(raw: &Value, slots: &[Slot]) -> Option<usize> {
+    let items = raw["pedestalItems"].as_array()?;
+    if raw.get("input").is_some()
+        || raw.get("reagent").is_some()
+        || raw.get("result").is_some()
+        || raw.get("output").is_some()
+    {
+        return None;
+    }
+    let mut inputs = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.role == "input" && s.material() == crate::recipe_dump::Material::Item);
+    let (first, _) = inputs.next()?;
+    (inputs.count() == items.len() && slots.iter().any(Slot::output)).then_some(first)
+}
+
 pub fn parameters(raw: &Value, modern: bool) -> Vec<Parameter> {
     let mut fields = Vec::new();
     let mut visit = |obj: &Value, parent: String| {
@@ -1219,7 +1237,12 @@ pub fn parameters(raw: &Value, modern: bool) -> Vec<Parameter> {
         };
         for (key, value) in map {
             let name = key.replace('_', "").to_ascii_lowercase();
-            if (value.is_boolean() && energy_shape(key).is_none())
+            if (value.is_u64()
+                && (name == "sourcecost"
+                    || (name == "source" && obj["pedestalItems"].is_array())
+                    || (name == "level" && obj["enchantment"].is_string())
+                    || (name == "exp" && obj["inputs"].is_array())))
+                || (value.is_boolean() && energy_shape(key).is_none())
                 || (value.is_u64()
                     && matches!(
                         name.as_str(),
@@ -1411,9 +1434,17 @@ pub fn patch_original(
         } else {
             &template.ingredients
         };
+        let implicit = implicit_target(raw, original);
+        if let Some(i) = implicit
+            && (original[i].entries != edited[i].entries || original[i].count != edited[i].count)
+        {
+            return None;
+        }
         let pairs: Vec<_> = original
             .iter()
             .zip(edited)
+            .enumerate()
+            .filter_map(|(i, pair)| (Some(i) != implicit).then_some(pair))
             .filter(|(s, _)| s.role == if output { "output" } else { "input" })
             .collect();
         for (index, &(before, after)) in pairs.iter().enumerate() {
@@ -1577,6 +1608,7 @@ pub fn project_slots(category: &str, draft: &Draft, slots: &mut Vec<Slot>) -> Op
             append_output(slots, &field.id)?;
         }
     }
+    let implicit = implicit_target(&raw, slots);
     let nine = slots.iter().filter(|s| s.role == "input").count() == 9;
     for (role, fields) in [
         ("input", template.ingredients),
@@ -1588,6 +1620,8 @@ pub fn project_slots(category: &str, draft: &Draft, slots: &mut Vec<Slot>) -> Op
             .filter(|s| !s.output() && !s.entries.is_empty());
         for (i, s) in slots
             .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| (Some(i) != implicit).then_some(s))
             .filter(|s| s.role == role && s.material() != crate::recipe_dump::Material::Energy)
             .enumerate()
         {

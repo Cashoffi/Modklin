@@ -63,18 +63,22 @@ struct Background {
     texture: TextureHandle,
     size: [usize; 2],
     alpha: Vec<u8>,
+    empty_center: bool,
 }
 
 impl Background {
     fn new(ctx: &Context, name: String, icon: Icon) -> Self {
         let size = [icon.width, icon.height];
         let image = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
-        let alpha = image.pixels.iter().map(|pixel| pixel.a()).collect();
+        let alpha: Vec<_> = image.pixels.iter().map(|pixel| pixel.a()).collect();
+        let margin = size[1] / 10 * size[0];
+        let empty_center = alpha[margin..alpha.len() - margin].iter().all(|&a| a <= 16);
         let texture = ctx.load_texture(name, image, TextureOptions::NEAREST);
         Self {
             texture,
             size,
             alpha,
+            empty_center,
         }
     }
 
@@ -950,6 +954,9 @@ fn recipe_settings<'a>(
             "heatrequirement" | "requiredheat" => names[1],
             "loops" => names[2],
             "mode" => names[14],
+            "source" | "sourcecost" => names[19],
+            "exp" => names[20],
+            "level" => names[0],
             "consume" => names[13],
             "duration" | "processingtime" | "ticks" => names[3],
             _ => field.key.as_str(),
@@ -960,8 +967,16 @@ fn recipe_settings<'a>(
                 ui.strong(label)
                     .on_hover_text(format!("{}/{}", field.parent, field.key));
                 if let Some(mut n) = next.as_u64() {
+                    // The armor serializer stores a zero-based target tier.
+                    let offset =
+                        u64::from(name == "tier" && raw["type"] == "ars_nouveau:armor_upgrade");
+                    n = n.saturating_add(offset);
                     if editable && n <= i32::MAX as u64 {
-                        let min = if name == "loops" || name == "duration" {
+                        let min = if offset != 0
+                            || name == "level"
+                            || name == "loops"
+                            || name == "duration"
+                        {
                             1
                         } else {
                             0
@@ -979,7 +994,7 @@ fn recipe_settings<'a>(
                             n += 1;
                         }
                         if n != before {
-                            next = json!(n);
+                            next = json!(n - offset);
                         }
                     } else {
                         ui.monospace(n.to_string());
@@ -1828,7 +1843,20 @@ impl RecipeView {
                             .round()
                             .to_pos2()
                             / ppp;
-                        if let Some(tex) = &bg {
+                        // A shared image containing only edge captions can describe another recipe.
+                        let implicit = r
+                            .raw_json
+                            .as_ref()
+                            .and_then(|raw| crate::recipe_patch::implicit_target(raw, &b.slots));
+                        if let Some(tex) = &bg
+                            && !(tex.empty_center
+                                && r.raw_json.as_ref().is_some_and(|raw| {
+                                    raw["sourceCost"].is_number()
+                                        || (raw["source"].is_number()
+                                            && raw["pedestalItems"].is_array())
+                                        || (raw["exp"].is_number() && raw["inputs"].is_array())
+                                }))
+                        {
                             ui.painter().image(
                                 tex.texture.id(),
                                 Rect::from_min_size(
@@ -2012,6 +2040,8 @@ impl RecipeView {
                                 }
                             }
                             if b.editing
+                                && (creating
+                                    || (Some(i) != implicit && !(implicit.is_some() && s.output())))
                                 && !assembly
                                 && !b
                                     .original_json
@@ -2916,6 +2946,74 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pedestal_upgrade_preserves_viewer_only_armor() {
+        use serde_json::{Value, json};
+        let raw = json!({"type":"ars_nouveau:armor_upgrade","tier":1,"sourceCost":2500,"pedestalItems":[{"tag":"c:rods/blaze"},{"tag":"c:rods/blaze"}]});
+        let data = bridge_catalog(
+            json!([{"id":"ars_nouveau:first_armor_upgrade","source":"recipe_manager","recipe_type":raw["type"],"raw_json":raw,"slots":[
+            {"kind":"item","role":"input","entries":["demo:robe","demo:hood"]},{"kind":"item","role":"output","entries":["demo:robe","demo:hood"]},
+            {"kind":"item","role":"input","id":"minecraft:blaze_rod"},{"kind":"item","role":"input","id":"minecraft:blaze_rod"}]}]),
+            json!([]),
+        );
+        let before = &data.categories[0].recipes[0].slots;
+        let mut after = before.clone();
+        after[3].entries = vec!["demo:crystal".into()];
+        let tags = Tags::from([("c:rods/blaze".into(), vec!["minecraft:blaze_rod".into()])]);
+        let mut updated = raw.clone();
+        for field in crate::recipe_patch::parameters(&raw, true) {
+            if field.key == "sourceCost" {
+                assert!(field.set(&mut updated, json!(3100)));
+            }
+        }
+        let base =
+            crate::recipe_patch::with_draft_parameters(&raw, &updated.to_string()).into_owned();
+        let custom =
+            crate::recipe_patch::patch_original(&base, before, &after, None, &tags).unwrap();
+        let saved: Value = serde_json::from_str(&custom).unwrap();
+        assert_eq!(saved["sourceCost"], 3100);
+        assert_eq!(saved["tier"], 1);
+        assert_eq!(saved["pedestalItems"][0], raw["pedestalItems"][0]);
+        assert_eq!(saved["pedestalItems"][1]["item"], "demo:crystal");
+        let mut projected = before.clone();
+        crate::recipe_patch::project_slots(
+            "ars_nouveau:armor_upgrade",
+            &Draft {
+                kind: Kind::Custom,
+                custom,
+                ..Default::default()
+            },
+            &mut projected,
+        );
+        assert_eq!(projected[0].entries, before[0].entries);
+        assert_eq!(projected[3].entries, after[3].entries);
+        for lang in [Language::Russian, Language::English] {
+            let out = Context::default().run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    recipe_settings(
+                        |_, _, _| {},
+                        None,
+                        ui,
+                        lang.text(),
+                        &data.categories[0],
+                        &raw,
+                        true,
+                        false,
+                        &mut None,
+                    );
+                });
+            });
+            for expected in ["2", "2500", lang.text().recipe_parameters[19]] {
+                assert!(
+                    out.shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape,Shape::Text(x) if x.galley.text()==expected)),
+                    "{expected}"
+                );
             }
         }
     }
