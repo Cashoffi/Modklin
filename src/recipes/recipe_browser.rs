@@ -949,6 +949,7 @@ fn recipe_settings<'a>(
             "techlevel" | "tier" => names[0],
             "heatrequirement" | "requiredheat" => names[1],
             "loops" => names[2],
+            "mode" => names[14],
             "consume" => names[13],
             "duration" | "processingtime" | "ticks" => names[3],
             _ => field.key.as_str(),
@@ -1000,9 +1001,11 @@ fn recipe_settings<'a>(
                         "wyvern" => Some(names[9]),
                         "draconic" => Some(names[10]),
                         "chaotic" => Some(names[11]),
+                        "inscribe" if name == "mode" => Some(names[15]),
+                        "press" if name == "mode" => Some(names[16]),
                         _ => None,
                     };
-                    let text = if choices.contains(&value) {
+                    let text = if choices.contains(&value) || name == "mode" {
                         localized(value).unwrap_or(value)
                     } else {
                         value
@@ -1025,7 +1028,15 @@ fn recipe_settings<'a>(
                                         })
                                         .collect::<std::collections::BTreeSet<_>>();
                                     for v in values {
-                                        ui.selectable_value(&mut next, json!(v), v);
+                                        ui.selectable_value(
+                                            &mut next,
+                                            json!(v),
+                                            if name == "mode" {
+                                                localized(v).unwrap_or(v)
+                                            } else {
+                                                v
+                                            },
+                                        );
                                     }
                                 } else {
                                     for &v in choices {
@@ -1839,6 +1850,32 @@ impl RecipeView {
                                 vec2(s.width as f32, s.height as f32) * scale,
                             )
                         };
+                        if bg.is_none()
+                            && b.grid.is_none()
+                            && !c.id.starts_with("minecraft:")
+                            && b.slots.iter().all(|s| s.role == "input" || s.output())
+                        {
+                            let mut right = None;
+                            let mut left = None;
+                            for (s, &(x, _)) in b.slots.iter().zip(&positions) {
+                                if s.output() {
+                                    left = Some(left.map_or(x, |v: i32| v.min(x)));
+                                } else {
+                                    let end = x.saturating_add_unsigned(s.width);
+                                    right = Some(right.map_or(end, |v: i32| v.max(end)));
+                                }
+                            }
+                            if let (Some(a), Some(b)) = (right, left)
+                                && b.saturating_sub(a) >= 28
+                            {
+                                let center = origin
+                                    + vec2(a as f32 * 0.5 + b as f32 * 0.5, size.y * 0.5) * scale;
+                                draw_jei_arrow(
+                                    ui.painter(),
+                                    Rect::from_center_size(center, vec2(24., 18.) * scale),
+                                );
+                            }
+                        }
                         let needs_frame = |s: &Slot| {
                             bg.as_ref()
                                 .is_none_or(|image| image.needs_frame(s, c.width, c.height))
@@ -3021,6 +3058,41 @@ mod tests {
         }
         .dump(std::path::Path::new("."))
         .unwrap()
+    }
+
+    #[test]
+    fn named_station_without_viewer_metadata() {
+        use serde_json::json;
+        let raw = json!({"type":"demo:press","mode":"inscribe","ingredients":{"middle":{"tag":"c:gems/quartz"},"top":{"item":"demo:stamp"}},"result":{"id":"demo:dust","count":1}});
+        let snapshot=crate::bridge_v1::Snapshot{
+            manifest:json!({"mods":[]}),
+            sections:[
+                ("names",json!([{"id":"demo:press","kind":"item","name":"Quartz press","language":"en_us"}])),
+                ("tags",json!([{"id":"c:gems/quartz","registry":"item","entries":["demo:a","demo:b"]}])),
+                ("recipes",json!([{"id":"demo:press/dust","recipe_type":"demo:press","station_type":"demo:press","source":"recipe_manager","raw_json":raw,
+                    "slots":[{"kind":"item","role":"input","entries":["demo:stamp"],"x":0,"y":0,"width":18,"height":18},
+                    {"kind":"item","role":"input","entries":["demo:b","demo:a"],"x":18,"y":0,"width":18,"height":18},
+                    {"kind":"item","role":"output","entries":["demo:dust"],"x":90,"y":18,"width":18,"height":18}]}]))
+            ].into()
+        };
+        let d = snapshot.dump(std::path::Path::new(".")).unwrap();
+        let c = &d.categories[0];
+        assert_eq!(category_icon_id(c), "demo:press");
+        assert_eq!(c.title, "Quartz press");
+        let before = &c.recipes[0].slots;
+        assert_eq!(before[0].x, before[1].x);
+        assert_eq!(before[1].y, 18);
+        let mut after = before.clone();
+        after[1].entries = vec!["demo:other".into()];
+        after[1].kind = "item".into();
+        let patched =
+            crate::recipe_patch::patch_original(&raw, before, &after, None, &d.tags).unwrap();
+        let mut expected = raw;
+        expected["ingredients"]["middle"] = json!({"item":"demo:other"});
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&patched).unwrap(),
+            expected
+        );
     }
 
     #[test]

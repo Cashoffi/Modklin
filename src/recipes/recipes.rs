@@ -339,6 +339,23 @@ fn extract_machine_slot(
     }
 }
 
+pub fn vertical_inputs(recipe: &Value) -> Option<Vec<(usize, MachineSlot)>> {
+    let map = recipe["ingredients"].as_object()?;
+    let mut inputs = Vec::new();
+    for (row, key) in ["top", "middle", "bottom"].into_iter().enumerate() {
+        if let Some(node) = map.get(key) {
+            if node.is_array() {
+                return None;
+            }
+            inputs.push((
+                row,
+                extract_machine_slot(node, &format!("/ingredients/{key}"), None, false)?,
+            ));
+        }
+    }
+    (!inputs.is_empty() && inputs.len() == map.len()).then_some(inputs)
+}
+
 pub fn parse_machine_template(recipe: &Value) -> Option<MachineTemplate> {
     let Value::Object(root) = recipe else {
         return None;
@@ -378,6 +395,10 @@ pub fn parse_machine_template(recipe: &Value) -> Option<MachineTemplate> {
                 _ => {
                     if let Some(slot) = extract_machine_slot(value, &ptr, None, false) {
                         ingredients.push(slot);
+                    } else if key == "ingredients"
+                        && let Some(named) = vertical_inputs(recipe)
+                    {
+                        ingredients.extend(named.into_iter().map(|(_, slot)| slot));
                     }
                 }
             }

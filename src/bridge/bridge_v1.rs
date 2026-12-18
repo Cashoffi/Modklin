@@ -613,6 +613,7 @@ impl Snapshot {
                 ))
             }
         }
+        let item_tags = self.tags("item");
         let mut layouts = BTreeMap::new();
         let mut titles = BTreeMap::new();
         let key = |id: &str| {
@@ -866,6 +867,47 @@ impl Snapshot {
                 r.grid_fallback = true;
                 layout.apply(r, positioned);
             }
+            if layout.is_none()
+                && positioned
+                && row["category_id"].is_null()
+                && let Some(named) = crate::recipes::vertical_inputs(&row["raw_json"])
+            {
+                // Only bind named inputs when the complete registry projection agrees.
+                let inputs = r
+                    .slots
+                    .iter()
+                    .filter(|s| s.role == "input")
+                    .collect::<Vec<_>>();
+                if inputs.len() == named.len()
+                    && r.slots.len() == inputs.len() + 1
+                    && r.slots.iter().filter(|s| s.output()).count() == 1
+                    && inputs.iter().zip(&named).all(|(s, (_, field))| {
+                        s.material() == recipe_dump::Material::Item
+                            && (s.entries.as_slice() == std::slice::from_ref(&field.id)
+                                || (field.id.starts_with('#')
+                                    && recipe_dump::members(&item_tags, &field.id).is_some_and(
+                                        |members| {
+                                            !members.is_empty()
+                                                && members.len() == s.entries.len()
+                                                && s.entries.iter().all(|id| members.contains(id))
+                                        },
+                                    )))
+                    })
+                {
+                    let mut fields = named.into_iter();
+                    for slot in &mut r.slots {
+                        if slot.output() {
+                            slot.x = 90;
+                            slot.y = 18;
+                        } else if let Some((row, field)) = fields.next() {
+                            slot.x = 18;
+                            slot.y = 18 * row as i32;
+                            slot.kind = slot.replacement_kind(&field.id).into();
+                            slot.entries = vec![field.id];
+                        }
+                    }
+                }
+            }
             r.raw_json = row["raw_json"].as_object().cloned().map(Value::Object);
             r.raw_json_error = ["raw_json_error", "encoding_error", "error"]
                 .iter()
@@ -905,6 +947,23 @@ impl Snapshot {
                 Source::Unknown
             };
         }
+        // A station item with the exact same ID is stronger evidence than a recipe output.
+        for item in self.rows("names") {
+            if item["kind"] == "item"
+                && let Some(id) = item["id"].as_str()
+                && !id.starts_with("minecraft:")
+                && let Some(c) = categories.get_mut(id)
+            {
+                if c.title == c.id
+                    && let Some(name) = item["name"].as_str().filter(|n| !n.trim().is_empty())
+                {
+                    c.title = name.into();
+                }
+                if c.icon_item.is_none() && c.workstations.is_empty() {
+                    c.icon_item = Some(id.into());
+                }
+            }
+        }
         let mut counts = BTreeMap::new();
         for c in categories.values() {
             *counts.entry(c.title.clone()).or_insert(0) += 1;
@@ -924,7 +983,7 @@ impl Snapshot {
             notes,
             viewer: "Bridge".into(),
             categories: categories.into_values().collect(),
-            tags: self.tags("item"),
+            tags: item_tags,
             fluids: self
                 .rows("registries")
                 .iter()
