@@ -605,7 +605,17 @@ fn recent_prism_icon_and_locked_navigation_in_both_languages() {
                 show_recent(ui, t, &recent, &mut icons, "", SortOrder::Recent, true);
             });
         });
-        assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c) if c.radius>6. && (c.center.y-center).abs()<0.5)));
+        // The diagnostics sign uses a pixel mesh aligned to the navigation row.
+        assert!(output.shapes.iter().any(|shape| {
+            let egui::Shape::Mesh(mesh) = &shape.shape else {
+                return false;
+            };
+            let bounds = mesh.calc_bounds();
+            mesh.texture_id == egui::TextureId::default()
+                && bounds.width() == 14.
+                && bounds.height() == 12.
+                && (bounds.center().y - center).abs() <= 0.5
+        }));
         assert!(
             output
                 .shapes
