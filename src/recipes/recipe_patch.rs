@@ -272,6 +272,7 @@ pub enum StepEdit<'a> {
     Down(usize),
     Duplicate(usize),
     Remove(usize),
+    Result(usize, &'a str),
     Amount(usize, usize, u64),
     Replace(Option<(usize, usize, Option<usize>)>, &'a str),
 }
@@ -324,8 +325,66 @@ pub fn fluid_amount(node: &Value) -> Option<(&str, u64)> {
     .then_some((fluid, amount))
 }
 
+pub fn result_key(node: &Value) -> Option<&'static str> {
+    match (node["id"].is_string(), node["item"].is_string()) {
+        (true, false) => Some("id"),
+        (false, true) => Some("item"),
+        _ => None,
+    }
+}
+
+// A new assembly borrows the operation structure, never the template's weighted rewards.
+pub fn new_assembly(template: &Value) -> Option<Value> {
+    workpiece(template)?;
+    let key = result_key(&template["results"][0])?;
+    let mut raw = template.clone();
+    raw["results"] = json!([{(key):""}]);
+    if simple_input(&raw["ingredient"]).is_some() {
+        raw["ingredient"] = json!({"item":""});
+    }
+    for step in raw["sequence"].as_array_mut()? {
+        for node in step["ingredients"].as_array_mut()?.iter_mut().skip(1) {
+            if simple_input(node).is_some() {
+                *node = json!({"item":""});
+            }
+        }
+    }
+    Some(raw)
+}
+
+pub fn missing_assembly_field(raw: &Value) -> Option<crate::recipes::Error> {
+    workpiece(raw)?;
+    if raw["results"].as_array().is_some_and(|items| {
+        items.is_empty()
+            || items
+                .iter()
+                .any(|v| result_key(v).is_some_and(|k| v[k] == ""))
+    }) {
+        return Some(crate::recipes::Error::Output);
+    }
+    if raw["ingredient"]["item"] == ""
+        || raw["sequence"].as_array()?.iter().any(|step| {
+            step["ingredients"]
+                .as_array()
+                .is_some_and(|inputs| inputs.iter().any(|node| node["item"] == ""))
+        })
+    {
+        return Some(crate::recipes::Error::Ingredient);
+    }
+    None
+}
+
 pub fn edit_step(raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
     let part = workpiece(raw)?.to_owned();
+    if let StepEdit::Result(i, value) = action {
+        if !crate::recipes::valid_id(value) || value == part {
+            return None;
+        }
+        let result = raw.get_mut("results")?.get_mut(i)?;
+        let key = result_key(result)?;
+        result[key] = json!(value);
+        return Some(());
+    }
     if let StepEdit::Amount(i, j, amount) = action {
         if j == 0 || !(1..=i32::MAX as u64).contains(&amount) {
             return None;
@@ -360,7 +419,7 @@ pub fn edit_step(raw: &mut Value, action: StepEdit<'_>) -> Option<()> {
                 }
             }
         };
-        if simple_input(node)? == part {
+        if node["item"] != "" && simple_input(node)? == part {
             return None;
         }
         *node = if value.starts_with('#') {

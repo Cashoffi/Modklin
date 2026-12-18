@@ -2981,8 +2981,8 @@ const ENGLISH: Text = Text {
     ],
     recipe_steps: [
         "Workpiece",
-        "Select an item or tag on the right, then replace the ingredient here. The diagram shows the original layout.",
-        "Replace with",
+        "Select an item or tag on the right, then click a slot. Results accept items only.",
+        "Empty slot",
         "Up",
         "Down",
         "Duplicate",
@@ -3754,8 +3754,8 @@ const RUSSIAN: Text = Text {
     ],
     recipe_steps: [
         "Заготовка",
-        "Выберите предмет или тег справа и замените ингредиент здесь. На схеме остаётся исходная раскладка.",
-        "Заменить на",
+        "Выберите предмет или тег справа и нажмите на слот. Для результата выберите предмет.",
+        "Пустой слот",
         "Выше",
         "Ниже",
         "Дублировать",

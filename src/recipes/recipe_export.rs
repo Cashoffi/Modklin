@@ -57,6 +57,9 @@ fn core_recipe(draft: &Draft, profile: VersionProfile) -> Result<String, Error> 
         {
             return Err(Error::Custom);
         }
+        if let Some(error) = crate::recipe_patch::missing_assembly_field(&value) {
+            return Err(error);
+        }
         // JSON.parse preserves literal keys such as "__proto__" in the template.
         format!("JSON.parse({})", json!(value.to_string()))
     } else {
@@ -401,6 +404,9 @@ fn zen(d: &Draft, p: VersionProfile, id: &str) -> Result<String, Error> {
     };
     if !old && d.kind == Kind::Custom {
         let raw: Value = serde_json::from_str(&d.custom).map_err(|_| Error::Custom)?;
+        if let Some(error) = crate::recipe_patch::missing_assembly_field(&raw) {
+            return Err(error);
+        }
         let ty = crate::recipe_ir::normalize(raw["type"].as_str().ok_or(Error::Custom)?);
         if !valid_id(&ty) {
             return Err(Error::Custom);
