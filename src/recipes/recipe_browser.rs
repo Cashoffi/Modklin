@@ -1003,6 +1003,8 @@ fn recipe_settings<'a>(
                         "chaotic" => Some(names[11]),
                         "inscribe" if name == "mode" => Some(names[15]),
                         "press" if name == "mode" => Some(names[16]),
+                        "cool" if name == "mode" => Some(names[17]),
+                        "heat" if name == "mode" => Some(names[18]),
                         _ => None,
                     };
                     let text = if choices.contains(&value) || name == "mode" {
@@ -3058,6 +3060,51 @@ mod tests {
         }
         .dump(std::path::Path::new("."))
         .unwrap()
+    }
+
+    #[test]
+    fn fallback_icons_use_nested_registry_ids() {
+        use serde_json::json;
+        for (input, output, first, last, count) in [
+            (
+                json!({"block":{"id":"minecraft:grass_block"}}),
+                json!({"block":{"id":"minecraft:dirt"}}),
+                "minecraft:grass_block",
+                "minecraft:dirt",
+                1,
+            ),
+            (
+                json!({"fluid":{"id":"minecraft:flowing_water"}}),
+                json!({"drops":[{"id":"minecraft:snowball","count":2}]}),
+                "minecraft:flowing_water",
+                "minecraft:snowball",
+                2,
+            ),
+            (
+                json!({"block":{"id":"minecraft:ice"}}),
+                json!({"fluid":{"id":"minecraft:water"}}),
+                "minecraft:ice",
+                "minecraft:water",
+                1,
+            ),
+        ] {
+            let raw = json!({"type":"demo:entropy","input":input,"output":output,"mode":"cool"});
+            let d = bridge_catalog(
+                json!([{"id":"demo:change","source":"recipe_manager","recipe_type":"demo:entropy","raw_json":raw,"slots":[]}]),
+                json!([]),
+            );
+            let c = &d.categories[0];
+            let r = &c.recipes[0];
+            assert_eq!(r.raw_json.as_ref(), Some(&raw));
+            assert_eq!(r.slots[0].entries, [first]);
+            assert_eq!(r.slots[0].fluid(), input["fluid"].is_object());
+            assert_eq!(r.slots[1].entries, [last]);
+            assert_eq!(r.slots[1].fluid(), output["fluid"].is_object());
+            assert_eq!(r.slots[1].count, count);
+            assert_eq!(r.slots[0].y, 18);
+            assert_eq!(r.slots[1].y, 18);
+            assert_eq!(category_icon_id(c), last);
+        }
     }
 
     #[test]

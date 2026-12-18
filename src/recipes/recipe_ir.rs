@@ -158,6 +158,7 @@ fn ingredient(v: &Value, fluid: bool) -> Ingredient {
         "fluid",
         "value",
         "baseIngredient",
+        "block",
     ] {
         if v[k].is_object() || v[k].is_array() {
             return ingredient(&v[k], fluid || k == "fluid");
@@ -310,6 +311,19 @@ impl UniversalRecipe {
                 .enumerate()
             {
                 if width.is_some() && part.is_null() {
+                    continue;
+                }
+                if output
+                    && let Some(drops) = part["drops"].as_array()
+                    && part.as_object().is_some_and(|obj| obj.len() == 1)
+                {
+                    for drop in drops {
+                        outputs.push(RecipeOutput {
+                            value: ingredient(drop, false),
+                            count: amount(drop).unwrap_or(1),
+                            chance: output_chance(drop).unwrap_or(1.),
+                        });
+                    }
                     continue;
                 }
                 let mut value = ingredient(part, k.contains("fluid"));

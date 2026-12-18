@@ -2429,7 +2429,7 @@ pub struct Text {
     pub recipe_edit_exact: &'static str,
     pub recipe_source_type: &'static str,
     pub recipe_source_effect: &'static str,
-    pub recipe_parameters: [&'static str; 17],
+    pub recipe_parameters: [&'static str; 19],
     pub recipe_steps: [&'static str; 12],
     pub recipe_slot_mismatch: &'static str,
     pub recipe_json_rebuild: &'static str,
@@ -2981,6 +2981,8 @@ const ENGLISH: Text = Text {
         "Mode",
         "Inscribe",
         "Press",
+        "Cooling",
+        "Heating",
     ],
     recipe_steps: [
         "Workpiece",
@@ -3761,6 +3763,8 @@ const RUSSIAN: Text = Text {
         "Режим",
         "Высечение",
         "Прессование",
+        "Охлаждение",
+        "Нагрев",
     ],
     recipe_steps: [
         "Заготовка",

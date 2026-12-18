@@ -908,6 +908,37 @@ impl Snapshot {
                     }
                 }
             }
+            // Center simple registry rows on the fallback arrow, leaving viewer layouts intact.
+            if layout.is_none()
+                && row["category_id"].is_null()
+                && !ir.recipe_type.starts_with("minecraft:")
+                && !r.grid_fallback
+                && r.slots.iter().any(|s| s.role == "input")
+                && r.slots.iter().any(|s| s.output())
+                && r.slots.iter().all(|s| {
+                    s.height == 18
+                        && s.width == 18
+                        && ((s.role == "input" && s.y == 0)
+                            || (s.output() && matches!(s.y, 0 | 18)))
+                })
+                && r.slots
+                    .iter()
+                    .filter(|s| !s.output())
+                    .map(|s| s.x)
+                    .max()
+                    .unwrap_or_default()
+                    .saturating_add(46)
+                    <= r.slots
+                        .iter()
+                        .filter(|s| s.output())
+                        .map(|s| s.x)
+                        .min()
+                        .unwrap_or_default()
+            {
+                for slot in &mut r.slots {
+                    slot.y = 18;
+                }
+            }
             r.raw_json = row["raw_json"].as_object().cloned().map(Value::Object);
             r.raw_json_error = ["raw_json_error", "encoding_error", "error"]
                 .iter()
