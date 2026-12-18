@@ -34,6 +34,40 @@ impl<'a> RecipePatch<'a> {
         }
     }
 }
+// A custom grid keeps its serializer. Never offer vanilla mode conversion for it.
+pub fn custom_shaped(raw: &Value) -> bool {
+    let (Some(rows), Some(keys)) = (raw["pattern"].as_array(), raw["key"].as_object()) else {
+        return false;
+    };
+    let result = &raw["result"];
+    if !(result.is_string() || result["id"].is_string() || result["item"].is_string())
+        || !(1..=3).contains(&rows.len())
+        || keys.is_empty()
+        || raw.get("ingredients").is_some()
+        || requires_raw(raw)
+    {
+        return false;
+    }
+    let width = rows[0].as_str().map_or(0, |row| row.chars().count());
+    let mut used = std::collections::BTreeSet::new();
+    (1..=3).contains(&width)
+        && rows.iter().all(|row| {
+            row.as_str().is_some_and(|line| {
+                line.chars().count() == width
+                    && line.chars().all(|ch| {
+                        if ch == ' ' {
+                            return true;
+                        }
+                        used.insert(ch);
+                        keys.get(&ch.to_string()).is_some_and(|v| {
+                            v.is_string() || (v["item"].is_string() ^ v["tag"].is_string())
+                        })
+                    })
+            })
+        })
+        && used.len() == keys.len()
+}
+
 pub fn craft_mode(raw: &Value) -> Option<Kind> {
     match raw["type"].as_str()? {
         "minecraft:crafting_shaped" | "crafting_shaped" => Some(Kind::Shaped),
@@ -519,7 +553,11 @@ pub fn energy_fields(raw: &Value, slots: &[Slot]) -> Vec<EnergyField> {
         });
     };
     for (key, value) in map {
-        if let Some((unit, role, tick)) = energy_shape(key) {
+        if raw["type"] == "mekanism:reaction" && key == "energy_required" {
+            add("/energy_required".into(), "J", Some(false), true);
+        } else if key == "eu" && raw.get("duration").is_some() {
+            add("/eu".into(), "EU", Some(false), true);
+        } else if let Some((unit, role, tick)) = energy_shape(key) {
             let path = format!("/{}", key.replace('~', "~0").replace('/', "~1"));
             if value.is_object() {
                 let unit = energy_unit(value).unwrap_or(unit);
@@ -605,14 +643,152 @@ impl EnergyField {
     }
 }
 
-/// Slot edits rebuild the recipe from the original. Carry only the energy paths
-/// from the active draft, keeping the original available for Discard.
-pub fn with_draft_energy<'a>(raw: &'a Value, draft: &str) -> std::borrow::Cow<'a, Value> {
+// Paths always address the original JSON. Do not descend into components, conditions or arbitrary NBT.
+pub struct Parameter {
+    pub parent: String,
+    pub key: String,
+    pub value: Value,
+}
+
+impl Parameter {
+    pub fn choices(&self, raw: &Value) -> &'static [&'static str] {
+        let ty = raw
+            .pointer(&self.parent)
+            .and_then(|v| v["type"].as_str())
+            .unwrap_or_default();
+        match (ty, self.key.as_str()) {
+            ("draconicevolution:fusion_crafting", "techLevel" | "tech_level") => {
+                &["draconium", "wyvern", "draconic", "chaotic"]
+            }
+            ("create:mixing" | "create:compacting", "heat_requirement" | "heatRequirement") => {
+                &["none", "heated", "superheated"]
+            }
+            _ => &[],
+        }
+    }
+
+    pub fn set(&self, raw: &mut Value, value: Value) -> bool {
+        let choices = self.choices(raw);
+        if !choices.is_empty() && !value.as_str().is_some_and(|s| choices.contains(&s)) {
+            return false;
+        }
+        let Some(parent) = raw.pointer_mut(&self.parent).and_then(Value::as_object_mut) else {
+            return false;
+        };
+        if value == self.value {
+            return false;
+        }
+        let compatible = (self.value.is_boolean() && value.is_boolean())
+            || (self.value.is_u64()
+                && value.as_u64().is_some_and(|v| {
+                    (v > 0 || !matches!(self.key.as_str(), "loops" | "duration"))
+                        && v <= i32::MAX as u64
+                }))
+            || (self.value.is_string() && value.is_string());
+        if !compatible {
+            return false;
+        }
+        parent.insert(self.key.clone(), value);
+        true
+    }
+}
+
+pub fn parameters(raw: &Value, modern: bool) -> Vec<Parameter> {
+    let mut fields = Vec::new();
+    let mut visit = |obj: &Value, parent: String| {
+        let Some(map) = obj.as_object() else { return };
+        let ty = obj["type"].as_str().unwrap_or_default();
+        let mut push = |key: &str, value: Value| {
+            fields.push(Parameter {
+                parent: parent.clone(),
+                key: key.into(),
+                value,
+            });
+        };
+        for (key, value) in map {
+            let name = key.replace('_', "").to_ascii_lowercase();
+            if (value.is_boolean() && energy_shape(key).is_none())
+                || (value.is_u64()
+                    && matches!(
+                        name.as_str(),
+                        "loops"
+                            | "duration"
+                            | "processingtime"
+                            | "ticks"
+                            | "tier"
+                            | "techlevel"
+                            | "temperature"
+                            | "pressure"
+                    ))
+                || (value.is_string()
+                    && matches!(
+                        name.as_str(),
+                        "tier" | "techlevel" | "heatrequirement" | "requiredheat" | "mode"
+                    ))
+            {
+                push(key, value.clone());
+            }
+        }
+        if matches!(ty, "create:mixing" | "create:compacting")
+            && !map.contains_key("heat_requirement")
+            && !map.contains_key("heatRequirement")
+        {
+            push(
+                if modern {
+                    "heat_requirement"
+                } else {
+                    "heatRequirement"
+                },
+                json!("none"),
+            );
+        }
+        if ty == "create:sequenced_assembly" && !map.contains_key("loops") {
+            push("loops", json!(1));
+        }
+    };
+    visit(raw, String::new());
+    for (i, step) in raw["sequence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .enumerate()
+    {
+        visit(step, format!("/sequence/{i}"));
+    }
+    for (i, ingredient) in raw["ingredients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .enumerate()
+    {
+        if ingredient["consume"].is_boolean() {
+            fields.push(Parameter {
+                parent: format!("/ingredients/{i}"),
+                key: "consume".into(),
+                value: ingredient["consume"].clone(),
+            });
+        }
+    }
+    fields
+}
+
+pub fn with_draft_parameters<'a>(raw: &'a Value, draft: &str) -> std::borrow::Cow<'a, Value> {
     let mut base = std::borrow::Cow::Borrowed(raw);
     let fields = energy_fields(raw, &[]);
-    if !fields.is_empty()
-        && let Ok(current) = serde_json::from_str::<Value>(draft)
+    if let Ok(current) = serde_json::from_str::<Value>(draft)
+        && current["type"] == raw["type"]
     {
+        for field in parameters(raw, current.get("heat_requirement").is_some()) {
+            if let Some(value) = current
+                .pointer(&field.parent)
+                .and_then(|v| v.get(&field.key))
+                && value != &field.value
+            {
+                field.set(base.to_mut(), value.clone());
+            }
+        }
         for field in fields {
             if let (Some(dst), Some(src)) = (
                 base.to_mut().pointer_mut(&field.path),

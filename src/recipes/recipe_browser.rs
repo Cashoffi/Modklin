@@ -929,6 +929,158 @@ fn energy_label(amount: u64, unit: &str) -> String {
     }
     format!("{out} {unit}")
 }
+fn recipe_settings(
+    ui: &mut Ui,
+    t: &Text,
+    category: &recipe_dump::Category,
+    raw: &serde_json::Value,
+    modern: bool,
+    editable: bool,
+    edited: &mut Option<serde_json::Value>,
+) {
+    use serde_json::json;
+    let names = t.recipe_parameters;
+    let fields = crate::recipe_patch::parameters(raw, modern);
+    let mut draw = |ui: &mut Ui, field: &crate::recipe_patch::Parameter| {
+        let name = field.key.replace('_', "").to_ascii_lowercase();
+        let label = match name.as_str() {
+            "techlevel" | "tier" => names[0],
+            "heatrequirement" | "requiredheat" => names[1],
+            "loops" => names[2],
+            "consume" => names[13],
+            "duration" | "processingtime" | "ticks" => names[3],
+            _ => field.key.as_str(),
+        };
+        let mut next = field.value.clone();
+        ui.push_id((&field.parent, &field.key), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(label)
+                    .on_hover_text(format!("{}/{}", field.parent, field.key));
+                if let Some(mut n) = next.as_u64() {
+                    if editable && n <= i32::MAX as u64 {
+                        let min = if name == "loops" || name == "duration" {
+                            1
+                        } else {
+                            0
+                        };
+                        if ui
+                            .add(DragValue::new(&mut n).range(min..=i32::MAX as u64))
+                            .changed()
+                        {
+                            next = json!(n);
+                        }
+                    } else {
+                        ui.monospace(n.to_string());
+                    }
+                } else if let Some(mut flag) = next.as_bool() {
+                    if ui
+                        .add_enabled(editable, Checkbox::without_text(&mut flag))
+                        .changed()
+                    {
+                        next = json!(flag);
+                    }
+                } else if let Some(value) = field.value.as_str() {
+                    let choices = field.choices(raw);
+                    let localized = |key: &str| match key {
+                        "none" => Some(names[5]),
+                        "heated" => Some(names[6]),
+                        "superheated" => Some(names[7]),
+                        "draconium" => Some(names[8]),
+                        "wyvern" => Some(names[9]),
+                        "draconic" => Some(names[10]),
+                        "chaotic" => Some(names[11]),
+                        _ => None,
+                    };
+                    let text = if choices.contains(&value) {
+                        localized(value).unwrap_or(value)
+                    } else {
+                        value
+                    };
+                    if editable {
+                        ComboBox::from_id_salt("setting")
+                            .selected_text(text)
+                            .show_ui(ui, |ui| {
+                                if choices.is_empty() {
+                                    // Restrict unknown enums to values observed for this serializer and path.
+                                    let values = category
+                                        .recipes
+                                        .iter()
+                                        .filter_map(|r| {
+                                            let other = r.raw_json.as_ref()?;
+                                            if other["type"] != raw["type"] {
+                                                return None;
+                                            }
+                                            other.pointer(&field.parent)?.get(&field.key)?.as_str()
+                                        })
+                                        .collect::<std::collections::BTreeSet<_>>();
+                                    for v in values {
+                                        ui.selectable_value(&mut next, json!(v), v);
+                                    }
+                                } else {
+                                    for &v in choices {
+                                        ui.selectable_value(
+                                            &mut next,
+                                            json!(v),
+                                            localized(v).unwrap_or(v),
+                                        );
+                                    }
+                                }
+                            });
+                    } else {
+                        ui.label(text).on_hover_text(value);
+                    }
+                }
+            });
+        });
+        if next != field.value {
+            field.set(edited.get_or_insert_with(|| raw.clone()), next);
+        }
+    };
+    for field in fields.iter().filter(|f| f.parent.is_empty()) {
+        draw(ui, field);
+    }
+    if let Some(steps) = raw["sequence"].as_array() {
+        ui.collapsing(format!("{} ({})", names[4], steps.len()), |ui| {
+            for (i, step) in steps.iter().take(64).enumerate() {
+                ui.monospace(format!(
+                    "{}. {}",
+                    i + 1,
+                    step["type"].as_str().unwrap_or("?")
+                ));
+                let path = format!("/sequence/{i}");
+                for field in fields.iter().filter(|f| f.parent == path) {
+                    draw(ui, field);
+                }
+            }
+        });
+    }
+    if fields.iter().any(|f| f.parent.starts_with("/ingredients/")) {
+        ui.collapsing(names[12], |ui| {
+            for field in fields
+                .iter()
+                .filter(|f| f.parent.starts_with("/ingredients/"))
+            {
+                let item = &raw.pointer(&field.parent).unwrap()["ingredient"];
+                let title = item["item"]
+                    .as_str()
+                    .or_else(|| item["tag"].as_str())
+                    .or_else(|| item.as_str())
+                    .unwrap_or(&field.parent);
+                ui.horizontal_wrapped(|ui| {
+                    let index = field
+                        .parent
+                        .rsplit('/')
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    ui.monospace(format!("{}. {}", index + 1, title));
+                    draw(ui, field);
+                });
+            }
+        });
+    }
+}
+
 impl RecipeView {
     pub(super) fn resource_picker(
         &mut self,
@@ -1823,11 +1975,24 @@ impl RecipeView {
                 let fields = source
                     .map(|raw| crate::recipe_patch::energy_fields(raw, &b.slots))
                     .unwrap_or_default();
+                let mut edited = None;
+                if let Some(raw) = source {
+                    ui.push_id(&r.id, |ui| {
+                        recipe_settings(
+                            ui,
+                            t,
+                            c,
+                            raw,
+                            self.profile.format == crate::mc_version_profile::Format::Components,
+                            editable,
+                            &mut edited,
+                        )
+                    });
+                }
                 b.energy_invalid = false;
                 if !fields.is_empty()
                     && let Some(source) = source
                 {
-                    let mut edited = None;
                     for field in fields {
                         let unit = if field.per_tick && !field.unit.contains('/') {
                             format!("{}{}", field.unit, t.energy_editor[1])
@@ -1879,11 +2044,6 @@ impl RecipeView {
                     if b.energy_invalid {
                         ui.colored_label(ui.visuals().error_fg_color, t.energy_editor[2]);
                     }
-                    if let Some(raw) = edited
-                        && raw != *source
-                    {
-                        self.draft.custom = serde_json::to_string_pretty(&raw).unwrap();
-                    }
                 } else {
                     for slot in b.slots.iter().filter(|s| s.material() == Material::Energy) {
                         let mut unit = crate::recipe_patch::slot_energy_unit(slot)
@@ -1904,6 +2064,11 @@ impl RecipeView {
                             ui.weak(t.energy_editor[3]);
                         }
                     }
+                }
+                if let Some(raw) = edited
+                    && Some(&raw) != source
+                {
+                    self.draft.custom = serde_json::to_string_pretty(&raw).unwrap();
                 }
                 if b.grid.is_some() {
                     ui.small(format!(
@@ -2060,7 +2225,7 @@ impl RecipeView {
             });
             if known_fluids
                 && let Some(json) = crate::recipe_patch::patch_original(
-                    &crate::recipe_patch::with_draft_energy(raw, &self.draft.custom),
+                    &crate::recipe_patch::with_draft_parameters(raw, &self.draft.custom),
                     &original,
                     &b.slots,
                     b.craft_mode,
@@ -2112,6 +2277,95 @@ mod tests {
     use super::*;
     use crate::locale::Language;
     use std::fs;
+
+    #[test]
+    fn parameter_round_trip_ru_en() {
+        use crate::recipe_patch::{parameters, with_draft_parameters};
+        use serde_json::json;
+        for (raw, key, value) in [
+            (
+                json!({"type":"draconicevolution:fusion_crafting","techLevel":"chaotic","totalEnergy":64000000,
+                "ingredients":[{"ingredient":{"item":"demo:a"},"consume":true}],"result":{"id":"demo:b"}}),
+                "techLevel",
+                json!("wyvern"),
+            ),
+            (
+                json!({"type":"create:mixing","ingredients":[{"item":"demo:a"}],"results":[{"id":"demo:b","chance":2.5}]}),
+                "heat_requirement",
+                json!("superheated"),
+            ),
+            (
+                json!({"type":"create:sequenced_assembly","ingredient":{"item":"demo:a"},
+                "sequence":[{"type":"create:deploying","ingredients":[{"item":"demo:a"}]}],
+                "results":[{"id":"demo:b","chance":120}]}),
+                "loops",
+                json!(5),
+            ),
+            (
+                json!({"type":"demo:machine","extra":{"components":{"a:b":42}},"boostable":false,"result":{"id":"demo:b"}}),
+                "boostable",
+                json!(true),
+            ),
+        ] {
+            let category = bridge_catalog(
+                json!([{"id":"example:machine","source":"recipe_manager","recipe_type":raw["type"],"raw_json":raw}]),
+                json!([]),
+            );
+            for lang in [Language::Russian, Language::English] {
+                for editable in [false, true] {
+                    let mut edited = None;
+                    let _ = Context::default().run(Default::default(), |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            recipe_settings(
+                                ui,
+                                lang.text(),
+                                &category.categories[0],
+                                &raw,
+                                true,
+                                editable,
+                                &mut edited,
+                            );
+                        });
+                    });
+                    assert!(edited.is_none());
+                }
+            }
+            let mut current = raw.clone();
+            for field in parameters(&raw, true) {
+                if field.key == key {
+                    assert!(field.set(&mut current, value.clone()));
+                }
+                if field.key == "consume" {
+                    assert!(field.set(&mut current, json!(false)));
+                }
+            }
+            assert_eq!(current[key], value);
+            if key == "techLevel" {
+                assert_eq!(current["ingredients"][0]["consume"], false);
+            }
+            let merged = with_draft_parameters(&raw, &current.to_string());
+            assert_eq!(*merged, current);
+            let custom = if key == "loops" {
+                current.to_string()
+            } else {
+                crate::recipe_patch::patch_original(&merged, &[], &[], None, &Tags::new()).unwrap()
+            };
+            let draft = Draft {
+                kind: Kind::Custom,
+                custom,
+                id: "example:machine".into(),
+                replaces: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(
+                    &draft.recipe_json(Some("1.21.1")).unwrap()
+                )
+                .unwrap(),
+                current
+            );
+        }
+    }
 
     #[test]
     fn energy_edit_round_trip_ru_en() {
@@ -2536,6 +2790,76 @@ mod tests {
         stations[1]["title"] = json!("Crushing");
         let d = bridge_catalog(rows, stations);
         assert_eq!(d.categories[1].title, "Crushing (create:milling)");
+    }
+
+    #[test]
+    fn custom_table_round_trip_and_energy_layout() {
+        use serde_json::json;
+        for ty in ["mekanism:mek_data", "demo:custom_shape"] {
+            let raw = json!({"type":ty,"pattern":["IRI","RXR","IEI"],"key":{
+                "I":{"tag":"c:ingots/tin"},"R":{"item":"minecraft:redstone"},
+                "X":{"item":"mekanism:steel_casing"},"E":{"item":"mekanism:energy_tablet"}},
+                "result":{"id":"mekanism:resistive_heater","components":{"demo:data":7}},"custom":true});
+            let mut row = json!({"id":"mekanism:resistive_heater","source":"recipe_manager","recipe_type":ty,"raw_json":raw});
+            if ty.starts_with("demo:") {
+                row["station_type"] = json!("minecraft:crafting");
+            }
+            let data = bridge_catalog(
+                json!([row]),
+                json!([{"id":"minecraft:crafting","recipe_types":["mekanism:mek_data"]}]),
+            );
+            let c = &data.categories[0];
+            assert_eq!(c.id, "minecraft:crafting_shaped");
+            assert!(!readonly(c));
+            let recipe = &c.recipes[0];
+            let before = recipe_dump::normalize_crafting_slots(&c.id, recipe.slots.clone());
+            let mut after = before.clone();
+            after[4].entries = vec!["demo:core".into()];
+            let patch = crate::recipe_patch::patch_original(
+                recipe.raw_json.as_ref().unwrap(),
+                &before,
+                &after,
+                None,
+                &Tags::new(),
+            )
+            .unwrap();
+            let edited: serde_json::Value = serde_json::from_str(&patch).unwrap();
+            assert_eq!(edited["type"], ty);
+            let draft = Draft {
+                kind: Kind::Custom,
+                custom: patch,
+                id: recipe.id.clone(),
+                replaces: true,
+                ..Default::default()
+            };
+            let script = draft.script().unwrap();
+            assert!(
+                script.contains(ty)
+                    && script.contains("demo:core")
+                    && script.contains("mekanism:resistive_heater")
+            );
+            assert_eq!(edited["custom"], true);
+            assert_eq!(edited["result"], raw["result"]);
+            assert!(
+                edited["key"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|v| v["item"] == "demo:core")
+            );
+        }
+        let data = bridge_catalog(
+            json!([{"id":"demo:x","recipe_type":"demo:machine","source":"recipe_manager",
+            "raw_json":{"type":"demo:machine"},"slots":[
+            {"kind":"item","role":"input","entries":["demo:i"],"x":-1,"y":0},
+            {"kind":"energy","role":"input","amount":42,"y":108},
+            {"kind":"item","role":"output","entries":["demo:o"],"x":70,"y":8}]}]),
+            json!([{"id":"demo:machine","width":120,"height":54,"background_png":"bg.png"}]),
+        );
+        let r = &data.categories[0].recipes[0];
+        assert!(!r.grid_fallback);
+        assert_eq!(r.slots[1].count, 42);
+        assert_eq!(r.slots[2].x, 70);
     }
 
     #[test]

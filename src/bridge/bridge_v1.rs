@@ -382,6 +382,11 @@ impl Layout {
         let mut positions = Vec::new();
         let mut next = BTreeMap::new();
         for s in &r.slots {
+            // Energy is displayed below the canvas and has no physical rectangle.
+            if s.material() == recipe_dump::Material::Energy {
+                positions.push((s.x, s.y, s.width, s.height));
+                continue;
+            }
             let target = if positioned {
                 Some(s)
             } else {
@@ -395,16 +400,24 @@ impl Layout {
                 target
             };
             let Some(t) = target else { return };
-            if t.x < 0
-                || t.y < 0
-                || t.width == 0
-                || t.height == 0
-                || (t.x as u32).saturating_add(t.width) > self.width
-                || (t.y as u32).saturating_add(t.height) > self.height
+            // Older JEI adapters padded 16px icons even at the edge of a canvas.
+            let unpad =
+                t.kind == "item" && t.width == 18 && t.height == 18 && (t.x == -1 || t.y == -1);
+            let (x, y, w, h) = if unpad {
+                (t.x.saturating_add(1), t.y.saturating_add(1), 16, 16)
+            } else {
+                (t.x, t.y, t.width, t.height)
+            };
+            if x < 0
+                || y < 0
+                || w == 0
+                || h == 0
+                || (x as u32).saturating_add(w) > self.width
+                || (y as u32).saturating_add(h) > self.height
             {
                 return;
             }
-            positions.push((t.x, t.y, t.width, t.height));
+            positions.push((x, y, w, h));
         }
         for (s, pos) in r.slots.iter_mut().zip(positions) {
             (s.x, s.y, s.width, s.height) = pos;
@@ -682,7 +695,22 @@ impl Snapshot {
                     || ty == "create:toolbox_dyeing"
                     || (!ty.starts_with("minecraft:") && crafting.contains(ty))
             };
-            if special(&ir.recipe_type) || row["recipe_type"].as_str().is_some_and(special) {
+            // The station groups cards. Keep the original serializer in raw_json.
+            let table = row["station_type"].as_str().map_or_else(
+                || row["category_id"] == "minecraft:crafting" || crafting.contains(&ir.recipe_type),
+                |station| station == "minecraft:crafting",
+            );
+            if table && !ir.recipe_type.starts_with("minecraft:") {
+                ir.recipe_type = if row["source"] == "recipe_manager"
+                    && row["id_origin"] != "synthetic"
+                    && crate::recipe_patch::custom_shaped(&ir.raw_json)
+                {
+                    "minecraft:crafting_shaped"
+                } else {
+                    "minecraft:crafting_special"
+                }
+                .into();
+            } else if special(&ir.recipe_type) || row["recipe_type"].as_str().is_some_and(special) {
                 ir.recipe_type = "minecraft:crafting_special".into();
             }
             let outputs = row["outputs"].as_array();
