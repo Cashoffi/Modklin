@@ -140,6 +140,68 @@ fn apparatus_diagram(
     }
 }
 
+// The same category PNG may contain the frames of a completely different
+// recipe. Use the mod's JEI atlas for layouts that change their artwork.
+const IE_GUI: &str = "assets/immersiveengineering/textures/gui/jei_elements.png";
+type Sprite = ([i32; 4], [i32; 2]);
+
+fn machine_sprites(category: &str, size: (u32, u32), slots: &[Slot]) -> Option<Vec<Sprite>> {
+    let mut items = slots.iter().filter(|s| s.material() != Material::Energy);
+    let first = items.next()?;
+    if first.output()
+        || slots.iter().any(|s| {
+            s.material() != Material::Energy
+                && (s.material() != Material::Item || (s.width, s.height) != (18, 18))
+        })
+    {
+        return None;
+    }
+    let mut sprites = Vec::new();
+    let frame = [0, 4, 18, 18];
+    match (category, size) {
+        ("immersiveengineering:arc_furnace" | "immersiveengineering:arc_recycling", (148, 54))
+            if first.y == 0 && (8..=39).contains(&first.x) =>
+        {
+            let left = first.x - 8;
+            sprites.push(([19, 4, 24, 18], [left + 40, 10]));
+            sprites.push((frame, [first.x, 0]));
+            for y in [18, 36] {
+                for x in [left, left + 18] {
+                    sprites.push((frame, [x, y]));
+                }
+            }
+            sprites.push((frame, [left + 68, 36]));
+            for s in items {
+                if s.output() && s.x >= left + 68 && (0..=36).contains(&s.y) {
+                    if (s.x, s.y) != (left + 68, 36) {
+                        sprites.push((frame, [s.x, s.y]));
+                    }
+                } else if s.output() || !sprites.contains(&(frame, [s.x, s.y])) {
+                    return None;
+                }
+            }
+        }
+        ("immersiveengineering:sawmill", (128, 64))
+            if (first.x, first.y) == (2, 6)
+                && slots.iter().any(|s| s.output() && (s.x, s.y) == (94, 6)) =>
+        {
+            sprites.push(([0, 0, 114, 26], [2, 2]));
+            if !slots.iter().any(|s| s.output() && (s.x, s.y) == (46, 6)) {
+                sprites.push(([0, 26, 29, 16], [36, 7]));
+            }
+            for s in items {
+                if s.y >= 28 || (s.x, s.y) == (46, 6) {
+                    sprites.push((frame, [s.x, s.y]));
+                } else if (s.x, s.y) != (94, 6) {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(sprites)
+}
+
 struct Background {
     texture: TextureHandle,
     size: [usize; 2],
@@ -721,7 +783,13 @@ impl Browser {
         self.pages
             .sort_by_key(|(i, _)| !d.categories[*i].id.starts_with("minecraft:"));
     }
-    fn background(&mut self, ctx: &Context, game: &Path, name: &str) -> Option<Arc<Background>> {
+    fn background(
+        &mut self,
+        ctx: &Context,
+        game: &Path,
+        name: &str,
+        registry: Option<&Registry>,
+    ) -> Option<Arc<Background>> {
         if let Some(tex) = self.backgrounds.get(name) {
             return tex.clone();
         }
@@ -729,8 +797,22 @@ impl Browser {
             let (tx, rx) = mpsc::channel();
             self.loading = Some(rx);
             let (game, name, ctx) = (game.to_owned(), name.to_owned(), ctx.clone());
+            let sources = if name == IE_GUI {
+                Some(registry?.asset_sources.clone())
+            } else {
+                None
+            };
             std::thread::spawn(move || {
-                let icon = recipe_dump::background(&game, &name);
+                let icon = if let Some(asset_sources) = sources {
+                    Source {
+                        game,
+                        client: None,
+                        asset_sources,
+                    }
+                    .gui_atlas("immersiveengineering", &name)
+                } else {
+                    recipe_dump::background(&game, &name)
+                };
                 let _ = tx.send((name, icon));
                 ctx.request_repaint();
             });
@@ -1924,11 +2006,23 @@ impl RecipeView {
                         let scale = ((fit.min(max_scale) * ppp).floor() / ppp)
                             .max(1. / ppp)
                             .min(fit);
+                        let sprites = if !moved
+                            && b.grid.is_none()
+                            && !r.grid_fallback
+                            && c.id.starts_with("immersiveengineering:")
+                        {
+                            machine_sprites(&c.id, (c.width, c.height), &b.slots)
+                        } else {
+                            None
+                        };
+                        let atlas = sprites
+                            .as_ref()
+                            .and_then(|_| b.background(ui.ctx(), &d.game, IE_GUI, registry));
                         let bg = c
                             .background_png
                             .as_deref()
-                            .filter(|_| b.grid.is_none() && !r.grid_fallback)
-                            .and_then(|name| b.background(ui.ctx(), &d.game, name));
+                            .filter(|_| sprites.is_none() && b.grid.is_none() && !r.grid_fallback)
+                            .and_then(|name| b.background(ui.ctx(), &d.game, name, registry));
                         let (area, _) = ui.allocate_exact_size(
                             vec2(ui.available_width(), size.y * scale),
                             Sense::hover(),
@@ -1937,6 +2031,35 @@ impl RecipeView {
                             .round()
                             .to_pos2()
                             / ppp;
+                        if let Some(sprites) = &sprites {
+                            for &([u, v, w, h], [x, y]) in sprites {
+                                let rect = Rect::from_min_size(
+                                    origin + vec2(x as f32, y as f32) * scale,
+                                    vec2(w as f32, h as f32) * scale,
+                                );
+                                if let Some(tex) = &atlas {
+                                    ui.painter().image(
+                                        tex.texture.id(),
+                                        rect,
+                                        Rect::from_min_size(
+                                            pos2(u as f32 / 128., v as f32 / 128.),
+                                            rect.size() / (scale * 128.),
+                                        ),
+                                        Color32::WHITE,
+                                    );
+                                } else if w == 24 {
+                                    draw_jei_arrow(ui.painter(), rect);
+                                } else if w == 114 {
+                                    draw_jei_arrow(
+                                        ui.painter(),
+                                        Rect::from_min_size(
+                                            origin + vec2(65., 6.) * scale,
+                                            vec2(22., 16.) * scale,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         // A shared image containing only edge captions can describe another recipe.
                         let implicit = r
                             .raw_json
@@ -1951,13 +2074,21 @@ impl RecipeView {
                                         || (raw["exp"].is_number() && raw["inputs"].is_array())
                                 }))
                         {
+                            // The crusher capture includes a percentage from just one recipe.
+                            let shown = if c.id == "immersiveengineering:crusher"
+                                && (c.width, c.height) == (140, 54)
+                            {
+                                96.
+                            } else {
+                                c.width as f32
+                            };
                             ui.painter().image(
                                 tex.texture.id(),
-                                Rect::from_min_size(
-                                    origin,
-                                    vec2(c.width as f32, c.height as f32) * scale,
+                                Rect::from_min_size(origin, vec2(shown, c.height as f32) * scale),
+                                Rect::from_min_max(
+                                    Pos2::ZERO,
+                                    pos2(shown / c.width.max(1) as f32, 1.),
                                 ),
-                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                                 Color32::WHITE,
                             );
                         }
@@ -1999,6 +2130,7 @@ impl RecipeView {
                             );
                         }
                         if !apparatus
+                            && sprites.is_none()
                             && bg.is_none()
                             && b.grid.is_none()
                             && !c.id.starts_with("minecraft:")
@@ -2038,11 +2170,17 @@ impl RecipeView {
                         let dynamic = bg.is_some()
                             && (moved
                                 || (!is_crafting
+                                    && !c.id.starts_with("immersiveengineering:")
                                     && (matches!(c.id.as_str(), MECHANICAL | "create:splashing")
                                         || reference
                                             .iter()
+                                            .filter(|s| s.material() != Material::Energy)
                                             .map(bounds)
-                                            .ne(b.slots.iter().map(bounds)))));
+                                            .ne(b
+                                                .slots
+                                                .iter()
+                                                .filter(|s| s.material() != Material::Energy)
+                                                .map(bounds)))));
                         if dynamic {
                             for old in reference {
                                 if old.width == 18 && old.height == 18 && !needs_frame(old) {
@@ -2152,7 +2290,7 @@ impl RecipeView {
                                     resp.hovered(),
                                     b.selected == Some(i),
                                 );
-                            } else if dynamic || needs_frame(s) {
+                            } else if atlas.is_none() && (dynamic || needs_frame(s)) {
                                 draw_jei_slot(ui, rect, resp.hovered(), s.output())
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
@@ -2397,9 +2535,24 @@ impl RecipeView {
                                     && s.chance != 1.
                                     && let Some(percent) = &display.badge
                                 {
+                                    let beside = matches!(
+                                        c.id.as_str(),
+                                        "immersiveengineering:arc_furnace"
+                                            | "immersiveengineering:crusher"
+                                    ) && rect.right() + 28. * scale
+                                        <= origin.x + size.x * scale
+                                        && scale >= 2.;
                                     badge(
-                                        rect.right_top() + vec2(-4., 3.),
-                                        Align2::RIGHT_TOP,
+                                        if beside {
+                                            rect.right_center() + vec2(2. * scale, 0.)
+                                        } else {
+                                            rect.right_top() + vec2(-4., 3.)
+                                        },
+                                        if beside {
+                                            Align2::LEFT_CENTER
+                                        } else {
+                                            Align2::RIGHT_TOP
+                                        },
                                         FontId::monospace(12_f32.min(
                                             (rect.width() - 6.).max(1.)
                                                 / (percent.len() as f32 * 0.62),
@@ -3150,6 +3303,73 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ie_secondary_chance_follows_recipe_not_category() {
+        for (ty, second) in [
+            ("immersiveengineering:arc_furnace", true),
+            ("immersiveengineering:crusher", true),
+            ("immersiveengineering:crusher", false),
+        ] {
+            let mut slots = serde_json::json!([{"role":"input","kind":"item","entries":["demo:ore"]},{"role":"output","kind":"item","entries":["demo:zinc"]}]);
+            if second {
+                slots.as_array_mut().unwrap().push(
+                    serde_json::json!({"role":"output","kind":"item","entries":["demo:zinc"]}),
+                );
+            }
+            let d = bridge_catalog(
+                serde_json::json!([{"id":"demo:zinc","source":"recipe_manager","recipe_type":ty,"raw_json":{"type":ty,"input":{"item":"demo:ore"},"results":[{"id":"demo:zinc"}],"secondaries":[{"chance":0.5,"output":{"tag":"c:ingots/zinc"}}]},"slots":slots,"outputs":[{"id":"demo:zinc","chance":1.0},{"id":"demo:zinc","chance":1.0}]}]),
+                serde_json::json!([]),
+            );
+            let slots = &d.categories[0].recipes[0].slots;
+            assert_eq!(slots[1].chance, 1.);
+            if second {
+                assert_eq!(slots[2].chance, 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn ie_background_follows_each_recipe() {
+        let cells = |points: &[(i32, i32)]| {
+            points.iter().enumerate().map(|(i,&(x,y))|serde_json::from_value::<Slot>(serde_json::json!({"x":x,"y":y,"width":18,"height":18,"kind":"item","role":if i==0{"input"}else{"output"}})).unwrap()).collect::<Vec<_>>()
+        };
+        let frame = [0, 4, 18, 18];
+        for (x, outputs) in [
+            (19, vec![(79, 0), (99, 0)]),
+            (39, vec![(99, 0), (99, 36)]),
+            (30, vec![(90, 0), (108, 0), (90, 18)]),
+        ] {
+            let mut points = vec![(x, 0)];
+            points.extend(outputs);
+            let sprites = machine_sprites(
+                if x == 30 {
+                    "immersiveengineering:arc_recycling"
+                } else {
+                    "immersiveengineering:arc_furnace"
+                },
+                (148, 54),
+                &cells(&points),
+            )
+            .unwrap();
+            assert!(sprites.contains(&([19, 4, 24, 18], [x + 32, 10])));
+            for (x, y) in points {
+                assert!(sprites.contains(&(frame, [x, y])));
+            }
+        }
+        for stripped in [true, false] {
+            let mut points = vec![(2, 6), (94, 6), (46, 28)];
+            if stripped {
+                points.push((46, 6));
+            }
+            let sprites =
+                machine_sprites("immersiveengineering:sawmill", (128, 64), &cells(&points))
+                    .unwrap();
+            assert_eq!(sprites.contains(&([0, 26, 29, 16], [36, 7])), !stripped);
+            assert_eq!(sprites.contains(&(frame, [46, 6])), stripped);
+            assert!(sprites.contains(&(frame, [46, 28])));
         }
     }
 

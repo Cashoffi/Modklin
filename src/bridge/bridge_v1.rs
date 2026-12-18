@@ -255,6 +255,22 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
     })
 }
 
+// IE draws secondary rolls in a dedicated column. A disabled tag may
+// remove one of them from JEI, so require a complete one-to-one layout.
+fn secondary_rolls<'a>(
+    raw: &'a Value,
+    slots: &[recipe_dump::Slot],
+) -> Option<(usize, &'a [Value])> {
+    let primary = match raw["type"].as_str()? {
+        "immersiveengineering:arc_furnace" => raw["results"].as_array()?.len(),
+        "immersiveengineering:crusher" => 1,
+        _ => return None,
+    };
+    let rolls = raw["secondaries"].as_array()?;
+    let count = slots.iter().filter(|s| s.output()).count();
+    (primary > 0 && primary + rolls.len() == count).then_some((primary, rolls))
+}
+
 fn parse_slots(value: &Value) -> serde_json::Result<Vec<recipe_dump::Slot>> {
     let mut rows = value.clone();
     let mut next = [0, 0];
@@ -778,6 +794,7 @@ impl Snapshot {
             // denominator and leave the original weights in raw_json for export.
             let assembly_weight = (ir.recipe_type == "create:sequenced_assembly")
                 .then(|| ir.outputs.iter().map(|out| out.chance).sum::<f64>());
+            let rolls = secondary_rolls(&row["raw_json"], &r.slots);
             for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
                 if !slot.extra.contains_key("variants")
                     && let Some(variants) = outputs
@@ -835,7 +852,12 @@ impl Snapshot {
                 {
                     slot.chance = chance;
                 } else if slot.chance == 1. {
-                    slot.chance = reported.or(raw_chance).unwrap_or(1.);
+                    slot.chance = rolls
+                        .and_then(|(primary, entries)| entries.get(i.checked_sub(primary)?))
+                        .and_then(crate::recipe_ir::output_chance)
+                        .or(reported)
+                        .or(raw_chance)
+                        .unwrap_or(1.);
                 }
             }
             r.height = r

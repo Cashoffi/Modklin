@@ -246,6 +246,28 @@ impl Source {
         }
     }
 
+    pub fn gui_atlas(&self, namespace: &str, path: &str) -> Option<Icon> {
+        let mut files = Assets {
+            source: self,
+            opened: HashMap::new(),
+        };
+        let bytes = files.bytes("", namespace, path, MAX_PNG)?;
+        let mut reader =
+            image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(1024);
+        limits.max_image_height = Some(1024);
+        limits.max_alloc = Some(8 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().ok()?.into_rgba8();
+        let (w, h) = image.dimensions();
+        (w == h && w.is_multiple_of(128)).then(|| Icon {
+            width: w as usize,
+            height: h as usize,
+            rgba: image.into_raw(),
+        })
+    }
+
     pub fn icons(&self, requests: Vec<(String, String)>) -> Vec<(String, Option<Icon>)> {
         let mut results = Vec::new();
         self.stream_icons(requests, |result| {
@@ -896,6 +918,37 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn gui_atlas_keeps_native_pixel_coordinates() -> io::Result<()> {
+        use image::ImageEncoder;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir(root.join("mods"))?;
+        let mut zip = zip::ZipWriter::new(File::create(root.join("mods/demo.jar"))?);
+        let path = "assets/demo/textures/gui/test.png";
+        zip.start_file(path, zip::write::SimpleFileOptions::default())?;
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(
+                &vec![128; 128 * 128 * 4],
+                128,
+                128,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        zip.write_all(&bytes)?;
+        zip.finish()?;
+        let index = crate::registry::build(root, None, None, &["mods/demo.jar".into()]);
+        let source = Source {
+            game: root.into(),
+            client: None,
+            asset_sources: index.asset_sources,
+        };
+        let atlas = source.gui_atlas("demo", path).unwrap();
+        assert_eq!((atlas.width, atlas.height), (128, 128));
+        Ok(())
+    }
+
     #[test]
     fn follows_model_texture_into_another_mod_jar() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
