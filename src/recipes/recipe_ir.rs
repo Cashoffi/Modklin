@@ -132,6 +132,9 @@ fn ingredient(v: &Value, fluid: bool) -> Ingredient {
         xs.dedup();
         return Ingredient::Alternatives(xs);
     }
+    if v["type"] == "neoforge:components" && v["items"].is_string() {
+        return ingredient(&v["items"], false);
+    }
     if let Some(s) = v["ore"].as_str() {
         return Ingredient::OreDict(s.into());
     }

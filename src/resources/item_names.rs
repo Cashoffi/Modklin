@@ -74,6 +74,20 @@ pub struct Languages {
 }
 
 impl Languages {
+    pub fn enchantment_names(&self) -> BTreeMap<String, Names> {
+        let mut names = BTreeMap::<String, Names>::new();
+        for (lang, dict) in [("en_us", &self.english), ("ru_ru", &self.russian)] {
+            for (key, value) in dict {
+                if let Some(key) = key.strip_prefix("enchantment.") {
+                    names
+                        .entry(key.to_string())
+                        .or_default()
+                        .insert_bridge(lang, value);
+                }
+            }
+        }
+        names
+    }
     /// Keep entity translations even when a mob has no matching loot table.
     pub fn into_entity_names(self) -> BTreeMap<String, Names> {
         let mut entities = BTreeMap::<String, Names>::new();
@@ -113,6 +127,7 @@ impl Languages {
             if key.len() <= 350
                 && (key.starts_with("item.")
                     || key.starts_with("block.")
+                    || key.starts_with("enchantment.")
                     || key.starts_with("entity.")
                     || key.starts_with("tag."))
                 && let Value::String(label) = value

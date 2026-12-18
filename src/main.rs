@@ -38,6 +38,8 @@ mod dumper;
 mod dumper_releases;
 #[path = "app/dumper_view.rs"]
 mod dumper_view;
+#[path = "recipes/enchantments.rs"]
+mod enchantments;
 #[path = "mods/fabric.rs"]
 mod fabric;
 #[path = "project/folder_snapshot.rs"]

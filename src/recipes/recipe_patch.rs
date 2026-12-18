@@ -157,7 +157,10 @@ fn patch_grid(
                 continue;
             }
             let pos = old.iter().position(|(_, v)| {
-                let id = v.as_str().or_else(|| v["item"].as_str());
+                let id = v
+                    .as_str()
+                    .or_else(|| v["item"].as_str())
+                    .or_else(|| v["items"].as_str());
                 slot.entries.iter().any(|entry| {
                     Some(entry.as_str()) == id
                         || (entry.starts_with('#') && entry.strip_prefix('#') == v["tag"].as_str())
@@ -186,6 +189,7 @@ fn patch_grid(
             let id = value
                 .as_str()
                 .or_else(|| value["item"].as_str())
+                .or_else(|| value["items"].as_str())
                 .or(tag.as_deref())?;
             if !matches_id(a, id, tags) {
                 return None;
@@ -200,6 +204,8 @@ fn patch_grid(
             }
             if value.is_string() {
                 value = json!(id)
+            } else if value["type"] == "neoforge:components" && value["items"].is_string() {
+                value["items"] = json!(id);
             } else {
                 let obj = value.as_object_mut()?;
                 if !a.entries.is_empty() && !obj.contains_key("item") && !obj.contains_key("tag") {
@@ -1315,6 +1321,7 @@ pub fn with_draft_parameters<'a>(raw: &'a Value, draft: &str) -> std::borrow::Co
     if let Ok(current) = serde_json::from_str::<Value>(draft)
         && current["type"] == raw["type"]
     {
+        crate::enchantments::carry(base.to_mut(), &current);
         for field in parameters(raw, current.get("heat_requirement").is_some()) {
             if let Some(value) = current
                 .pointer(&field.parent)
@@ -1769,6 +1776,7 @@ impl Grid {
                 } else {
                     ingredient["item"]
                         .as_str()
+                        .or_else(|| ingredient["items"].as_str())
                         .or_else(|| ingredient.as_str())?
                         .to_owned()
                 };

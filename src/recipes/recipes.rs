@@ -214,6 +214,15 @@ fn extract_machine_slot(
                         format!("{entry_ptr}/tag"),
                         display,
                     )
+                } else if node["type"] == "neoforge:components"
+                    && let Some(Value::String(id)) = map.get("items")
+                {
+                    (
+                        entry_ptr.to_owned(),
+                        "items".to_owned(),
+                        format!("{entry_ptr}/items"),
+                        id.clone(),
+                    )
                 } else if let Some(Value::String(fluid)) = map.get("fluid") {
                     (
                         entry_ptr.to_owned(),

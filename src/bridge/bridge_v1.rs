@@ -779,6 +779,19 @@ impl Snapshot {
             let assembly_weight = (ir.recipe_type == "create:sequenced_assembly")
                 .then(|| ir.outputs.iter().map(|out| out.chance).sum::<f64>());
             for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
+                if !slot.extra.contains_key("variants")
+                    && let Some(variants) = outputs
+                        .and_then(|rows| rows.get(i))
+                        .and_then(|v| v["variants"].as_array())
+                    && variants.iter().any(|v| {
+                        v["id"]
+                            .as_str()
+                            .is_some_and(|id| slot.entries.iter().any(|e| e == id))
+                    })
+                {
+                    slot.extra
+                        .insert("variants".into(), Value::Array(variants.clone()));
+                }
                 if ir.recipe_type.starts_with("minecraft:")
                     || r.category_id.starts_with("minecraft:")
                 {
@@ -1007,7 +1020,31 @@ impl Snapshot {
         let mods =
             serde_json::from_value(self.manifest["mods"].clone()).map_err(|e| e.to_string())?;
         let fluids = self.substances("fluids", "fluid");
+        let mut enchantments: BTreeMap<String, Value> = self
+            .rows("registries")
+            .iter()
+            .filter(|v| v["kind"] == "enchantment")
+            .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v.clone())))
+            .collect();
+        for row in self.rows("recipes") {
+            if let Some(id) = row["raw_json"]["enchantment"].as_str() {
+                enchantments.entry(id.to_owned()).or_default();
+            }
+            for slot in row["slots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(row["outputs"].as_array().into_iter().flatten())
+            {
+                for stack in slot["variants"].as_array().into_iter().flatten() {
+                    for (id, _) in crate::enchantments::levels(&stack["components"]) {
+                        enchantments.entry(id).or_default();
+                    }
+                }
+            }
+        }
         Ok(Dump {
+            enchantments,
             schema_version: 1,
             game: game.into(),
             mods,

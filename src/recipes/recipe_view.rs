@@ -1885,6 +1885,7 @@ impl RecipeView {
             && let Some(m) = &mut self.machines
         {
             self.browser.data = Some(std::sync::Arc::new(crate::recipe_dump::Dump {
+                enchantments: Default::default(),
                 schema_version: 1,
                 mods: vec![],
                 game: assets.game.clone(),
@@ -5369,6 +5370,7 @@ mod tests {
             })
             .collect();
         view.browser.data = Some(std::sync::Arc::new(Dump {
+            enchantments: Default::default(),
             schema_version: 2,
             categories,
             mods: vec![],

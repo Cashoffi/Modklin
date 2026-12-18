@@ -956,7 +956,7 @@ fn recipe_settings<'a>(
             "mode" => names[14],
             "source" | "sourcecost" => names[19],
             "exp" => names[20],
-            "level" => names[0],
+            "level" => t.enchantments[3],
             "consume" => names[13],
             "duration" | "processingtime" | "ticks" => names[3],
             _ => field.key.as_str(),
@@ -1775,6 +1775,19 @@ impl RecipeView {
                         serde_json::from_str(&payload.to_draft().custom).ok()
                     })
                 };
+                let modern_stacks =
+                    self.profile.format == crate::mc_version_profile::Format::Components;
+                let creating_stack =
+                    b.creating() && modern_stacks && !assembly && b.original_json.is_none();
+                if creating_stack {
+                    active_json = if self.draft.kind == Kind::Custom {
+                        serde_json::from_str(&self.draft.custom).ok()
+                    } else {
+                        self.draft
+                            .template_json(self.profile)
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                    };
+                }
                 let mut assembly_changed = false;
                 let bindings = if (assembly || !b.editing)
                     && let (Some(template), Some(current)) = (&r.raw_json, &active_json)
@@ -1987,7 +2000,19 @@ impl RecipeView {
                                 )
                                 .is_some()
                             });
+                        let mut ordinals = [0usize; 2];
                         for (i, s) in b.slots.iter_mut().enumerate() {
+                            let side = usize::from(s.output());
+                            let ordinal = ordinals[side];
+                            if s.role == "input" || s.output() {
+                                ordinals[side] += 1;
+                            }
+                            let example = implicit.is_some() && (implicit == Some(i) || s.output());
+                            let preview = active_json
+                                .as_ref()
+                                .or(r.raw_json.as_ref())
+                                .and_then(|v| crate::enchantments::ars(v, s.output()))
+                                .filter(|_| example && !creating);
                             let rect = rect_for(s, positions[i]);
                             if !rect.is_positive() {
                                 continue;
@@ -2129,7 +2154,13 @@ impl RecipeView {
                                 );
                             }
                             if let Some(id) = s.entries.first() {
-                                let icon = if s.entries.len() > 1 {
+                                let icon = if let Some((_, level)) = &preview {
+                                    if *level == 0 {
+                                        "minecraft:book"
+                                    } else {
+                                        "minecraft:enchanted_book"
+                                    }
+                                } else if s.entries.len() > 1 {
                                     ui.ctx()
                                         .request_repaint_after(std::time::Duration::from_secs(1));
                                     &s.entries[ui.input(|i| i.time as usize) % s.entries.len()]
@@ -2280,15 +2311,35 @@ impl RecipeView {
                                         }
                                         return;
                                     }
-                                    ui.strong(format!("{} {}", id, slot_summary(s, &display)));
+                                    let caption = if id.starts_with('#') {
+                                        id.as_str()
+                                    } else {
+                                        icon
+                                    };
+                                    ui.strong(format!("{} {}", caption, slot_summary(s, &display)));
                                     if let Some(e) = registry.and_then(|reg| resource(reg, icon))
                                         && let Some(name) = e.names.display(t.russian)
                                     {
                                         ui.label(name);
                                     }
+                                    crate::enchantments::tooltip(
+                                        ui,
+                                        t,
+                                        &d,
+                                        registry,
+                                        s,
+                                        icon,
+                                        active_json.as_ref().or_else(|| {
+                                            if creating { None } else { r.raw_json.as_ref() }
+                                        }),
+                                        example,
+                                        ordinal,
+                                    );
                                     if let Some(items) = recipe_dump::members(&d.tags, id) {
                                         ui.label(items.join(", "));
-                                    } else if s.entries.len() > 1 {
+                                    } else if s.entries.len() > 1
+                                        && !s.extra.contains_key("variants")
+                                    {
                                         ui.label(s.entries.join(", "));
                                     }
                                 });
@@ -2338,6 +2389,24 @@ impl RecipeView {
                             raw,
                             self.profile.format == crate::mc_version_profile::Format::Components,
                             editable,
+                            &mut edited,
+                        )
+                    });
+                }
+                if modern_stacks
+                    && (editable || creating_stack)
+                    && let Some(raw) = active_json.as_ref()
+                {
+                    ui.push_id((&r.id, "enchants"), |ui| {
+                        crate::enchantments::editor(
+                            ui,
+                            t,
+                            &d,
+                            registry,
+                            raw,
+                            self.profile.loader == crate::mc_version_profile::ModLoader::NeoForge
+                                && self.profile.version
+                                    == crate::mc_version_profile::McVersion(1, 21, 1),
                             &mut edited,
                         )
                     });
@@ -2428,6 +2497,9 @@ impl RecipeView {
                 if let Some(raw) = edited
                     && Some(&raw) != source
                 {
+                    if creating_stack {
+                        self.draft.kind = Kind::Custom;
+                    }
                     self.draft.custom = serde_json::to_string_pretty(&raw).unwrap();
                 }
                 if b.grid.is_some() {
@@ -2566,7 +2638,13 @@ impl RecipeView {
         if let Some(grid) = b.grid {
             self.draft.output = b.slots.last().and_then(|s| s.entries.first()).cloned();
             self.draft.custom = grid
-                .patch(b.original_json.as_ref(), &b.slots)
+                .patch(
+                    b.original_json
+                        .as_ref()
+                        .map(|v| crate::recipe_patch::with_draft_parameters(v, &self.draft.custom))
+                        .as_deref(),
+                    &b.slots,
+                )
                 .unwrap_or_default();
             b.patch_failed = false;
         } else if let Some(raw) = &b.original_json {
@@ -2625,6 +2703,25 @@ impl RecipeView {
             }
             draft.ticks = self.draft.ticks;
             draft.experience = self.draft.experience;
+            if modern
+                && b.creating()
+                && self.draft.kind == Kind::Custom
+                && let Ok(old) = serde_json::from_str::<serde_json::Value>(&self.draft.custom)
+                && (old["result"]["components"].is_object()
+                    || crate::recipe_patch::craft_mode(&old).is_some())
+            {
+                if old["type"] == "minecraft:crafting_shapeless" {
+                    draft.kind = Kind::Shapeless;
+                }
+                if let Some(mut raw) = draft
+                    .template_json(self.profile)
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                {
+                    crate::enchantments::carry(&mut raw, &old);
+                    draft.kind = Kind::Custom;
+                    draft.custom = serde_json::to_string_pretty(&raw).unwrap();
+                }
+            }
             self.draft = draft;
         }
     }
@@ -4133,6 +4230,7 @@ mod tests {
             schema_version: 2,
             mods: vec![],
             categories: vec![c],
+            enchantments: Default::default(),
             resources: Default::default(),
             fluids: Default::default(),
             tags: Default::default(),
@@ -4214,6 +4312,7 @@ mod tests {
             schema_version: 2,
             mods: vec![],
             categories,
+            enchantments: Default::default(),
             resources: Default::default(),
             fluids: Default::default(),
             tags: Default::default(),
@@ -4247,6 +4346,7 @@ mod tests {
             schema_version: 2,
             mods: vec![],
             categories: vec![category],
+            enchantments: Default::default(),
             resources: Default::default(),
             fluids: Default::default(),
             tags: Default::default(),

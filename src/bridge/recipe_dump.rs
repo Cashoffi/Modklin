@@ -124,6 +124,7 @@ impl Substance {
     }
 }
 pub struct Dump {
+    pub enchantments: std::collections::BTreeMap<String, serde_json::Value>,
     pub schema_version: u64,
     pub mods: Vec<ModInfo>,
     pub game: std::path::PathBuf,
@@ -324,6 +325,7 @@ fn load_at(game: &Path) -> Result<Dump, String> {
         ));
     }
     Ok(Dump {
+        enchantments: Default::default(),
         schema_version,
         mods,
         game: game.to_owned(),
