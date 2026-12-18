@@ -61,6 +61,7 @@ impl Entry {
 pub struct Registry {
     pub(crate) entity_names: BTreeMap<String, Names>,
     pub entries: Vec<Entry>,
+    pub(crate) materials: [Vec<Entry>; 2],
     pub(crate) picker_order: [Vec<usize>; 3],
     pub asset_sources: Arc<BTreeMap<String, Vec<Arc<str>>>>,
     pub missing_client: bool,
@@ -258,6 +259,29 @@ impl Builder {
         let mut localized = BTreeMap::new();
         if let Some(snapshot) = bridge {
             localized = snapshot.names();
+            self.report.materials =
+                [("fluids", "fluid"), ("chemicals", "chemical")].map(|(key, kind)| {
+                    let catalog = snapshot.substances(key, kind);
+                    let mut entries: Vec<_> = catalog
+                        .entries
+                        .into_iter()
+                        .take(MAX_IDS)
+                        .map(|(id, value)| {
+                            let mut names = Names::default();
+                            names.insert_bridge("en_us", &value.en);
+                            names.insert_bridge("ru_ru", &value.ru);
+                            Entry {
+                                id,
+                                kind: Kind::Item,
+                                names,
+                                source: "Bridge".into(),
+                                tag_registry: None,
+                            }
+                        })
+                        .collect();
+                    entries.sort_by_key(|e| !e.id.starts_with("minecraft:"));
+                    entries
+                });
             let source: Arc<str> = "Bridge".into();
             for id in snapshot.items() {
                 if self.ids.len() >= MAX_IDS {

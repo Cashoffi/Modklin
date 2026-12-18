@@ -289,6 +289,18 @@ impl ViewerView {
         if empty {
             return back;
         }
+        let area = right.available_rect_before_wrap();
+        let wide = area.width() >= 560.;
+        let catalog_rect = if wide {
+            let split = area.right() - (area.width() * 0.43).clamp(260., 510.);
+            right.set_max_width(split - area.left() - 10.);
+            area.with_min_x(split)
+        } else {
+            let split = area.center().y;
+            right.set_max_height(split - area.top() - 5.);
+            area.with_min_y(split + 5.)
+        };
+        let mut sidebar = crate::config_editor::pane(ui, "viewer_catalog", catalog_rect);
         right.scope(|ui| {
             ui.set_max_width(760.);
             ScrollArea::vertical()
@@ -302,6 +314,7 @@ impl ViewerView {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let mut picker = Picker {
+                                sidebar: &mut sidebar,
                                 view,
                                 t,
                                 assets,
@@ -339,12 +352,8 @@ impl ViewerView {
                                                 .on_hover_text(l.hint);
                                         }
                                         if matches!(r.target_mode, Mode::Id | Mode::Tag)
-                                            && let Some(s) = picker.show(
-                                                ui,
-                                                &l,
-                                                r.kind,
-                                                r.target_mode == Mode::Tag,
-                                            )
+                                            && let Some(s) =
+                                                picker.show(&l, r.kind, r.target_mode == Mode::Tag)
                                         {
                                             r.target = s
                                         }
@@ -454,6 +463,7 @@ fn list<T>(
     }
 }
 struct Picker<'a> {
+    sidebar: &'a mut Ui,
     view: &'a mut RecipeView,
     t: &'a Text,
     assets: &'a Source,
@@ -464,9 +474,11 @@ struct Picker<'a> {
     c: &'a Catalog,
 }
 impl Picker<'_> {
-    fn show(&mut self, ui: &mut Ui, l: &L, kind: Kind, tags: bool) -> Option<String> {
+    fn show(&mut self, l: &L, kind: Kind, tags: bool) -> Option<String> {
+        let ui = &mut *self.sidebar;
         let mut picked = None;
-        ui.collapsing(l.pick, |ui| {
+        ui.strong(l.pick);
+        ui.scope(|ui| {
             if !tags
                 && kind == Kind::Item
                 && let Some(registry) = self.registry
@@ -476,7 +488,7 @@ impl Picker<'_> {
                     registry,
                     files: self.files,
                     textures: &self.view.textures,
-                    height: 222.,
+                    height: ui.available_height(),
                     tags: false,
                     enabled: true,
                     selected: None,
@@ -549,7 +561,7 @@ impl Picker<'_> {
                 crate::ui::mc_theme::choice(ui, self.tag_mode, true, l.modes[1]);
             });
         }
-        if let Some(id) = self.show(ui, l, kind, kind == Kind::Item && *self.tag_mode)
+        if let Some(id) = self.show(l, kind, kind == Kind::Item && *self.tag_mode)
             && !targets.contains(&id)
         {
             if let Some(empty) = targets.iter_mut().find(|x| x.is_empty()) {

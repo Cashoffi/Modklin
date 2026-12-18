@@ -490,7 +490,7 @@ impl Snapshot {
         out
     }
 
-    fn substances(&self, key: &str, kind: &str) -> recipe_dump::ResourceCatalog {
+    pub(crate) fn substances(&self, key: &str, kind: &str) -> recipe_dump::ResourceCatalog {
         let mut catalog = recipe_dump::ResourceCatalog {
             // Only explicit #references should expand. A registry ID can also be a tag name.
             tags: self

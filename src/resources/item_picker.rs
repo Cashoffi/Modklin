@@ -21,6 +21,7 @@ pub(crate) fn source_label<'a>(files: &'a [ProjectFile], source: &'a str) -> &'a
 
 #[derive(Clone, Default)]
 struct PickerState {
+    material: usize,
     query: String,
     page: usize,
     filter: usize,
@@ -94,9 +95,37 @@ impl<'a> ItemPickerWidget<'a> {
                 .unwrap_or_default()
         });
         let mut reset = false;
-        let compact = self.id == "recipe_items" || extra.is_some() || blocks;
+        let tabs = self.id != "recipe_items" && extra.is_none() && !blocks;
+        let compact = !tabs || self.height < 330.;
+        let start_y = ui.cursor().top();
+        if tabs {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                let width = (ui.available_width() - 6.) / 3.;
+                for (idx, label) in t.resource_tabs.iter().enumerate() {
+                    if ui
+                        .add(
+                            crate::ui::mc_theme::mc_button(label)
+                                .fit(width)
+                                .selected(state.material == idx),
+                        )
+                        .on_hover_text(*label)
+                        .clicked()
+                    {
+                        state.material = idx;
+                        state.filter = 0;
+                        reset = true;
+                    }
+                }
+            });
+        }
+        let material = if tabs { state.material } else { 0 };
+        let height = (self.height - (ui.cursor().top() - start_y)).max(90.);
+        let material_entries = material
+            .checked_sub(1)
+            .map(|idx| self.registry.materials[idx].as_slice());
         let top = ui.cursor().top();
-        let wide = ui.available_width() >= 410.;
+        let wide = ui.available_width() >= 410. && material == 0;
         let sort = |ui: &mut Ui, alphabetical: &mut bool| {
             let before = *alphabetical;
             ComboBox::from_id_salt((self.id, "sort"))
@@ -153,7 +182,7 @@ impl<'a> ItemPickerWidget<'a> {
                 reset |= sort(ui, &mut state.alphabetical);
             }
         });
-        if !compact {
+        if !compact && material == 0 {
             ui.horizontal_wrapped(|ui| {
                 for (index, label) in [
                     t.recipe_filter_all,
@@ -197,6 +226,8 @@ impl<'a> ItemPickerWidget<'a> {
         let matches: Vec<_> = self.registry.picker_order[order]
             .iter()
             .map(|&index| &self.registry.entries[index])
+            .take(if material == 0 { usize::MAX } else { 0 })
+            .chain(material_entries.into_iter().flatten())
             .filter(|entry| extra.is_none() || entry.kind == Kind::Item)
             .filter(|entry| !blocks || entry.kind == Kind::Block)
             .chain(extra.into_iter().flat_map(|r| r.entries.iter()))
@@ -215,7 +246,11 @@ impl<'a> ItemPickerWidget<'a> {
                     1 => entry.kind == Kind::Block,
                     2 => entry.kind == Kind::Item,
                     3 => namespace != "minecraft",
-                    4 => favorites.contains(&entry.id),
+                    4 => match material {
+                        1 => favorites.contains(&format!("fluid/{}", entry.id)),
+                        2 => favorites.contains(&format!("chemical/{}", entry.id)),
+                        _ => favorites.contains(&entry.id),
+                    },
                     _ => true,
                 };
                 if !allowed {
@@ -235,18 +270,11 @@ impl<'a> ItemPickerWidget<'a> {
             })
             .collect();
         let width = ui.available_width();
-        let (minimum, gap) = if self.id == "recipe_items" {
-            (37., 4.)
-        } else {
-            (44., 6.)
-        };
+        let (minimum, gap) = (37., 4.);
         let columns = ((width + gap) / (minimum + gap)).floor().max(1.) as usize;
         let slot = (width - columns.saturating_sub(1) as f32 * gap) / columns as f32;
-        let rows = if compact {
-            ((self.height - 72.) / (slot + gap)).floor().max(1.) as usize
-        } else {
-            ((self.height - 110.) / (slot + gap)).floor().clamp(1., 22.) as usize
-        };
+        let remaining = height - (ui.cursor().top() - top) - 32.;
+        let rows = (remaining / (slot + gap)).floor().clamp(1., 32.) as usize;
         let page_size = columns * rows;
         let pages = matches.len().div_ceil(page_size);
         state.page = state.page.min(pages.saturating_sub(1));
@@ -273,7 +301,12 @@ impl<'a> ItemPickerWidget<'a> {
                                 entry.display_name(t.russian),
                             )
                         });
-                        let marked = favorites.contains(&entry.id);
+                        let favorite_key = match material {
+                            1 => format!("fluid/{}", entry.id),
+                            2 => format!("chemical/{}", entry.id),
+                            _ => entry.id.clone(),
+                        };
+                        let marked = favorites.contains(&favorite_key);
                         let accent = crate::design::ACCENT;
                         let selected = self.selected == Some(entry.id.as_str());
                         crate::ui::mc_theme::mc_slot(
@@ -283,8 +316,12 @@ impl<'a> ItemPickerWidget<'a> {
                             selected,
                         );
                         let fluid_key;
-                        if let Some(Some(texture)) = self.textures.get(if fluid {
-                            fluid_key = format!("fluid/{}", entry.id);
+                        if let Some(Some(texture)) = self.textures.get(if fluid || material != 0 {
+                            fluid_key = format!(
+                                "{}/{}",
+                                if material == 2 { "chemical" } else { "fluid" },
+                                entry.id
+                            );
                             &fluid_key
                         } else {
                             &entry.id
@@ -296,23 +333,33 @@ impl<'a> ItemPickerWidget<'a> {
                                 Color32::WHITE,
                             );
                         } else {
-                            let letters: String = entry
-                                .id
-                                .rsplit(':')
-                                .next()
-                                .unwrap_or("?")
-                                .chars()
-                                .take(2)
-                                .collect();
-                            ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                letters,
-                                FontId::monospace(12.),
-                                Color32::GRAY,
-                            );
+                            if material != 0 {
+                                crate::design::paint_sprite(
+                                    ui.painter(),
+                                    rect.shrink(2.),
+                                    if material == 1 { "fluid" } else { "xp" },
+                                );
+                            } else {
+                                let letters: String = entry
+                                    .id
+                                    .rsplit(':')
+                                    .next()
+                                    .unwrap_or("?")
+                                    .chars()
+                                    .take(2)
+                                    .collect();
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    letters,
+                                    FontId::monospace(12.),
+                                    Color32::GRAY,
+                                );
+                            }
                         }
-                        if self.enabled && response.clicked() {
+                        if material != 0 && response.clicked() {
+                            ui.ctx().copy_text(entry.id.clone());
+                        } else if self.enabled && response.clicked() {
                             picked = Some(entry);
                         }
                         if marked {
@@ -348,9 +395,9 @@ impl<'a> ItemPickerWidget<'a> {
                                     .clicked()
                                 {
                                     if marked {
-                                        favorites.remove(&entry.id);
+                                        favorites.remove(&favorite_key);
                                     } else {
-                                        favorites.insert(entry.id.clone());
+                                        favorites.insert(favorite_key.clone());
                                     }
                                     favorites_changed = true;
                                     ui.close();
@@ -358,6 +405,9 @@ impl<'a> ItemPickerWidget<'a> {
                             });
                         }
                         response.on_hover_ui(|ui| {
+                            if material != 0 {
+                                ui.weak(t.registry_copy);
+                            }
                             ui.strong(entry.display_name(t.russian));
                             ui.label(&entry.id);
                             if !entry.source.is_empty() {
@@ -368,9 +418,7 @@ impl<'a> ItemPickerWidget<'a> {
                 });
             }
         });
-        if compact {
-            ui.add_space((top + self.height - 30. - ui.cursor().top()).max(0.));
-        }
+        ui.add_space((top + height - 30. - ui.cursor().top()).max(0.));
         let before = state.page;
         ui.horizontal(|ui| {
             if crate::design::icon_box(ui, vec2(26., 24.), state.page > 0, false, |p, r, c| {
@@ -396,6 +444,7 @@ impl<'a> ItemPickerWidget<'a> {
                 state.page += 1;
             }
         });
+        let visible = if material == 0 { visible } else { Vec::new() };
         let page_changed = reset || before != state.page;
         ui.data_mut(|data| {
             data.insert_temp(state_id, state);
