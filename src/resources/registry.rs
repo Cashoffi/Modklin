@@ -60,7 +60,7 @@ impl Entry {
 #[derive(Default)]
 pub struct Registry {
     pub(crate) ritual_names: BTreeMap<String, Names>,
-    pub(crate) pentacles: BTreeMap<String, Vec<Vec<Option<String>>>>,
+    pub(crate) pentacles: std::sync::RwLock<BTreeMap<String, serde_json::Value>>,
     pub(crate) enchantment_names: BTreeMap<String, Names>,
     pub(crate) entity_names: BTreeMap<String, Names>,
     pub entries: Vec<Entry>,
@@ -81,8 +81,15 @@ struct Builder {
     embedded_jars: usize,
 }
 
-fn pentacle(bytes: &[u8]) -> Option<Vec<Vec<Option<String>>>> {
-    let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+const PENTACLE_DIR: &str = "data/occultism/modonomicon/multiblocks/";
+
+fn pentacle(bytes: &[u8]) -> Option<serde_json::Value> {
+    let data = serde_json::from_slice(bytes).ok()?;
+    pentacle_grid(&data)?;
+    Some(data)
+}
+
+pub(crate) fn pentacle_grid(data: &serde_json::Value) -> Option<Vec<Vec<Option<String>>>> {
     let layer = data["pattern"][0].as_array()?;
     if data["type"] != "modonomicon:dense" || !(1..=31).contains(&layer.len()) {
         return None;
@@ -108,6 +115,61 @@ fn pentacle(bytes: &[u8]) -> Option<Vec<Vec<Option<String>>>> {
         );
     }
     Some(grid)
+}
+
+pub(crate) fn pentacle_path(name: &str) -> Option<String> {
+    (name.len() <= 48
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')))
+    .then(|| format!("kubejs/{PENTACLE_DIR}modklin_{name}.json"))
+}
+
+impl Registry {
+    pub(crate) fn save_pentacle(
+        &self,
+        game: &Path,
+        name: &str,
+        data: &serde_json::Value,
+    ) -> io::Result<String> {
+        use std::io::Write;
+        let relative = pentacle_path(name).ok_or(io::ErrorKind::InvalidInput)?;
+        let bytes = serde_json::to_vec_pretty(data)?;
+        if bytes.len() > 32768
+            || pentacle_grid(data).is_none()
+            || !game.is_absolute()
+            || !regular(&game.symlink_metadata()?)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let id = format!("occultism:modklin_{name}");
+        let mut entries = self.pentacles.write().unwrap();
+        if entries.contains_key(&id) || entries.len() >= 128 {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let mut parent = game.to_owned();
+        for part in relative.rsplit_once('/').unwrap().0.split('/') {
+            parent.push(part);
+            match fs::create_dir(&parent) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+            let meta = parent.symlink_metadata()?;
+            if !regular(&meta) || !meta.is_dir() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        let path = game.join(relative);
+        let mut file = File::create_new(&path)?;
+        if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        entries.insert(id.clone(), data.clone());
+        Ok(id)
+    }
 }
 
 impl Builder {
@@ -170,7 +232,7 @@ impl Builder {
                 .map(str::to_owned)
                 .collect();
             for path in paths {
-                if self.report.pentacles.len() >= 64 {
+                if self.report.pentacles.get_mut().unwrap().len() >= 64 {
                     break;
                 }
                 let Some(id) = path
@@ -185,6 +247,8 @@ impl Builder {
                 {
                     self.report
                         .pentacles
+                        .get_mut()
+                        .unwrap()
                         .insert(format!("occultism:{id}"), pattern);
                 }
             }
@@ -293,6 +357,26 @@ impl Builder {
             .collect();
         for resource in &files {
             self.add(resource, &Arc::from(format!("kubejs/{resource}")), &modern);
+            if let Some(name) = resource
+                .strip_prefix(PENTACLE_DIR)
+                .and_then(|s| s.strip_suffix(".json"))
+                && valid_component(name)
+                && self.report.pentacles.get_mut().unwrap().len() < 128
+                && let Ok(file) = File::open(kubejs.join(resource))
+            {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                if file.take(32769).read_to_end(&mut bytes).is_ok()
+                    && bytes.len() <= 32768
+                    && let Some(data) = pentacle(&bytes)
+                {
+                    self.report
+                        .pentacles
+                        .get_mut()
+                        .unwrap()
+                        .insert(format!("occultism:{name}"), data);
+                }
+            }
             for language in ["en_us", "ru_ru"] {
                 if resource.starts_with("assets/")
                     && resource.ends_with(&format!("/lang/{language}.json"))

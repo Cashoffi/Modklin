@@ -2429,6 +2429,7 @@ pub struct Text {
     pub recipe_edit_exact: &'static str,
     pub recipe_source_type: &'static str,
     pub recipe_source_effect: &'static str,
+    pub pentacle_editor: [&'static str; 6],
     pub occultism: [&'static str; 12],
     pub enchantments: [&'static str; 7],
     pub recipe_parameters: [&'static str; 21],
@@ -2965,6 +2966,14 @@ const ENGLISH: Text = Text {
     recipe_edit_exact: "Edit recipe",
     recipe_source_type: "Source recipe type ·",
     recipe_source_effect: "Editing or deleting affects the original recipe in every category.",
+    pentacle_editor: [
+        "Create pentacle from copy",
+        "Choose chalk, then paint with the left button or erase with the right. The central bowl stays fixed. Saving creates a separate file immediately.",
+        "Erase",
+        "Name: a–z, 0–9, _ or -",
+        "Save new file and select",
+        "Could not save pentacle.",
+    ],
     occultism: [
         "Min. tier",
         "Max. tier",
@@ -3772,6 +3781,14 @@ const RUSSIAN: Text = Text {
     recipe_edit_exact: "Редактировать рецепт",
     recipe_source_type: "Тип исходного рецепта ·",
     recipe_source_effect: "Правка или удаление затронет исходный рецепт во всех категориях.",
+    pentacle_editor: [
+        "Создать копию пентакля",
+        "Выберите мел. ЛКМ рисует, ПКМ стирает. Чаша в центре закреплена. При сохранении сразу создаётся отдельный файл.",
+        "Ластик",
+        "Имя из символов a–z, 0–9, _ или -",
+        "Сохранить новый файл и выбрать",
+        "Не удалось сохранить пентакль.",
+    ],
     occultism: [
         "Мин. уровень",
         "Макс. уровень",

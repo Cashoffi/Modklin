@@ -2007,6 +2007,9 @@ impl RecipeView {
                             && c.width == 168
                             && occultism::supported(&c.id, &b.slots);
                         let ritual = occult && c.id == "occultism:ritual";
+                        if ritual {
+                            size.x = occultism::RITUAL_WIDTH;
+                        }
                         let positions = if ritual {
                             occultism::positions(&b.slots)
                         } else {
@@ -2742,7 +2745,7 @@ impl RecipeView {
                     && let Some(raw) = source
                 {
                     ui.push_id((&r.id, "ritual"), |ui| {
-                        occultism::editor(ui, t, c, registry, raw, &mut edited)
+                        occultism::editor(ui, t, c, registry, &d.game, raw, &mut edited)
                     });
                 }
                 if modern_stacks
