@@ -260,75 +260,74 @@ impl RecipeBatch {
         }
         self.notes.extend(other.notes);
     }
-
-    fn load_parallel(
-        &mut self,
-        root: &Path,
-        name: &str,
-        process: impl Fn(&mut Self, Value) -> Result<(), String> + Sync,
-    ) -> Result<(), String> {
-        use std::sync::mpsc::sync_channel;
-        // Only one batch per worker in flight. Merge in file order, regardless
-        // of completion order, so category templates and recipe pages are stable.
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .saturating_sub(2)
-            .clamp(1, 6);
-        std::thread::scope(|scope| {
-            let mut queue = std::collections::VecDeque::new();
-            for _ in 0..workers {
-                let (send, jobs) = sync_channel::<Vec<u8>>(1);
-                let (done, results) = sync_channel(1);
-                let process = &process;
-                scope.spawn(move || {
-                    for bytes in jobs {
-                        let mut batch = Self::default();
-                        let result = bytes
-                            .split(|&b| b == b'\n')
-                            .filter(|l| !l.is_empty())
-                            .try_for_each(|line| {
-                                if let Some(row) = parse_row(line, name, 0, "recipes", None)? {
-                                    process(&mut batch, row)?;
-                                }
-                                Ok::<_, String>(())
-                            });
-                        if done.send(result.map(|_| batch)).is_err() {
-                            break;
-                        }
+}
+fn parallel_batches<T: Default + Send>(
+    root: &Path,
+    name: &str,
+    process: impl Fn(&mut T, Value) -> Result<(), String> + Sync,
+    mut merge: impl FnMut(T),
+) -> Result<(), String> {
+    use std::sync::mpsc::sync_channel;
+    // Only one batch per worker in flight. Merge in file order, regardless
+    // of completion order, so category templates and recipe pages are stable.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(2)
+        .clamp(1, 6);
+    std::thread::scope(|scope| {
+        let mut queue = std::collections::VecDeque::new();
+        for _ in 0..workers {
+            let (send, jobs) = sync_channel::<Vec<u8>>(1);
+            let (done, results) = sync_channel(1);
+            let process = &process;
+            scope.spawn(move || {
+                for bytes in jobs {
+                    let mut batch = T::default();
+                    let result = bytes
+                        .split(|&b| b == b'\n')
+                        .filter(|l| !l.is_empty())
+                        .try_for_each(|line| {
+                            if let Some(row) = parse_row(line, name, 0, "recipes", None)? {
+                                process(&mut batch, row)?;
+                            }
+                            Ok::<_, String>(())
+                        });
+                    if done.send(result.map(|_| batch)).is_err() {
+                        break;
                     }
-                });
-                queue.push_back((send, results, false));
+                }
+            });
+            queue.push_back((send, results, false));
+        }
+        let stopped = || "Bridge: recipe worker stopped".to_owned();
+        let mut submit = |bytes| {
+            let (send, results, busy) = queue.pop_front().unwrap();
+            if busy {
+                merge(results.recv().map_err(|_| stopped())??);
             }
-            let stopped = || "Bridge: recipe worker stopped".to_owned();
-            let mut submit = |bytes| {
-                let (send, results, busy) = queue.pop_front().unwrap();
-                if busy {
-                    self.append(results.recv().map_err(|_| stopped())??);
-                }
-                send.send(bytes).map_err(|_| stopped())?;
-                queue.push_back((send, results, true));
-                Ok::<_, String>(())
-            };
-            let mut buf = Vec::new();
-            visit_lines(root, name, "recipes", |_, line| {
-                buf.extend_from_slice(line);
-                buf.push(b'\n');
-                if buf.len() >= 512 * 1024 {
-                    submit(std::mem::take(&mut buf))?;
-                }
-                Ok(())
-            })?;
-            if !buf.is_empty() {
-                submit(buf)?;
-            }
-            for (_, results, busy) in queue {
-                if busy {
-                    self.append(results.recv().map_err(|_| stopped())??);
-                }
+            send.send(bytes).map_err(|_| stopped())?;
+            queue.push_back((send, results, true));
+            Ok::<_, String>(())
+        };
+        let mut buf = Vec::new();
+        visit_lines(root, name, "recipes", |_, line| {
+            buf.extend_from_slice(line);
+            buf.push(b'\n');
+            if buf.len() >= 512 * 1024 {
+                submit(std::mem::take(&mut buf))?;
             }
             Ok(())
-        })
-    }
+        })?;
+        if !buf.is_empty() {
+            submit(buf)?;
+        }
+        for (_, results, busy) in queue {
+            if busy {
+                merge(results.recv().map_err(|_| stopped())??);
+            }
+        }
+        Ok(())
+    })
 }
 
 fn read_ndjson_stream(
@@ -361,6 +360,34 @@ fn recipe_file(manifest: &Value) -> Result<Option<(&str, bool)>, String> {
         c["format"] == "ndjson" || name.ends_with(".ndjson"),
     )))
 }
+// Keep only the typed projection needed by the consumer in each batch.
+pub fn visit_recipes<T: serde::de::DeserializeOwned + Send>(
+    root: &Path,
+    manifest: &Value,
+    mut visit: impl FnMut(T),
+) -> Result<(), String> {
+    if let Some((name, true)) = recipe_file(manifest)? {
+        parallel_batches(
+            root,
+            name,
+            |batch: &mut Vec<T>, row| {
+                if let Ok(value) = serde_json::from_value(row) {
+                    batch.push(value);
+                }
+                Ok(())
+            },
+            |batch| batch.into_iter().for_each(&mut visit),
+        )
+    } else {
+        for_each_recipe(root, manifest, |row| {
+            if let Ok(value) = serde_json::from_value(row) {
+                visit(value);
+            }
+            Ok(())
+        })
+    }
+}
+
 pub fn for_each_recipe<F>(root: &Path, manifest: &Value, mut on_row: F) -> Result<(), String>
 where
     F: FnMut(Value) -> Result<(), String>,
@@ -655,6 +682,30 @@ struct Layout {
     slots: Vec<recipe_dump::Slot>,
 }
 impl Layout {
+    // Some stations omit tanks from the JEI slot list. Only fill the
+    // missing rectangles for known background dimensions.
+    fn add_tanks(&mut self, id: &str) {
+        let coords = match (id, self.width, self.height) {
+            ("ad_astra:cryo_freezing", 180, 100) => (87, 35, 12, 44),
+            ("advanced_ae:reaction_chamber", 168, 75) => (146, 6, 16, 58),
+            _ => return,
+        };
+        if !self.slots.iter().any(|s| s.output() && s.fluid()) {
+            let (x, y, width, height) = coords;
+            self.slots.push(recipe_dump::Slot {
+                kind: "fluid".into(),
+                role: "output".into(),
+                x,
+                y,
+                width,
+                height,
+                entries: vec![],
+                count: 1,
+                chance: 1.,
+                extra: Default::default(),
+            });
+        }
+    }
     // Older JEI dumps kept Crushing positions or RecipeManager's generic
     // output when a compat tag was empty. Only repair those known layouts.
     fn repair_milling(&self, slots: &mut [recipe_dump::Slot]) {
@@ -806,6 +857,52 @@ impl Layout {
         true
     }
 }
+// Some Bridge adapters emit only results at generic coordinates. Restore a
+// single explicit item/tag only when it agrees with the normalized input.
+fn restore_missing_input(
+    raw: &Value,
+    parsed: &[recipe_dump::Slot],
+    slots: &mut Vec<recipe_dump::Slot>,
+) -> bool {
+    let ingredient = &raw["ingredient"];
+    let Some(id) = ingredient["item"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| ingredient["tag"].as_str().map(|tag| format!("#{tag}")))
+    else {
+        return false;
+    };
+    let mut inputs = parsed
+        .iter()
+        .filter(|s| !s.output() && s.entries.first().is_some_and(|id| id != "energy"));
+    let Some(input) = inputs.next() else {
+        return false;
+    };
+    if inputs.next().is_some() || input.entries != [id] {
+        return false;
+    }
+    slots.insert(0, input.clone());
+    if raw["type"] == "actuallyadditions:crushing"
+        && let Some(results) = raw["result"].as_array()
+        && results.len() == 2
+        && slots.len() == 2
+        && slots[1]
+            .entries
+            .first()
+            .is_some_and(|id| results[0]["result"]["id"] == id.as_str())
+        && let Some(id) = results[1]["result"]["id"].as_str()
+    {
+        let mut second = slots[1].clone();
+        second.extra = Default::default();
+        second.entries = vec![id.into()];
+        second.count = results[1]["result"]["count"].as_u64().unwrap_or(1);
+        second.chance = crate::recipe_ir::output_chance(&results[1]).unwrap_or(1.);
+        second.y = second.y.saturating_add(18);
+        slots.push(second);
+    }
+    true
+}
+
 fn is_fallback_slots(slots: &[recipe_dump::Slot], layout: &Layout) -> bool {
     if layout.slots.is_empty() {
         return false;
@@ -1096,16 +1193,25 @@ impl Snapshot {
                     titles.entry(ty).or_insert(title);
                 }
             }
-            let Ok(layout) = serde_json::from_value::<Layout>(category.clone()) else {
+            let Ok(mut layout) = serde_json::from_value::<Layout>(category.clone()) else {
                 continue;
             };
             if !(1..=4096).contains(&layout.width) || !(1..=4096).contains(&layout.height) {
                 continue;
             }
+            layout.add_tanks(category["id"].as_str().unwrap_or_default());
             let layout = std::sync::Arc::new(layout);
             for ty in types {
                 layouts.entry(ty).or_insert((category, layout.clone()));
             }
+        }
+        if let Some(chamber) = layouts.get("advanced_ae:reaction_chamber").cloned() {
+            layouts
+                .entry("advanced_ae:reaction".into())
+                .or_insert(chamber);
+        }
+        if let Some(&title) = titles.get("advanced_ae:reaction_chamber") {
+            titles.entry("advanced_ae:reaction".into()).or_insert(title);
         }
         let filter_stations = matches!(
             self.manifest["capabilities"]["categories"]["status"].as_str(),
@@ -1220,7 +1326,11 @@ impl Snapshot {
                 category.icon_item = Some(icon.into());
             }
             if category.recipes.len() == 1
-                && !ir.recipe_type.starts_with("minecraft:")
+                && (!ir.recipe_type.starts_with("minecraft:")
+                    || matches!(
+                        ir.recipe_type.as_str(),
+                        "minecraft:anvil" | "minecraft:brewing" | "minecraft:crafting"
+                    ))
                 && let Some(&title) = titles.get(&ir.recipe_type)
             {
                 category.title = title.into();
@@ -1247,14 +1357,50 @@ impl Snapshot {
             }
             let r = category.recipes.last_mut().unwrap();
             let mut positioned = false;
+            let mut recovered = false;
             if let Some(slots @ Value::Array(_)) = viewer_slots
                 && !explicit_empty
             {
-                if let Ok(slots) = parse_slots(slots) {
-                    positioned = true;
-                    r.slots = slots
+                if let Ok(mut slots) = parse_slots(slots) {
+                    let output_only = row["source"] == "recipe_manager"
+                        && row["category_id"].is_null()
+                        && slots
+                            .iter()
+                            .all(|s| s.output() || s.material() == recipe_dump::Material::Energy)
+                        && slots.iter().any(|s| s.output());
+                    if output_only
+                        && ir.recipe_type == "advanced_ae:reaction"
+                        && ir.raw_json["input_items"].is_array()
+                    {
+                        // Keep the parsed input_items and input_fluid instead of the incomplete viewer grid.
+                        recovered = true;
+                    } else {
+                        if output_only {
+                            recovered = restore_missing_input(&ir.raw_json, &r.slots, &mut slots);
+                        }
+                        positioned = true;
+                        r.slots = slots;
+                    }
                 } else {
                     notes.push(format!("{}: slots", r.id));
+                }
+            }
+            if ir.recipe_type == "advanced_ae:reaction"
+                && row["source"] == "recipe_manager"
+                && (recovered || explicit_empty)
+            {
+                let output = &ir.raw_json["output"];
+                if let Some(slot) = r.slots.iter_mut().find(|s| {
+                    s.output()
+                        && s.entries
+                            .first()
+                            .is_some_and(|id| output["id"] == id.as_str())
+                }) && let Some(count) = output["#"].as_u64()
+                {
+                    slot.count = count;
+                    if output["#t"] == "ae2:f" {
+                        slot.kind = "fluid".into();
+                    }
                 }
             }
             if manifest["loader"]["id"] == "fabric"
@@ -1376,12 +1522,14 @@ impl Snapshot {
                 if positioned && ir.recipe_type == "create:milling" {
                     layout.repair_milling(&mut r.slots);
                 }
-                let applied = positioned
+                let applied = !recovered
+                    && positioned
                     && row["category_id"].is_null()
                     && is_fallback_slots(&r.slots, layout)
                     && layout.apply_grid(r, &ir.inputs);
                 if !applied {
-                    let use_positioned = positioned
+                    let use_positioned = !recovered
+                        && positioned
                         && !(row["category_id"].is_null() && is_fallback_slots(&r.slots, layout));
                     r.grid_fallback = true;
                     layout.apply(r, use_positioned);
@@ -1515,7 +1663,7 @@ impl Snapshot {
         };
         if let Some(root) = stream_root {
             if let Some((name, true)) = recipe_file(manifest)? {
-                batch.load_parallel(root, name, process_row)?;
+                parallel_batches(root, name, process_row, |rows| batch.append(rows))?;
             } else {
                 for_each_recipe(root, manifest, |row| process_row(&mut batch, row))?;
             }
@@ -2042,4 +2190,51 @@ fn parallel_batches_preserve_file_order_and_lazy_payloads() {
         edited.extra.clear();
         assert_eq!(r.slots[0].extra["variants"][0]["id"], "demo:a");
     }
+}
+
+#[test]
+fn incomplete_machine_slots_use_registry_ingredients_and_tanks() {
+    let recipes = json!([
+        {"id":"demo:ore","source":"recipe_manager","raw_json":{"type":"actuallyadditions:crushing","ingredient":{"tag":"c:ores/copper"},"result":[{"result":{"id":"demo:copper","count":2}},{"chance":0.05,"result":{"id":"demo:gold"}}]},
+        "slots":[{"kind":"item","role":"output","id":"demo:copper","count":2,"x":90,"y":18}]},
+        {"id":"demo:ice","source":"recipe_manager","raw_json":{"type":"ad_astra:cryo_freezing","ingredient":{"item":"demo:ice"},"energy":40,"result":{"id":"demo:fuel","amount":25}},
+        "slots":[{"kind":"energy","role":"input","amount":40},{"kind":"fluid","role":"output","id":"demo:fuel","amount":25,"x":90,"y":72}]},
+        {"id":"demo:reaction","source":"recipe_manager","raw_json":{"type":"advanced_ae:reaction","input_fluid":{"amount":4000,"ingredient":{"fluid":"minecraft:water"}},"input_items":[{"ingredient":{"item":"demo:dust"}}],"output":{"#":1000,"#t":"ae2:f","id":"demo:fluid"}},"slots":[]},
+        {"id":"modklin_bridge:jei/demo","source":"jei","id_origin":"synthetic","recipe_type":"minecraft:anvil","slots":[]}
+    ]);
+    let slot = |kind: &str, role: &str, x: i32, y: i32| json!({"kind":kind,"role":role,"x":x,"y":y,"width":18,"height":18});
+    let categories = json!([
+        {"id":"actuallyadditions:crushing","width":56,"height":79,"background_png":"crusher.png","slots":[slot("item","input",19,7),slot("item","output",7,55),slot("item","output",31,55)]},
+        {"id":"ad_astra:cryo_freezing","width":180,"height":100,"background_png":"cryogenic.png","slots":[slot("item","input",26,65)]},
+        {"id":"advanced_ae:reaction_chamber","width":168,"height":75,"background_png":"chamber.png","slots":[slot("item","input",36,8),slot("fluid","input",4,6)]}
+    ]);
+    let dump = Snapshot {
+        manifest: json!({"mods":[],"capabilities":{"categories":{"status":"ok"}}}),
+        sections: [("recipes", recipes), ("categories", categories)].into(),
+    }
+    .dump(Path::new("."))
+    .unwrap();
+    let recipe = |id: &str| {
+        dump.categories
+            .iter()
+            .flat_map(|c| &c.recipes)
+            .find(|r| r.id == id)
+            .unwrap()
+    };
+    let ore = recipe("demo:ore");
+    assert_eq!(ore.slots[0].entries, ["#c:ores/copper"]);
+    assert_eq!((ore.slots[0].x, ore.slots[0].y), (19, 7));
+    assert_eq!((ore.slots[2].x, ore.slots[2].chance), (31, 0.05));
+    let ice = recipe("demo:ice");
+    assert_eq!(ice.slots[0].entries, ["demo:ice"]);
+    assert_eq!((ice.slots[2].x, ice.slots[2].count), (87, 25));
+    let reaction = recipe("demo:reaction");
+    let output = reaction.slots.iter().find(|s| s.output()).unwrap();
+    assert!(output.fluid());
+    assert_eq!((output.x, output.count), (146, 1000));
+    for r in [ore, ice, reaction] {
+        assert!(!r.grid_fallback);
+        assert_eq!(r.source, Source::RecipeManager);
+    }
+    assert_eq!(recipe("modklin_bridge:jei/demo").source, Source::Unknown);
 }

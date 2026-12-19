@@ -2257,6 +2257,43 @@ impl RecipeView {
                                 ),
                                 Color32::WHITE,
                             );
+                            // These captures contain captions for one example only.
+                            // Leave the actual ingredients and per-recipe energy visible.
+                            if let Some(surface) = tex.surface {
+                                match (c.id.as_str(), c.width, c.height) {
+                                    ("advanced_ae:reaction", 168, 75) => {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(
+                                                origin + vec2(0., 66.) * scale,
+                                                vec2(168., 9.) * scale,
+                                            ),
+                                            0.,
+                                            surface,
+                                        );
+                                    }
+                                    ("actuallyadditions:coffee_machine", 126, 92) => {
+                                        ui.painter().rect_filled(
+                                            Rect::from_min_size(origin, vec2(89., 26.) * scale),
+                                            0.,
+                                            surface,
+                                        );
+                                        // Text overhangs the left rail of the ingredient grid.
+                                        ui.painter().image(
+                                            tex.texture.id(),
+                                            Rect::from_min_size(
+                                                origin + vec2(89., 14.) * scale,
+                                                vec2(10., 12.) * scale,
+                                            ),
+                                            Rect::from_min_max(
+                                                pos2(89. / 126., 32. / 92.),
+                                                pos2(99. / 126., 44. / 92.),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         if b.editing
                             && self.draft.kind != Kind::Custom
@@ -3043,7 +3080,13 @@ impl RecipeView {
                             .on_hover_text(t.recipe_source_effect);
                     }
                 }
-                if !b.creating() && b.target(registry).is_none() && !d.bridge_v1() {
+                if !b.creating()
+                    && d.bridge_v1()
+                    && !managed(r)
+                    && r.id.starts_with("modklin_bridge:jei/")
+                {
+                    ui.weak(t.recipe_jei_only);
+                } else if !b.creating() && !d.bridge_v1() && b.target(registry).is_none() {
                     ui.add_space(4.);
                     ui.colored_label(
                         ui.visuals().warn_fg_color,

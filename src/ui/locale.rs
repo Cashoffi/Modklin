@@ -2605,6 +2605,7 @@ pub struct Text {
     pub recipe_classic: &'static str,
     pub recipe_create_new: &'static str,
     pub recipe_back: &'static str,
+    pub recipe_jei_only: &'static str,
     pub recipe_synthetic: &'static str,
     pub recipe_datamap: &'static str,
     pub bridge_categories: [&'static str; 10],
@@ -3207,6 +3208,7 @@ const ENGLISH: Text = Text {
     recipe_classic: "Classic editor",
     recipe_create_new: "Create new",
     recipe_back: "Back to browsing",
+    recipe_jei_only: "JEI display recipe. The dump has no verified RecipeManager ID for editing or removal.",
     recipe_synthetic: "Synthetic EMI ID. Editing and removal require an exact RecipeManager ID.",
     recipe_datamap: "DataMap entry. RecipeManager cannot edit or remove it by ID.",
     bridge_categories: [
@@ -3868,7 +3870,7 @@ const RUSSIAN: Text = Text {
     adv_files_dir: "Файлы лягут в",
     adv_lang_pack: "Для переводов включите ресурспак modklin_advancements в Minecraft.",
     adv_saved: "Достижения сохранены",
-    recipe_show_readonly: "Показать только просмотр",
+    recipe_show_readonly: "Включая «Только просмотр»",
     recipe_readonly: "Только просмотр",
     recipe_width: "Ширина",
     recipe_height: "Высота",
@@ -4024,6 +4026,7 @@ const RUSSIAN: Text = Text {
     recipe_classic: "Классический редактор",
     recipe_create_new: "Создать новый",
     recipe_back: "Назад к просмотру",
+    recipe_jei_only: "Карточка JEI. В дампе нет подтверждённого ID RecipeManager для правки или удаления.",
     recipe_synthetic: "Синтетический ID EMI. Для правки и удаления нужен точный ID из RecipeManager.",
     recipe_datamap: "Запись DataMap. Через RecipeManager её нельзя изменить или удалить по ID.",
     bridge_categories: [
