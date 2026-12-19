@@ -118,11 +118,51 @@ pub fn suggest_slug(ingredient: &str) -> String {
     }
 }
 
-/// Suggest localized singularity display names from the source item's EN/RU names.
-pub fn suggest_names(en: Option<&str>, ru: Option<&str>) -> (Option<String>, Option<String>) {
-    let en_out = en
+fn has_cyrillic(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn title_from_id(item_id: &str) -> String {
+    let trimmed = item_id.trim().trim_start_matches('#');
+    let raw = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let mut base = raw.as_str();
+    for suffix in [
+        "_ingot", "_block", "_gem", "_nugget", "_dust", "_plate", "_crystal", "_shard",
+    ] {
+        if let Some(stripped) = base.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
+            base = stripped;
+            break;
+        }
+    }
+    base.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Suggest localized singularity display names from the source item's ID and EN/RU names.
+pub fn suggest_names(
+    item_id: &str,
+    en: Option<&str>,
+    ru: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let en_candidate = en
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .filter(|s| !s.is_empty() && !s.contains(':') && !has_cyrillic(s));
+    let en_base = en_candidate
         .map(|s| {
             let mut base = s;
             for suffix in [
@@ -135,12 +175,17 @@ pub fn suggest_names(en: Option<&str>, ru: Option<&str>) -> (Option<String>, Opt
                     break;
                 }
             }
-            if base.to_ascii_lowercase().ends_with("singularity") {
-                base.to_owned()
-            } else {
-                format!("{base} Singularity")
-            }
-        });
+            base.to_owned()
+        })
+        .unwrap_or_else(|| title_from_id(item_id));
+    let en_out = if en_base.is_empty() {
+        None
+    } else if en_base.to_ascii_lowercase().ends_with("singularity") {
+        Some(en_base)
+    } else {
+        Some(format!("{en_base} Singularity"))
+    };
+
     let ru_out = ru
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains(':'))
@@ -161,21 +206,6 @@ pub fn suggest_names(en: Option<&str>, ru: Option<&str>) -> (Option<String>, Opt
                     break;
                 }
             }
-            for suffix in [
-                " слиток",
-                " блок",
-                " самородок",
-                " пыль",
-                " кристалл",
-                " осколок",
-            ] {
-                if let Some(stripped) = base.strip_suffix(suffix)
-                    && !stripped.trim().is_empty()
-                {
-                    base = stripped.trim();
-                    break;
-                }
-            }
             if base.to_lowercase().contains("сингулярност") {
                 base.to_owned()
             } else {
@@ -185,10 +215,11 @@ pub fn suggest_names(en: Option<&str>, ru: Option<&str>) -> (Option<String>, Opt
     (en_out, ru_out)
 }
 
-/// Extract `(color_outer, color_inner)` from an RGBA icon by taking the darker
-/// and brighter luminance bands of visible non-outline pixels.
+/// Extract `(color_outer, color_inner)` from an RGBA icon by preferring
+/// saturated pixels (so e.g. beetroot soup picks its red soup instead of the
+/// brown wooden bowl), then splitting into darker/brighter luminance bands.
 pub fn sample_icon_colors(rgba: &[u8]) -> Option<([u8; 3], [u8; 3])> {
-    let mut pixels: Vec<(f32, [u8; 3])> = Vec::new();
+    let mut all: Vec<(f32, f32, [u8; 3])> = Vec::new();
     for px in rgba.chunks_exact(4) {
         let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
         if a < 128 {
@@ -199,12 +230,31 @@ pub fn sample_icon_colors(rgba: &[u8]) -> Option<([u8; 3], [u8; 3])> {
         if max_c < 20 || min_c > 245 {
             continue;
         }
+        let sat = if max_c == 0 {
+            0.0
+        } else {
+            (max_c - min_c) as f32 / max_c as f32
+        };
         let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
-        pixels.push((lum, [r, g, b]));
+        all.push((sat, lum, [r, g, b]));
     }
-    if pixels.is_empty() {
+    if all.is_empty() {
         return None;
     }
+    // Prefer the most saturated pixels when present (avoiding brown wooden
+    // bowls/handles like beetroot_soup where even wood reaches ~0.55 saturation).
+    let max_sat = all.iter().map(|&(sat, _, _)| sat).fold(0.0_f32, f32::max);
+    let sat_floor = (max_sat * 0.75).max(0.45);
+    let vivid: Vec<(f32, [u8; 3])> = all
+        .iter()
+        .filter(|&&(sat, lum, _)| sat >= sat_floor && lum >= 30.0)
+        .map(|&(_, lum, rgb)| (lum, rgb))
+        .collect();
+    let mut pixels: Vec<(f32, [u8; 3])> = if vivid.len() * 100 >= all.len() * 10 {
+        vivid
+    } else {
+        all.into_iter().map(|(_, lum, rgb)| (lum, rgb)).collect()
+    };
     pixels.sort_by(|a, b| a.0.total_cmp(&b.0));
     let avg = |slice: &[(f32, [u8; 3])]| -> [u8; 3] {
         let n = slice.len().max(1) as u32;
@@ -217,13 +267,11 @@ pub fn sample_icon_colors(rgba: &[u8]) -> Option<([u8; 3], [u8; 3])> {
         [(rs / n) as u8, (gs / n) as u8, (bs / n) as u8]
     };
     let len = pixels.len();
-    let o0 = (len * 20) / 100;
-    let o1 = ((len * 50) / 100).max(o0 + 1).min(len);
+    let o0 = (len * 15) / 100;
+    let o1 = ((len * 45) / 100).max(o0 + 1).min(len);
     let i0 = (len * 60) / 100;
-    let i1 = ((len * 90) / 100).max(i0 + 1).min(len);
-    let outer = avg(&pixels[o0..o1]);
-    let inner = avg(&pixels[i0..i1]);
-    Some((outer, inner))
+    let i1 = ((len * 95) / 100).max(i0 + 1).min(len);
+    Some((avg(&pixels[o0..o1]), avg(&pixels[i0..i1])))
 }
 
 fn ingredient_json(raw: &str) -> Option<Value> {
@@ -618,21 +666,27 @@ mod tests {
             "draconium_singularity"
         );
         assert_eq!(suggest_slug("#c:storage_blocks/steel"), "steel_singularity");
-        let (en, ru) = suggest_names(Some("Draconium Ingot"), Some("Дракониевый слиток"));
+        let (en, ru) = suggest_names(
+            "draconicevolution:draconium_ingot",
+            Some("Дракониевый слиток"),
+            Some("Дракониевый слиток"),
+        );
         assert_eq!(en.as_deref(), Some("Draconium Singularity"));
-        assert_eq!(ru.as_deref(), Some("Сингулярность: Дракониевый"));
+        assert_eq!(ru.as_deref(), Some("Сингулярность: Дракониевый слиток"));
 
         let mut rgba = Vec::new();
-        // 5 dark purple + 5 bright violet pixels + 1 transparent
-        for _ in 0..5 {
-            rgba.extend_from_slice(&[60, 30, 120, 255]);
+        // 8 muted brown bowl pixels + 2 vivid dark red + 2 vivid bright red soup pixels
+        for _ in 0..8 {
+            rgba.extend_from_slice(&[110, 75, 50, 255]);
         }
-        for _ in 0..5 {
-            rgba.extend_from_slice(&[170, 95, 240, 255]);
+        for _ in 0..2 {
+            rgba.extend_from_slice(&[150, 25, 35, 255]);
         }
-        rgba.extend_from_slice(&[0, 0, 0, 0]);
+        for _ in 0..2 {
+            rgba.extend_from_slice(&[215, 45, 55, 255]);
+        }
         let (outer, inner) = sample_icon_colors(&rgba).unwrap();
-        assert_eq!(outer, [60, 30, 120]);
-        assert_eq!(inner, [170, 95, 240]);
+        assert_eq!(outer, [150, 25, 35]);
+        assert_eq!(inner, [215, 45, 55]);
     }
 }

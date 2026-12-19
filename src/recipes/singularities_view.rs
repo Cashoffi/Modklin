@@ -385,9 +385,13 @@ impl SingularitiesView {
                                 let (en, ru) = registry
                                     .and_then(|r| r.entries.iter().find(|e| e.id == s.ingredient))
                                     .map(|e| {
-                                        suggest_names(e.names.display(false), e.names.display(true))
+                                        suggest_names(
+                                            &s.ingredient,
+                                            e.names.display(false),
+                                            e.names.display(true),
+                                        )
                                     })
-                                    .unwrap_or_else(|| suggest_names(Some(&s.ingredient), None));
+                                    .unwrap_or_else(|| suggest_names(&s.ingredient, None, None));
                                 if let Some(v) = en {
                                     s.names.insert("en_us".into(), v);
                                 }
@@ -454,7 +458,7 @@ impl SingularitiesView {
                     {
                         s.mod_condition = ns.to_owned();
                     }
-                    let (en, ru) = suggest_names(en_name.as_deref(), ru_name.as_deref());
+                    let (en, ru) = suggest_names(&id, en_name.as_deref(), ru_name.as_deref());
                     if s.names.get("en_us").is_none_or(|v| v.trim().is_empty())
                         && let Some(v) = en
                     {
