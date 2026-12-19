@@ -1620,10 +1620,15 @@ impl ConfigEditor {
                 return;
             }
             if self.singularities.open {
-                if self
-                    .singularities
-                    .show(ui, t, &self.recipe_view, &assets, writable && !busy)
-                {
+                if self.singularities.show(
+                    ui,
+                    t,
+                    &mut self.recipe_view,
+                    &assets,
+                    self.registry.index.as_ref(),
+                    &project.files,
+                    writable && !busy,
+                ) {
                     self.singularities.open = false;
                 }
                 return;

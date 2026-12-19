@@ -1,12 +1,23 @@
 //! UI tool for creating and editing custom AvaritiaNeo JSON singularities.
 use super::{RecipeView, Source};
 use crate::{
+    item_picker::ItemPickerWidget,
     locale::Text,
+    project::ProjectFile,
+    registry::Registry,
     singularities::{CustomSingularity, SingularityProject},
     ui::mc_theme::{choice, mc_button},
 };
 use eframe::egui::*;
-use std::path::PathBuf;
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const LAYER_0: &str = "assets/avaritia/textures/item/singularity/singularity_layer_0.png";
+const LAYER_1: &str = "assets/avaritia/textures/item/singularity/singularity_layer_1.png";
+const UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
 
 #[derive(Default)]
 pub struct SingularitiesView {
@@ -19,13 +30,70 @@ pub struct SingularitiesView {
     error: String,
     just_saved: bool,
     lang_locale: String,
+    layers_loaded: bool,
+    layers: Option<(TextureHandle, TextureHandle)>,
 }
 
-fn paint_singularity(p: &Painter, rect: Rect, outer: [u8; 3], inner: [u8; 3]) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.45;
+fn decode_first_frame(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let frame_h = h.min(w);
+    let cropped = image::imageops::crop_imm(&img, 0, 0, w, frame_h).to_image();
+    Some(ColorImage::from_rgba_unmultiplied(
+        [w as usize, frame_h as usize],
+        cropped.as_raw(),
+    ))
+}
+
+fn load_layers_from_mods(game: &Path) -> Option<(ColorImage, ColorImage)> {
+    let mods_dir = game.join("mods");
+    let entries = fs::read_dir(mods_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jar") {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(mut zip) = zip::ZipArchive::new(file) else {
+            continue;
+        };
+        let mut read_entry = |name: &str| -> Option<ColorImage> {
+            let mut z = zip.by_name(name).ok()?;
+            if z.size() > 2 * 1024 * 1024 {
+                return None;
+            }
+            let mut buf = Vec::new();
+            z.read_to_end(&mut buf).ok()?;
+            decode_first_frame(&buf)
+        };
+        if let (Some(l0), Some(l1)) = (read_entry(LAYER_0), read_entry(LAYER_1)) {
+            return Some((l0, l1));
+        }
+    }
+    None
+}
+
+fn paint_singularity(
+    p: &Painter,
+    rect: Rect,
+    outer: [u8; 3],
+    inner: [u8; 3],
+    layers: Option<&(TextureHandle, TextureHandle)>,
+) {
     let out_col = Color32::from_rgb(outer[0], outer[1], outer[2]);
     let in_col = Color32::from_rgb(inner[0], inner[1], inner[2]);
+    if let Some((l0, l1)) = layers {
+        p.image(l0.id(), rect, UV, out_col);
+        p.image(l1.id(), rect, UV, in_col);
+        return;
+    }
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.45;
     p.circle_filled(c, r, out_col);
     p.circle_stroke(c, r, Stroke::new(1.5_f32, Color32::from_white_alpha(60)));
     p.circle_filled(c, r * 0.58, in_col);
@@ -33,40 +101,53 @@ fn paint_singularity(p: &Painter, rect: Rect, outer: [u8; 3], inner: [u8; 3]) {
 }
 
 impl SingularitiesView {
-    fn ensure_loaded(&mut self, game: &PathBuf) {
-        if &self.root == game {
-            return;
-        }
-        self.root = game.clone();
-        match SingularityProject::load(game) {
-            Ok(p) => {
-                self.saved = p.clone();
-                self.project = p;
-                self.error.clear();
+    fn ensure_loaded(&mut self, ctx: &Context, game: &PathBuf) {
+        if &self.root != game {
+            self.root = game.clone();
+            self.layers = None;
+            self.layers_loaded = false;
+            match SingularityProject::load(game) {
+                Ok(p) => {
+                    self.saved = p.clone();
+                    self.project = p;
+                    self.error.clear();
+                }
+                Err(e) => {
+                    self.project = SingularityProject::default();
+                    self.saved = SingularityProject::default();
+                    self.error = e.to_string();
+                }
             }
-            Err(e) => {
-                self.project = SingularityProject::default();
-                self.saved = SingularityProject::default();
-                self.error = e.to_string();
+            self.selected = 0;
+            self.just_saved = false;
+            if self.lang_locale.is_empty() {
+                self.lang_locale = "ru_ru".into();
             }
         }
-        self.selected = 0;
-        self.just_saved = false;
-        if self.lang_locale.is_empty() {
-            self.lang_locale = "ru_ru".into();
+        if !self.layers_loaded {
+            self.layers_loaded = true;
+            if let Some((l0, l1)) = load_layers_from_mods(game) {
+                let t0 = ctx.load_texture("avaritia_sing_layer_0", l0, TextureOptions::NEAREST);
+                let t1 = ctx.load_texture("avaritia_sing_layer_1", l1, TextureOptions::NEAREST);
+                self.layers = Some((t0, t1));
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         t: &Text,
-        view: &RecipeView,
+        view: &mut RecipeView,
         assets: &Source,
+        registry: Option<&Registry>,
+        files: &[ProjectFile],
         writable: bool,
     ) -> bool {
         let profile = view.profile;
-        self.ensure_loaded(&assets.game);
+        view.poll(ui.ctx());
+        self.ensure_loaded(ui.ctx(), &assets.game);
         let l = t.singularities();
         let common = t.stages();
         let dirty = self.project != self.saved;
@@ -126,7 +207,11 @@ impl SingularitiesView {
             return back;
         }
 
-        let (mut left, mut right, _) = crate::config_editor::list_layout(ui, t, false, l.add);
+        let layers = self.layers.as_ref();
+        let mut visible_icons: Vec<(String, String)> = Vec::new();
+        let (mut left, mut center, _add_empty) =
+            crate::config_editor::list_layout(ui, t, self.project.singularities.is_empty(), l.add);
+
         left.scope(|ui| {
             if ui.add(mc_button(l.add).emerald()).clicked() {
                 let mut n = self.project.singularities.len() + 1;
@@ -149,7 +234,13 @@ impl SingularitiesView {
                     for (i, s) in self.project.singularities.iter().enumerate() {
                         ui.horizontal(|ui| {
                             let (sr, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
-                            paint_singularity(ui.painter(), sr, s.color_outer, s.color_inner);
+                            paint_singularity(
+                                ui.painter(),
+                                sr,
+                                s.color_outer,
+                                s.color_inner,
+                                layers,
+                            );
                             let selected = i == self.selected;
                             if ui
                                 .add(mc_button(&s.id).selected(selected))
@@ -172,84 +263,150 @@ impl SingularitiesView {
             }
         });
 
-        right.scope(|ui| {
+        center.scope(|ui| {
             let Some(s) = self.project.singularities.get_mut(self.selected) else {
                 crate::config_editor::empty_card(ui, 120., |ui| {
                     ui.label(l.empty);
                 });
                 return;
             };
-            ScrollArea::vertical()
-                .id_salt("singularity_editor")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (pr, _) = ui.allocate_exact_size(Vec2::splat(52.), Sense::hover());
-                        paint_singularity(ui.painter(), pr, s.color_outer, s.color_inner);
-                        ui.vertical(|ui| {
-                            ui.checkbox(&mut s.enabled, l.enabled);
-                            ui.weak(format!("item.avaritia.{}", s.id));
+            let wide = registry.is_some() && ui.available_width() >= 680.;
+            let draw_form = |ui: &mut Ui,
+                             s: &mut CustomSingularity,
+                             visible_icons: &mut Vec<(String, String)>,
+                             lang_locale: &mut String| {
+                ScrollArea::vertical()
+                    .id_salt("singularity_editor")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (pr, _) = ui.allocate_exact_size(Vec2::splat(64.), Sense::hover());
+                            paint_singularity(
+                                ui.painter(),
+                                pr,
+                                s.color_outer,
+                                s.color_inner,
+                                layers,
+                            );
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut s.enabled, l.enabled);
+                                ui.weak(format!("item.avaritia.{}", s.id));
+                            });
                         });
-                    });
-                    ui.add_space(6.);
+                        ui.add_space(6.);
 
-                    ui.label(l.id);
-                    ui.add(
-                        TextEdit::singleline(&mut s.id)
-                            .hint_text("steel_singularity")
-                            .desired_width(300.),
-                    );
+                        ui.label(l.id);
+                        ui.add(
+                            TextEdit::singleline(&mut s.id)
+                                .hint_text("steel_singularity")
+                                .desired_width(300.),
+                        );
 
-                    ui.add_space(6.);
-                    ui.horizontal(|ui| {
-                        ui.label(l.color_outer);
-                        ui.color_edit_button_srgb(&mut s.color_outer);
-                        ui.add_space(12.);
-                        ui.label(l.color_inner);
-                        ui.color_edit_button_srgb(&mut s.color_inner);
-                    });
+                        ui.add_space(6.);
+                        ui.horizontal(|ui| {
+                            ui.label(l.color_outer);
+                            ui.color_edit_button_srgb(&mut s.color_outer);
+                            ui.add_space(12.);
+                            ui.label(l.color_inner);
+                            ui.color_edit_button_srgb(&mut s.color_inner);
+                        });
 
-                    ui.add_space(6.);
-                    ui.label(l.ingredient);
-                    ui.add(
-                        TextEdit::singleline(&mut s.ingredient)
-                            .hint_text("#c:storage_blocks/steel")
-                            .desired_width(340.),
-                    );
+                        ui.add_space(6.);
+                        ui.label(l.ingredient);
+                        ui.horizontal(|ui| {
+                            let (slot, _) =
+                                ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
+                            crate::ui::mc_theme::mc_slot(ui.painter(), slot, false, false);
+                            if !s.ingredient.is_empty() && !s.ingredient.starts_with('#') {
+                                visible_icons.push((s.ingredient.clone(), String::new()));
+                                if let Some(Some(tex)) = view.textures.get(&s.ingredient) {
+                                    ui.painter().image(
+                                        tex.id(),
+                                        slot.shrink(3.),
+                                        UV,
+                                        Color32::WHITE,
+                                    );
+                                }
+                            }
+                            ui.add(
+                                TextEdit::singleline(&mut s.ingredient)
+                                    .hint_text("#c:storage_blocks/steel")
+                                    .desired_width(260.),
+                            );
+                        });
 
-                    ui.add_space(6.);
-                    ui.horizontal(|ui| {
-                        ui.label(l.cost);
-                        ui.add(DragValue::new(&mut s.cost).range(1..=100_000));
-                    });
+                        ui.add_space(6.);
+                        ui.horizontal(|ui| {
+                            ui.label(l.cost);
+                            ui.add(DragValue::new(&mut s.cost).range(1..=100_000));
+                        });
 
-                    ui.add_space(6.);
-                    ui.label(l.mod_condition);
-                    ui.add(
-                        TextEdit::singleline(&mut s.mod_condition)
-                            .hint_text("mekanism")
-                            .desired_width(220.),
-                    );
+                        ui.add_space(6.);
+                        ui.label(l.mod_condition);
+                        ui.add(
+                            TextEdit::singleline(&mut s.mod_condition)
+                                .hint_text("mekanism")
+                                .desired_width(220.),
+                        );
 
-                    ui.add_space(6.);
-                    ui.label(l.name);
-                    ui.horizontal(|ui| {
-                        for loc in ["ru_ru", "en_us"] {
-                            choice(ui, &mut self.lang_locale, loc.to_owned(), loc);
+                        ui.add_space(6.);
+                        ui.label(l.name);
+                        ui.horizontal(|ui| {
+                            for loc in ["ru_ru", "en_us"] {
+                                choice(ui, lang_locale, loc.to_owned(), loc);
+                            }
+                        });
+                        let name_val = s.names.entry(lang_locale.clone()).or_default();
+                        ui.add(TextEdit::singleline(name_val).desired_width(300.));
+
+                        if let Err(field) = s.validate() {
+                            ui.add_space(6.);
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!("{}: {field}", l.invalid),
+                            );
                         }
                     });
-                    let name_val = s.names.entry(self.lang_locale.clone()).or_default();
-                    ui.add(TextEdit::singleline(name_val).desired_width(300.));
-
-                    if let Err(field) = s.validate() {
-                        ui.add_space(6.);
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            format!("{}: {field}", l.invalid),
-                        );
-                    }
+            };
+            let draw_picker = |ui: &mut Ui,
+                               reg: &Registry,
+                               s: &mut CustomSingularity,
+                               visible_icons: &mut Vec<(String, String)>,
+                               picker_h: f32| {
+                let selection = ItemPickerWidget {
+                    id: "singularity_item_picker",
+                    registry: reg,
+                    files,
+                    textures: &view.textures,
+                    height: picker_h,
+                    tags: true,
+                    enabled: writable,
+                    selected: Some(s.ingredient.as_str()),
+                }
+                .show(ui, t);
+                let picked = selection.picked.map(|entry| entry.id.clone());
+                for entry in selection.visible {
+                    visible_icons.push((entry.id.clone(), entry.source.to_string()));
+                }
+                if let Some(id) = picked {
+                    s.ingredient = id;
+                }
+            };
+            if wide && let Some(reg) = registry {
+                let h = (ui.available_height() - 12.).max(280.);
+                ui.columns(2, |cols| {
+                    draw_form(&mut cols[0], s, &mut visible_icons, &mut self.lang_locale);
+                    draw_picker(&mut cols[1], reg, s, &mut visible_icons, h);
                 });
+            } else {
+                draw_form(ui, s, &mut visible_icons, &mut self.lang_locale);
+                if let Some(reg) = registry {
+                    ui.separator();
+                    draw_picker(ui, reg, s, &mut visible_icons, 240.);
+                }
+            }
         });
 
+        view.load_icons(ui.ctx(), assets, visible_icons);
         back
     }
 }
