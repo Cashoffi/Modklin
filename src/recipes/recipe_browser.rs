@@ -22,6 +22,93 @@ fn slot_summary(slot: &Slot, display: &crate::recipe_ir::OutputDisplay) -> Strin
     volume
 }
 
+/// Extracts per-recipe dynamic labels from `raw_json` and slot variant components
+/// so cards never rely on text baked into a category's first-recipe JEI background.
+fn dynamic_captions(raw: Option<&serde_json::Value>, slots: &[Slot]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |label: String, value: String| {
+        let value = value.trim().to_owned();
+        if !value.is_empty()
+            && out.len() < 8
+            && !out.iter().any(|(k, v)| k == &label && v == &value)
+        {
+            out.push((label, value));
+        }
+    };
+    if let Some(obj) = raw.and_then(serde_json::Value::as_object) {
+        const NAMED_KEYS: &[&str] = &[
+            "structure",
+            "biome",
+            "entity",
+            "dimension",
+            "constellation",
+            "focus_constellation",
+            "required_constellation",
+            "required_biome",
+        ];
+        for &key in NAMED_KEYS {
+            let Some(val) = obj.get(key) else {
+                continue;
+            };
+            let text = if let Some(s) = val.as_str() {
+                Some(s.to_owned())
+            } else if let Some(tag) = val["tag"].as_str() {
+                Some(format!("#{}", tag.trim_start_matches('#')))
+            } else if let Some(id) = val["id"].as_str() {
+                Some(id.to_owned())
+            } else {
+                val["location"].as_str().map(str::to_owned)
+            };
+            if let Some(t) = text {
+                push(key.replace('_', " "), t);
+            }
+        }
+        for key in ["requirements", "max_requirements"] {
+            if let Some(req) = obj.get(key).and_then(serde_json::Value::as_object) {
+                let mut parts = Vec::new();
+                for (k, v) in req {
+                    if let Some(n) = v.as_f64() {
+                        if key == "max_requirements" && n < 0. {
+                            continue;
+                        }
+                        if (n - n.round()).abs() < 1e-6 {
+                            parts.push(format!("{k} {}", n.round() as i64));
+                        } else {
+                            parts.push(format!("{k} {n}"));
+                        }
+                    } else if let Some(b) = v.as_bool() {
+                        parts.push(format!("{k} {b}"));
+                    }
+                }
+                if !parts.is_empty() {
+                    push(key.replace('_', " "), parts.join(" · "));
+                }
+            }
+        }
+    }
+    for slot in slots {
+        let Some(variants) = slot
+            .extra
+            .get("variants")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for variant in variants {
+            let Some(comps) = variant["components"].as_object() else {
+                continue;
+            };
+            for (comp_key, comp_val) in comps {
+                if let Some(text) = comp_val["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let short = comp_key.rsplit(':').next().unwrap_or(comp_key);
+                    push(short.replace('_', " "), text.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
 // Keep display coordinates separate from the slot order and JSON patch targets.
 fn card_positions(slots: &[Slot], width: i32) -> Vec<(i32, i32)> {
     let mut placed: Vec<(i32, i32)> = Vec::with_capacity(slots.len());
@@ -2103,6 +2190,9 @@ impl RecipeView {
                 } else {
                     vec![]
                 };
+                let captions =
+                    dynamic_captions(active_json.as_ref().or(r.raw_json.as_ref()), &b.slots);
+                let mut used_universal_bg = false;
                 let inner_frame = Frame::new()
                     .fill(EMI_SURFACE)
                     .stroke(Stroke::new(1.5_f32, Color32::from_gray(24)))
@@ -2110,6 +2200,51 @@ impl RecipeView {
                     .show(ui, |ui| {
                         *ui.visuals_mut() = crate::design::visuals(false);
                         ui.set_width(ui.available_width());
+                        if b.slots.is_empty() && !b.creating() {
+                            ui.vertical(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(70, 56, 36),
+                                    t.recipe_layout_info[0],
+                                );
+                                ui.label(
+                                    RichText::new(t.recipe_layout_info[1])
+                                        .size(11.5)
+                                        .color(EMI_INK),
+                                );
+                                if let Some(station) = r
+                                    .station_type
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty() && *s != c.id)
+                                {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {station}",
+                                            t.recipe_layout_info[5]
+                                        ))
+                                        .monospace()
+                                        .size(11.)
+                                        .color(EMI_INK),
+                                    );
+                                }
+                                for (k, v) in &captions {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{k}:"))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(EMI_INK),
+                                        );
+                                        ui.label(
+                                            RichText::new(v)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(40, 40, 40)),
+                                        );
+                                    });
+                                }
+                            });
+                            return;
+                        }
                         let mut size = if let Some(g) = b.grid {
                             vec2((g.width * 18 + 44) as f32, (g.height * 18) as f32)
                         } else {
@@ -2372,11 +2507,14 @@ impl RecipeView {
                                 .is_none_or(|image| image.needs_frame(s, c.width, c.height))
                         };
                         let is_crafting = recipe_dump::is_crafting_category(&c.id);
-                        let reference = if c.frame_slots.is_empty() {
-                            &c.recipes[0].slots
-                        } else {
-                            &c.frame_slots
-                        };
+                        // Never fall back to recipes[0].slots — that leaks the first recipe's geometry onto others.
+                        let reference = c.frame_slots.as_slice();
+                        used_universal_bg = bg.is_none()
+                            && atlas.is_none()
+                            && !occult
+                            && !apparatus
+                            && b.grid.is_none()
+                            && !b.slots.is_empty();
                         let dynamic = !occult
                             && bg.is_some()
                             && (moved
@@ -2909,6 +3047,41 @@ impl RecipeView {
                         slots_changed |= changed;
                     });
                 let _ = inner_frame;
+                if !b.slots.is_empty()
+                    && (!captions.is_empty() || r.layout_match.is_some() || used_universal_bg)
+                {
+                    ui.add_space(4.);
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(m) = r.layout_match.as_deref() {
+                            let label = match m {
+                                "signature" => Some(t.recipe_layout_info[2]),
+                                "output_unique" => Some(t.recipe_layout_info[3]),
+                                _ => None,
+                            };
+                            if let Some(text) = label {
+                                ui.label(
+                                    RichText::new(text)
+                                        .size(11.)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                        } else if used_universal_bg {
+                            ui.label(
+                                RichText::new(t.recipe_layout_info[4])
+                                    .size(11.)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                        for (k, v) in &captions {
+                            ui.label(
+                                RichText::new(format!("{k}: {v}"))
+                                    .monospace()
+                                    .size(11.)
+                                    .color(mc::GOLD),
+                            );
+                        }
+                    });
+                }
 
                 if assembly_changed && let Some(raw) = &active_json {
                     self.draft.custom = serde_json::to_string_pretty(raw).unwrap();
@@ -5437,5 +5610,34 @@ mod tests {
         assert_eq!(format_ticks_seconds(10), "0.5");
         assert_eq!(format_ticks_seconds(5), "0.25");
         assert_eq!(format_ticks_seconds(1), "0.05");
+    }
+
+    #[test]
+    fn dynamic_captions_extracts_structure_variant_and_requirements() {
+        let raw = serde_json::json!({
+            "type": "demo:locate_structure",
+            "structure": {"tag": "demo:wilden_den"},
+            "requirements": {"arcana": 32.5, "eterna": 100.0},
+            "max_requirements": {"arcana": -1, "quanta": 13.5}
+        });
+        let slot: Slot = serde_json::from_value(serde_json::json!({
+            "kind": "item",
+            "role": "output",
+            "x": 85,
+            "y": 9,
+            "width": 18,
+            "height": 18,
+            "entries": ["demo:wayfinder"],
+            "variants": [{
+                "id": "demo:wayfinder",
+                "components": {"demo:wayfinder_data": {"text": "Wilden Den"}}
+            }]
+        }))
+        .unwrap();
+        let captions = dynamic_captions(Some(&raw), &[slot]);
+        assert!(captions.contains(&("structure".into(), "#demo:wilden_den".into())));
+        assert!(captions.contains(&("requirements".into(), "arcana 32.5 · eterna 100".into())));
+        assert!(captions.contains(&("max requirements".into(), "quanta 13.5".into())));
+        assert!(captions.contains(&("wayfinder data".into(), "Wilden Den".into())));
     }
 }

@@ -104,6 +104,10 @@ pub struct Recipe {
     #[serde(default)]
     pub source: Source,
     #[serde(default)]
+    pub layout_match: Option<String>,
+    #[serde(default)]
+    pub station_type: Option<String>,
+    #[serde(default)]
     pub raw_json: Deferred<Option<serde_json::Value>>,
     pub raw_json_error: Option<String>,
     pub id: String,
@@ -877,6 +881,8 @@ pub fn static_recipe(
     let height = slots.iter().map(|s| s.y + 18).max().unwrap_or(54);
     category.recipes.push(Recipe {
         source: Source::Legacy,
+        layout_match: None,
+        station_type: None,
         raw_json: Default::default(),
         raw_json_error: None,
         id: ir.id.clone(),

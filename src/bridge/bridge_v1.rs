@@ -940,7 +940,14 @@ fn is_fallback_slots(slots: &[recipe_dump::Slot], layout: &Layout) -> bool {
         }
         if s.role == "output" {
             saw_output = true;
-            s.x == 90 && s.y == 18 && s.width == 18 && s.height == 18
+            // Dumper fallback outputs sit on the generic 18px grid at x >= 72
+            // (e.g. items at (90, 18), fluids at (90, 72)) or static_recipe grid (x = 72+i%3*18).
+            s.x >= 72
+                && s.y >= 0
+                && s.x % 18 == 0
+                && s.y % 18 == 0
+                && s.width == 18
+                && s.height == 18
         } else {
             s.x >= 0
                 && s.y >= 0
@@ -1356,6 +1363,14 @@ impl Snapshot {
                 }
             }
             let r = category.recipes.last_mut().unwrap();
+            r.layout_match = row["layout_match"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            r.station_type = row["station_type"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let mut positioned = false;
             let mut recovered = false;
             if let Some(slots @ Value::Array(_)) = viewer_slots
@@ -2237,4 +2252,108 @@ fn incomplete_machine_slots_use_registry_ingredients_and_tanks() {
         assert_eq!(r.source, Source::RecipeManager);
     }
     assert_eq!(recipe("modklin_bridge:jei/demo").source, Source::Unknown);
+}
+
+#[test]
+fn fallback_fluid_output_aligns_to_tank_layout_and_keeps_layout_match() {
+    let recipes = json!([
+        {
+            "id": "demo:fluidize/block",
+            "source": "recipe_manager",
+            "recipe_type": "demo:fluidizersolid",
+            "station_type": "demo:fluidizer",
+            "category_id": null,
+            "slots": [
+                {"kind": "item", "role": "input", "x": 0, "y": 0, "width": 18, "height": 18, "entries": ["demo:uranium_block"]},
+                {"kind": "fluid", "role": "output", "x": 90, "y": 72, "width": 18, "height": 18, "amount": 9000, "entries": ["demo:yellorium"]}
+            ],
+            "raw_json": {"type": "demo:fluidizersolid"}
+        },
+        {
+            "id": "demo:altar/pick",
+            "source": "recipe_manager",
+            "recipe_type": "demo:altar_crafting",
+            "station_type": "demo:altar_crafting",
+            "category_id": "demo:altar_crafting",
+            "layout_match": "output_unique",
+            "slots": [
+                {"kind": "item", "role": "input", "x": 10, "y": 10, "width": 18, "height": 18, "entries": ["demo:stick"]},
+                {"kind": "item", "role": "output", "x": 60, "y": 10, "width": 18, "height": 18, "entries": ["demo:pick"]}
+            ],
+            "raw_json": {"type": "demo:altar_crafting"}
+        },
+        {
+            "id": "demo:legacy/no_layout_match",
+            "source": "recipe_manager",
+            "recipe_type": "demo:bulk_scribing",
+            "category_id": null,
+            "slots": [],
+            "raw_json": {"type": "demo:bulk_scribing", "id": "demo:scriber"}
+        }
+    ]);
+    let categories = json!([
+        {
+            "id": "demo:fluidizer_solid",
+            "recipe_types": ["demo:fluidizer_solid", "demo:fluidizersolid"],
+            "width": 138,
+            "height": 98,
+            "background_png": "fluidizer.png",
+            "slots": [
+                {"kind": "fluid", "role": "output", "x": 71, "y": 23, "width": 16, "height": 64},
+                {"kind": "item", "role": "input", "x": 25, "y": 46, "width": 18, "height": 18}
+            ]
+        },
+        {
+            "id": "demo:altar_crafting",
+            "recipe_types": ["demo:altar_crafting"],
+            "width": 148,
+            "height": 220,
+            "background_png": "altar.png",
+            "slots": []
+        }
+    ]);
+    let dump = Snapshot {
+        manifest: json!({"mods": [], "capabilities": {"categories": {"status": "ok"}}}),
+        sections: [("recipes", recipes), ("categories", categories)].into(),
+    }
+    .dump(Path::new("."))
+    .unwrap();
+    let find = |id: &str| {
+        dump.categories
+            .iter()
+            .flat_map(|c| &c.recipes)
+            .find(|r| r.id == id)
+            .unwrap()
+    };
+    let fluid = find("demo:fluidize/block");
+    assert_eq!(
+        (
+            fluid.slots[0].x,
+            fluid.slots[0].y,
+            fluid.slots[0].width,
+            fluid.slots[0].height
+        ),
+        (25, 46, 18, 18)
+    );
+    assert_eq!(
+        (
+            fluid.slots[1].x,
+            fluid.slots[1].y,
+            fluid.slots[1].width,
+            fluid.slots[1].height
+        ),
+        (71, 23, 16, 64)
+    );
+    assert!(!fluid.grid_fallback);
+    assert_eq!(fluid.station_type.as_deref(), Some("demo:fluidizer"));
+    assert_eq!(fluid.layout_match, None);
+
+    let altar = find("demo:altar/pick");
+    assert_eq!(altar.layout_match.as_deref(), Some("output_unique"));
+    assert_eq!(altar.station_type.as_deref(), Some("demo:altar_crafting"));
+
+    let legacy = find("demo:legacy/no_layout_match");
+    assert_eq!(legacy.layout_match, None);
+    assert_eq!(legacy.station_type, None);
+    assert!(legacy.slots.is_empty());
 }

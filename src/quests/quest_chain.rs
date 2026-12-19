@@ -1152,6 +1152,8 @@ mod tests {
             id: id.into(),
             category_id: "minecraft:crafting".into(),
             source: Source::RecipeManager,
+            layout_match: None,
+            station_type: None,
             raw_json: Some(json!({"type": "minecraft:crafting_shaped"})).into(),
             raw_json_error: None,
             width: 116,
