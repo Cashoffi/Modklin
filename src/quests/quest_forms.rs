@@ -685,6 +685,12 @@ impl Editor {
                         ui.ctx().copy_text(q.id.clone())
                     }
                 });
+                if let Some(item_id) = crate::quest_chain::quest_target_item(q)
+                    && ui.add(mc_button(res.chain_menu_label).emerald()).clicked()
+                {
+                    self.chain_request = Some((q.id.clone(), item_id));
+                    self.edit(Dialog::None);
+                }
                 shape_picker(self, ui, l, &mut q.shape);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(l.size);

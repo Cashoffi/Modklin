@@ -18,6 +18,8 @@ use std::{
 };
 #[path = "quest_canvas.rs"]
 mod canvas;
+#[path = "quest_chain_view.rs"]
+mod chain_view;
 #[path = "quest_forms.rs"]
 mod forms;
 #[path = "ftb_quests_ui_assets.rs"]
@@ -242,10 +244,12 @@ struct Editor {
     assets: ui_assets::Assets,
     textures: HashMap<String, Option<TextureHandle>>,
     requests: HashSet<String>,
+    chain_request: Option<(String, String)>,
 }
 struct Resources<'a> {
     locales: Vec<String>,
     stage_text: crate::locale::StageText,
+    chain_menu_label: &'static str,
     stages: &'a [String],
     l: &'a L,
     profile: Profile,
@@ -519,6 +523,9 @@ pub struct QuestView {
     saving: Option<Receiver<Saved>>,
     importing: Option<Receiver<Imported>>,
     images: Option<Receiver<Pixels>>,
+    chain_loading: Option<Receiver<(String, String, crate::quest_chain::RecipeGraph)>>,
+    chain: Option<chain_view::ChainModal>,
+    chain_undo: Option<(String, Chapter)>,
     error: String,
     saved: bool,
     #[cfg(test)]
@@ -549,6 +556,23 @@ impl QuestView {
     }
     fn poll(&mut self, ctx: &Context, t: &Text) {
         let l = t.quests();
+        if let Some((qid, item_id, graph)) = ready(&mut self.chain_loading)
+            && let Some(doc) = self.doc.as_ref()
+            && let Some(chapter) = doc.chapters.get(&self.editor.chapter)
+        {
+            let plan = crate::quest_chain::ChainPlan::build(
+                qid,
+                item_id,
+                chapter,
+                &graph,
+                crate::quest_chain::ChainOptions::default(),
+            );
+            self.chain = Some(chain_view::ChainModal {
+                graph,
+                plan,
+                loading: false,
+            });
+        }
         if let Some(result) = ready(&mut self.loading) {
             match result {
                 Ok((doc, files, regs, assets)) => {
@@ -637,7 +661,10 @@ impl QuestView {
         self.poll(ui.ctx(), t);
         let l = t.quests();
         let mut close = false;
-        let waiting = self.loading.is_some() || self.saving.is_some() || self.importing.is_some();
+        let waiting = self.loading.is_some()
+            || self.saving.is_some()
+            || self.importing.is_some()
+            || self.chain_loading.is_some();
         if self.saved && ui.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty()) {
             self.saved = false
         }
@@ -686,6 +713,7 @@ impl QuestView {
         let mut res = Resources {
             locales: doc.settings.locales.clone(),
             stage_text: t.stages(),
+            chain_menu_label: t.quest_chain().menu,
             stages: self.stages.as_deref().unwrap_or_default(),
             l,
             profile: doc.profile,
@@ -973,6 +1001,56 @@ impl QuestView {
         }
         if e.dialog != Dialog::None {
             reset = e.window(ui, area.with_max_x(center.right()), doc, &mut res);
+        }
+        if let Some((qid, item_id)) = e.chain_request.take() {
+            let game = self.root.clone();
+            self.chain = None;
+            self.chain_loading = Some(thread(ui.ctx(), move || {
+                (qid, item_id, crate::quest_chain::RecipeGraph::load(&game))
+            }));
+        }
+        if let Some(modal) = self.chain.as_mut()
+            && let Some(chapter) = doc.chapters.get(&e.chapter)
+        {
+            let (close_chain, apply_chain) = modal.show(
+                ui,
+                area.with_max_x(center.right()),
+                chapter,
+                &mut res,
+                &t.quest_chain(),
+            );
+            if apply_chain {
+                if let Some(chapter) = doc.chapters.get(&e.chapter) {
+                    self.chain_undo = Some((e.chapter.clone(), chapter.clone()));
+                }
+                let mut used = chain_view::used_ids(doc);
+                if let Some(chapter) = doc.chapters.get_mut(&e.chapter) {
+                    crate::quest_chain::apply_to_chapter(&modal.plan, chapter, &mut used);
+                }
+                self.chain = None;
+            } else if close_chain {
+                self.chain = None;
+            }
+        }
+        if let Some((ch_key, _)) = self.chain_undo.as_ref()
+            && ch_key == &e.chapter
+        {
+            let chain_l = t.quest_chain();
+            Area::new(Id::new("ftb_quest_chain_undo"))
+                .anchor(Align2::CENTER_BOTTOM, vec2(0., -14.))
+                .show(ui.ctx(), |ui| {
+                    Frame::new()
+                        .fill(CARD)
+                        .stroke(Stroke::new(1_f32, LINE))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            if ui.add(mc_button(chain_l.undo)).clicked()
+                                && let Some((key, prev)) = self.chain_undo.take()
+                            {
+                                doc.chapters.insert(key, prev);
+                            }
+                        });
+                });
         }
         if e.locale != doc.settings.active_locale {
             view.pack_language.select(&e.locale);

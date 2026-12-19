@@ -945,6 +945,12 @@ impl Editor {
                         self.edit(Dialog::Quest(id.clone()));
                         ui.close()
                     }
+                    if let Some(item_id) = crate::quest_chain::quest_target_item(&c.quests[i])
+                        && menu_row(ui, res.chain_menu_label, ACCENT, design::paint_gear).clicked()
+                    {
+                        self.chain_request = Some((id.clone(), item_id));
+                        ui.close()
+                    }
                     if ui.add(mc_button(l.dep)).clicked() {
                         self.camera.linking = true;
                         self.camera.parent = Some(id);

@@ -97,6 +97,9 @@ mod project;
 mod project_git;
 #[path = "project/project_profile.rs"]
 mod project_profile;
+#[allow(dead_code)]
+#[path = "quests/quest_chain.rs"]
+mod quest_chain;
 #[path = "resources/recipe_assets.rs"]
 mod recipe_assets;
 #[path = "bridge/recipe_dump.rs"]
