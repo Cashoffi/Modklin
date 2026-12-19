@@ -258,13 +258,14 @@ struct Resources<'a> {
     reg: &'a Registry,
     icons: &'a HashMap<String, Option<TextureHandle>>,
     visible: Vec<(String, String)>,
-    ids: HashSet<String>,
+    ids: &'a mut HashSet<String>,
+    titles: &'a TitleIndex,
     quests: Vec<(String, String)>,
     tables: Vec<(i64, String)>,
 }
 impl Resources<'_> {
     fn id(&mut self) -> String {
-        snbt::new_id(&mut self.ids)
+        snbt::new_id(self.ids)
     }
     fn item(&mut self, p: &Painter, r: Rect, id: &str) {
         if let Some(Some(tex)) = self.icons.get(id) {
@@ -272,11 +273,7 @@ impl Resources<'_> {
         } else {
             design::paint_diamond(p, r.shrink(r.width() * 0.16), Color32::GRAY);
             if !id.is_empty() && !self.icons.contains_key(id) {
-                let source = self
-                    .reg
-                    .entries
-                    .iter()
-                    .find(|e| e.id == id)
+                let source = super::resource(self.reg, id)
                     .map(|e| e.source.to_string())
                     .unwrap_or_default();
                 self.visible.push((id.into(), source));
@@ -448,6 +445,7 @@ impl Editor {
 }
 
 fn group_choices(
+    titles: &TitleIndex,
     groups: &[ChapterGroup],
     lang: &Lang,
     locale: &str,
@@ -457,7 +455,7 @@ fn group_choices(
         .chain(groups.iter().map(|g| {
             (
                 g.id.clone(),
-                label(lang, locale, "chapter_group", &g.id, &g.title),
+                titles.label(lang, locale, "chapter_group", &g.id, &g.title),
             )
         }))
         .collect()
@@ -509,8 +507,78 @@ type Loaded = Result<
 type Saved = (ChapterFiles, Result<FtbQuests, String>);
 type Imported = Result<Option<(Target, String)>, String>;
 type Pixels = Vec<(String, Option<image::RgbaImage>)>;
+// Field positions stay stable while editing text. Inserts and removals
+// change the lengths, so refresh the index before the next frame.
+#[derive(Default)]
+struct TitleIndex {
+    lengths: BTreeMap<String, usize>,
+    titles: BTreeMap<String, HashMap<String, usize>>,
+}
+impl TitleIndex {
+    fn refresh(&mut self, lang: &Lang) -> bool {
+        if self.lengths.len() == lang.len()
+            && lang
+                .iter()
+                .all(|(code, fields)| self.lengths.get(code) == Some(&fields.len()))
+        {
+            return false;
+        }
+        self.lengths = lang
+            .iter()
+            .map(|(code, fields)| (code.clone(), fields.len()))
+            .collect();
+        self.titles = lang
+            .iter()
+            .map(|(code, fields)| {
+                let mut index = HashMap::new();
+                for (i, (key, _)) in fields.iter().enumerate() {
+                    if key.ends_with(".title") {
+                        index.entry(key.clone()).or_insert(i);
+                    }
+                }
+                (code.clone(), index)
+            })
+            .collect();
+        true
+    }
+    fn label(
+        &self,
+        lang: &Lang,
+        locale: &str,
+        prefix: &str,
+        id: &str,
+        inline: &Option<String>,
+    ) -> String {
+        if inline.is_some() {
+            return label(lang, locale, prefix, id, inline);
+        }
+        let key = canonical(&format!("{prefix}.{id}.title"));
+        for code in [locale, "en_us"]
+            .into_iter()
+            .chain(lang.keys().map(String::as_str))
+        {
+            if let Some(&i) = self.titles.get(code).and_then(|titles| titles.get(&key)) {
+                let Some((actual, value)) = lang.get(code).and_then(|f| f.get(i)) else {
+                    continue;
+                };
+                if *actual != key {
+                    return label(lang, locale, prefix, id, inline);
+                }
+                if let V::String(text) = value
+                    && !text.trim().is_empty()
+                {
+                    return text.clone();
+                }
+            }
+        }
+        id.into()
+    }
+}
 #[derive(Default)]
 pub struct QuestView {
+    titles: TitleIndex,
+    missing: HashMap<String, usize>,
+    used_ids: Option<HashSet<String>>,
     stages: Option<Vec<String>>,
     pub open: bool,
     root: PathBuf,
@@ -587,6 +655,9 @@ impl QuestView {
                     self.editor.preview = 2;
                     self.files = files;
                     self.regs = regs;
+                    self.titles = Default::default();
+                    self.missing.clear();
+                    self.used_ids = None;
                     self.doc = Some(doc)
                 }
                 Err(e) => self.error = format!("{} · {e}", l.loaderror),
@@ -596,6 +667,9 @@ impl QuestView {
             self.files = files;
             match result {
                 Ok(doc) => {
+                    self.titles = Default::default();
+                    self.missing.clear();
+                    self.used_ids = None;
                     self.doc = Some(doc);
                     self.saved = true;
                     self.chain_undo = None;
@@ -607,6 +681,7 @@ impl QuestView {
             match result {
                 Ok(Some((target, path))) => {
                     self.editor.textures.remove(&path);
+                    self.used_ids = None;
                     self.editor
                         .imported(self.doc.as_mut().unwrap(), target, path)
                 }
@@ -725,7 +800,11 @@ impl QuestView {
             view.pack_language.dirty = false;
         }
         let empty = Registry::default();
+        if self.titles.refresh(&doc.lang) {
+            self.missing.clear();
+        }
         let mut res = Resources {
+            titles: &self.titles,
             locales: doc.settings.locales.clone(),
             stage_text: t.stages(),
             chain_menu_label: t.quest_chain().menu,
@@ -737,54 +816,65 @@ impl QuestView {
             reg: registry.unwrap_or(&empty),
             icons: &view.textures,
             visible: vec![],
-            ids: doc.ids().map(str::to_ascii_uppercase).collect(),
+            ids: self
+                .used_ids
+                .get_or_insert_with(|| doc.ids().map(str::to_ascii_uppercase).collect()),
             quests: vec![],
             tables: vec![],
         };
         if matches!(e.dialog, Dialog::Links(_) | Dialog::Image(_))
             || matches!(e.dialog, Dialog::Quest(_))
         {
-            // Index each locale once, including large quest books.
-            let mut names = HashMap::new();
-            for locale in [doc.fallback(), &e.locale] {
-                if let Some(fields) = doc.lang.get(locale) {
-                    for (key, value) in fields {
-                        if let Some(id) = key
-                            .strip_prefix("quest.")
-                            .and_then(|s| s.strip_suffix(".title"))
-                            && let V::String(name) = value
-                            && !name.is_empty()
-                        {
-                            names.insert(id, name);
-                        }
-                    }
-                }
-            }
+            // The compact quest window only uses names for linked quests.
+            // Build the full choice list when a selector is available.
+            let selected = match &e.dialog {
+                Dialog::Quest(id) if !e.properties => doc
+                    .chapters
+                    .get(&e.chapter)
+                    .and_then(|c| c.quests.iter().find(|q| q.id == *id)),
+                _ => None,
+            };
+            let fallback = doc.fallback();
             for q in doc.chapters.values().flat_map(|c| &c.quests) {
+                if let Some(current) = selected
+                    && !current.dependencies.contains(&q.id)
+                    && !q.dependencies.contains(&current.id)
+                {
+                    continue;
+                }
                 let name = q
                     .title
                     .as_ref()
                     .or_else(|| {
-                        names
-                            .get(format!("{:0>16}", q.id.to_ascii_uppercase()).as_str())
-                            .copied()
+                        let key = canonical(&format!("quest.{}.title", q.id));
+                        [e.locale.as_str(), fallback].into_iter().find_map(|code| {
+                            let i = *res.titles.titles.get(code)?.get(&key)?;
+                            match doc.lang.get(code)?.get(i)? {
+                                (actual, V::String(text)) if actual == &key && !text.is_empty() => {
+                                    Some(text)
+                                }
+                                _ => None,
+                            }
+                        })
                     })
                     .unwrap_or(&q.id);
                 res.quests.push((q.id.clone(), name.clone()));
             }
         }
-        for table in doc.reward_tables.values() {
-            if let Some(id) = snbt::parse_id(&table.id) {
-                res.tables.push((
-                    id,
-                    label(
-                        &doc.lang,
-                        &e.locale,
-                        "reward_table",
-                        &table.id,
-                        &table.title,
-                    ),
-                ))
+        if e.tables || matches!(e.dialog, Dialog::Quest(_)) {
+            for table in doc.reward_tables.values() {
+                if let Some(id) = snbt::parse_id(&table.id) {
+                    res.tables.push((
+                        id,
+                        self.titles.label(
+                            &doc.lang,
+                            &e.locale,
+                            "reward_table",
+                            &table.id,
+                            &table.title,
+                        ),
+                    ))
+                }
             }
         }
         let mut save = false;
@@ -939,6 +1029,7 @@ impl QuestView {
                     .clicked()
                 {
                     e.add_chapter(doc, l);
+                    res.ids.insert(doc.chapters[&e.chapter].id.clone());
                 }
             });
         }
@@ -951,7 +1042,12 @@ impl QuestView {
             .fill(CARD)
             .inner_margin(3)
             .show(&mut lang, |ui| {
-                let settings = view.pack_language.compact(ui, t, |code| doc.missing(code));
+                let settings = view.pack_language.compact(ui, t, |code| {
+                    *self
+                        .missing
+                        .entry(code.to_owned())
+                        .or_insert_with(|| doc.missing(code))
+                });
                 if e.locale != settings.active_locale {
                     e.renaming = None;
                     e.locale = settings.active_locale.clone();
@@ -977,7 +1073,11 @@ impl QuestView {
                 Sense::click_and_drag(),
             );
         }
+        let creating = e.creating.is_some();
         e.creation_dialog(ui, area, doc, l);
+        if creating && e.creating.is_none() {
+            res.ids.extend(doc.ids().map(str::to_ascii_uppercase));
+        }
         let mut reset = None;
         if let Some(r) = right {
             let mut c = child(ui, "quest_picker", r);
@@ -1041,6 +1141,7 @@ impl QuestView {
                 let mut used = chain_view::used_ids(doc);
                 if let Some(chapter) = doc.chapters.get_mut(&e.chapter) {
                     crate::quest_chain::apply_to_chapter(&modal.plan, chapter, &mut used);
+                    res.ids.extend(used);
                 }
                 self.chain = None;
             } else if close_chain {
@@ -1067,6 +1168,7 @@ impl QuestView {
                                     && let Some((key, prev)) = self.chain_undo.take()
                                 {
                                     doc.chapters.insert(key, prev);
+                                    res.ids.extend(doc.ids().map(str::to_ascii_uppercase));
                                 }
                                 if ui.add(mc_button("×")).clicked() {
                                     self.chain_undo = None;
@@ -1234,7 +1336,9 @@ impl Editor {
             }
             ScrollArea::vertical().show(ui, |ui| {
                 for (key, t) in &doc.reward_tables {
-                    let text = label(&doc.lang, &self.locale, "reward_table", &t.id, &t.title);
+                    let text =
+                        res.titles
+                            .label(&doc.lang, &self.locale, "reward_table", &t.id, &t.title);
                     if ui
                         .add(
                             mc_button(&text)
@@ -1251,7 +1355,13 @@ impl Editor {
             return;
         }
         doc.groups.chapter_groups.sort_by_key(|g| g.order_index);
-        let choices = group_choices(&doc.groups.chapter_groups, &doc.lang, &self.locale, l);
+        let choices = group_choices(
+            res.titles,
+            &doc.groups.chapter_groups,
+            &doc.lang,
+            &self.locale,
+            l,
+        );
         ScrollArea::vertical()
             .id_salt("chapter_list")
             .show(ui, |ui| {
@@ -1413,7 +1523,9 @@ impl Editor {
                     }
                     for (n, (_, key)) in keys.iter().enumerate() {
                         let c = &doc.chapters[key];
-                        let name = label(&doc.lang, &self.locale, "chapter", &c.id, &c.title);
+                        let name =
+                            res.titles
+                                .label(&doc.lang, &self.locale, "chapter", &c.id, &c.title);
                         let mut destination = None;
                         let mut swap = None;
                         ui.push_id(key, |ui| {

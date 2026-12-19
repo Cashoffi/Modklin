@@ -450,6 +450,7 @@ impl Editor {
                                 }
                                 let mut group = c.group.clone();
                                 let choices = group_choices(
+                                    res.titles,
                                     &doc.groups.chapter_groups,
                                     &doc.lang,
                                     &self.locale,
@@ -477,7 +478,7 @@ impl Editor {
                             for (id, name) in &res.quests {
                                 if ui.button(name).on_hover_text(id).clicked() {
                                     let link = QuestLink {
-                                        id: snbt::new_id(&mut res.ids),
+                                        id: snbt::new_id(res.ids),
                                         linked_quest: id.clone(),
                                         x: at[0],
                                         y: at[1],

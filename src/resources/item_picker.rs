@@ -23,6 +23,7 @@ pub(crate) fn source_label<'a>(files: &'a [ProjectFile], source: &'a str) -> &'a
 pub(crate) struct RecipeSearch {
     needle: String,
     tags: bool,
+    order: usize,
     indices: Vec<usize>,
 }
 
@@ -278,9 +279,9 @@ impl<'a> ItemPickerWidget<'a> {
             let start = current * page_size;
             (pages, current, start..(start + page_size).min(len))
         };
-        // The compact recipe picker uses EMI order. Favorites and @mod depend
-        // on external lists and are evaluated against their live values.
-        let (pages, current, visible) = if self.id == "recipe_items"
+        // Favorites and @mod depend on external lists that can change between frames.
+        let (pages, current, visible) = if material == 0
+            && !blocks
             && extra.is_none()
             && state.filter == 0
             && mod_query.is_none()
@@ -288,9 +289,9 @@ impl<'a> ItemPickerWidget<'a> {
             let mut cached = self.registry.recipe_search.lock().unwrap();
             if cached
                 .as_ref()
-                .is_none_or(|c| c.needle != needle || c.tags != self.tags)
+                .is_none_or(|c| c.needle != needle || c.tags != self.tags || c.order != order)
             {
-                let indices = self.registry.picker_order[0]
+                let indices = self.registry.picker_order[order]
                     .iter()
                     .copied()
                     .filter(|&i| accept(&self.registry.entries[i]))
@@ -298,6 +299,7 @@ impl<'a> ItemPickerWidget<'a> {
                 *cached = Some(RecipeSearch {
                     needle: needle.clone(),
                     tags: self.tags,
+                    order,
                     indices,
                 });
             }

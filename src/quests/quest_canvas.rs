@@ -573,13 +573,16 @@ impl Editor {
                 }
             }
         }
-        let lookup: HashMap<_, _> = doc
-            .chapters
-            .iter()
-            .filter(|(k, _)| **k != self.chapter)
-            .flat_map(|(_, a)| &a.quests)
-            .map(|q| (q.id.as_str(), q))
-            .collect();
+        let lookup: HashMap<_, _> = if c.quest_links.is_empty() {
+            HashMap::new()
+        } else {
+            doc.chapters
+                .iter()
+                .filter(|(k, _)| **k != self.chapter)
+                .flat_map(|(_, a)| &a.quests)
+                .map(|q| (q.id.as_str(), q))
+                .collect()
+        };
         for (h, id, at, size, name, q) in c
             .quests
             .iter()
@@ -660,7 +663,9 @@ impl Editor {
             if self.camera.zoom >= 0.75
                 && let Some(q) = q
             {
-                let title = label(&doc.lang, &self.locale, "quest", &q.id, &q.title);
+                let title = res
+                    .titles
+                    .label(&doc.lang, &self.locale, "quest", &q.id, &q.title);
                 if title != q.id {
                     let mut job = text::LayoutJob::simple_singleline(
                         title.replace('\n', " "),
@@ -700,7 +705,10 @@ impl Editor {
             if r.contains(hit_point) {
                 hit = Some(h);
                 hover = q
-                    .map(|q| label(&doc.lang, &self.locale, "quest", &q.id, &q.title))
+                    .map(|q| {
+                        res.titles
+                            .label(&doc.lang, &self.locale, "quest", &q.id, &q.title)
+                    })
                     .unwrap_or_else(|| id.clone())
             }
         }
@@ -937,7 +945,13 @@ impl Editor {
                     let id = c.quests[i].id.clone();
                     menu_title(
                         ui,
-                        &label(&doc.lang, &self.locale, "quest", &id, &c.quests[i].title),
+                        &res.titles.label(
+                            &doc.lang,
+                            &self.locale,
+                            "quest",
+                            &id,
+                            &c.quests[i].title,
+                        ),
                         &id,
                         l,
                     );
