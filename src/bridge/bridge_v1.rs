@@ -141,7 +141,7 @@ fn visit_ndjson_stream<F>(
     root: &Path,
     name: &str,
     key: &str,
-    left: &mut usize,
+    mut left: Option<&mut usize>,
     mut on_row: F,
 ) -> Result<(), String>
 where
@@ -204,7 +204,12 @@ where
         if !row.is_object() {
             return Err(format!("{name}:{line_no}"));
         }
-        count(&row, left)?;
+        if let Some(budget) = left.as_deref_mut() {
+            count(&row, budget)?;
+        } else {
+            let mut row_nodes = 500_000;
+            count(&row, &mut row_nodes)?;
+        }
         on_row(row)?;
     }
     Ok(())
@@ -217,7 +222,7 @@ fn read_ndjson_stream(
     left: &mut usize,
 ) -> Result<Value, String> {
     let mut rows = Vec::new();
-    visit_ndjson_stream(root, name, key, left, |row| {
+    visit_ndjson_stream(root, name, key, Some(left), |row| {
         rows.push(row);
         Ok(())
     })?;
@@ -240,7 +245,7 @@ where
     }
     let mut left = MAX_JSON_NODES;
     if c["format"] == "ndjson" || name.ends_with(".ndjson") {
-        visit_ndjson_stream(root, name, "recipes", &mut left, on_row)
+        visit_ndjson_stream(root, name, "recipes", None, on_row)
     } else {
         let mut budget = 128 * 1024 * 1024;
         let b = bytes(root, name, &mut budget)?;
