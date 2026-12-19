@@ -1289,11 +1289,11 @@ impl Snapshot {
                 |station| station == "minecraft:crafting",
             );
             if table && !ir.recipe_type.starts_with("minecraft:") {
-                ir.recipe_type = if row["source"] == "recipe_manager"
-                    && row["id_origin"] != "synthetic"
-                    && crate::recipe_patch::custom_shaped(&ir.raw_json)
-                {
+                let exact_rm = row["source"] == "recipe_manager" && row["id_origin"] != "synthetic";
+                ir.recipe_type = if exact_rm && crate::recipe_patch::custom_shaped(&ir.raw_json) {
                     "minecraft:crafting_shaped"
+                } else if exact_rm && crate::recipe_patch::custom_shapeless(&ir.raw_json) {
+                    "minecraft:crafting_shapeless"
                 } else {
                     "minecraft:crafting_special"
                 }

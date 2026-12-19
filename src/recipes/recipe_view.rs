@@ -1882,6 +1882,8 @@ impl RecipeView {
             self.load_dump(assets.game.clone());
         }
         self.browser.poll(ui.ctx());
+        self.browser
+            .poll_filter(ui.ctx(), &self.my_recipes, registry);
         if self.browser.error.is_some()
             && self.browser.data.is_none()
             && let Some(m) = &mut self.machines
@@ -4209,7 +4211,7 @@ impl RecipeView {
                                     )
                                     .changed()
                                 {
-                                    refilter = true;
+                                    this.browser.schedule_filter(ui.ctx());
                                 }
                                 if !this.browser.query.is_empty()
                                     && crate::design::small_icon_button(

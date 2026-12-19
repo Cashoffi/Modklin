@@ -68,6 +68,25 @@ pub fn custom_shaped(raw: &Value) -> bool {
         && used.len() == keys.len()
 }
 
+pub fn custom_shapeless(raw: &Value) -> bool {
+    let Some(ingredients) = raw["ingredients"].as_array() else {
+        return false;
+    };
+    let result = &raw["result"];
+    if !(result.is_string() || result["id"].is_string() || result["item"].is_string())
+        || ingredients.is_empty()
+        || ingredients.len() > 9
+        || raw.get("pattern").is_some()
+        || raw.get("key").is_some()
+        || requires_raw(raw)
+    {
+        return false;
+    }
+    ingredients
+        .iter()
+        .all(|v| v.is_string() || (v["item"].is_string() ^ v["tag"].is_string()))
+}
+
 pub fn craft_mode(raw: &Value) -> Option<Kind> {
     match raw["type"].as_str()? {
         "minecraft:crafting_shaped" | "crafting_shaped" => Some(Kind::Shaped),

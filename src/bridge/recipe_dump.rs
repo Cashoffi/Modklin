@@ -418,7 +418,9 @@ pub fn source_id(id: &str) -> Option<String> {
     exact_id(&candidate).then_some(candidate)
 }
 pub fn exact_id(id: &str) -> bool {
-    crate::recipes::valid_id(id) && !id.starts_with("emi:")
+    crate::recipes::valid_id(id)
+        && !id.starts_with("emi:")
+        && !id.starts_with("modklin_bridge:jei/")
 }
 pub fn icon(
     game: &Path,

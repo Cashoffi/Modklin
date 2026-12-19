@@ -442,9 +442,29 @@ pub(super) enum RecipeStatus {
     New,
 }
 
+const FILTER_DEBOUNCE_SECS: f64 = 0.18;
+
+#[inline]
+fn contains_lower(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() || haystack.contains(needle_lower) {
+        return true;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+struct FilterOutput {
+    seq: u64,
+    keep_cat: Option<String>,
+    pages: Vec<(usize, Vec<usize>)>,
+    unlisted: Vec<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Browser {
     pub pending: Option<Receiver<Result<Dump, String>>>,
+    filter_due: Option<f64>,
+    filter_pending: Option<Receiver<FilterOutput>>,
+    filter_seq: u64,
     pub error: Option<String>,
     pub data: Option<Arc<Dump>>,
     pub active: bool,
@@ -771,115 +791,120 @@ impl Browser {
         my_recipes: &[CustomRecipeEntry],
         registry: Option<&Registry>,
     ) {
-        let Some(d) = &self.data else { return };
+        self.cancel_filter();
+        let Some(d) = self.data.clone() else { return };
         self.current = None;
         let keep_cat = self.category_id().map(str::to_owned);
-        let q = self.query.trim().to_lowercase();
-        let item_filter = if self.uses.is_some() && !q.is_empty() {
-            Some(self.query.trim().to_owned())
-        } else {
-            None
-        };
-        let uses = self.uses.unwrap_or(true);
-        let mut represented = HashSet::new();
-        self.unlisted.clear();
-        self.pages.clear();
-        for (i, c) in d.categories.iter().enumerate() {
-            if !d.bridge_v1() && excluded(c) {
-                continue;
-            }
-            let all = q.is_empty() || c.title.to_lowercase().contains(&q) || c.id.contains(&q);
-            let pages: Vec<_> = c
-                .recipes
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| self.show_readonly || actionable(r))
-                .filter(|(_, r)| {
-                    let (resolved, st) = if my_recipes.is_empty() {
-                        (String::new(), RecipeStatus::Normal)
-                    } else {
-                        display_status(r, registry, my_recipes)
-                    };
-                    if st != RecipeStatus::Normal {
-                        represented.insert(resolved.clone());
-                    }
-                    let query_ok = if let Some(id) = &item_filter {
-                        let matches = |s: &Slot| s.matches_resource(d, self.filter_kind, id, uses);
-                        r.slots.iter().any(matches)
-                            || (st == RecipeStatus::Modified
-                                && replacement(&resolved, my_recipes).is_some_and(
-                                    |(_, payload)| {
-                                        let mut slots = recipe_dump::normalize_crafting_slots(
-                                            &c.id,
-                                            r.slots.clone(),
-                                        );
-                                        crate::recipe_patch::project_slots(
-                                            &c.id,
-                                            &payload.to_draft(),
-                                            &mut slots,
-                                        );
-                                        slots.iter().any(matches)
-                                    },
-                                ))
-                    } else {
-                        all || r.id.contains(&q)
-                            || r.slots
-                                .iter()
-                                .any(|s| s.entries.iter().any(|id| id.to_lowercase().contains(&q)))
-                    };
-                    if !query_ok {
-                        return false;
-                    }
-                    if self.status_filter != StatusFilter::Removed
-                        && self.hide_removed
-                        && st == RecipeStatus::Removed
+        let (pages, unlisted) = compute_status_filter(
+            &d,
+            &self.query,
+            self.uses,
+            self.filter_kind,
+            self.show_readonly,
+            self.hide_removed,
+            self.status_filter,
+            my_recipes,
+            registry,
+        );
+        self.apply_filter_output(&d, keep_cat, pages, unlisted);
+    }
+
+    pub fn cancel_filter(&mut self) {
+        self.filter_due = None;
+        self.filter_pending = None;
+        self.filter_seq = self.filter_seq.wrapping_add(1);
+    }
+
+    pub fn schedule_filter(&mut self, ctx: &Context) {
+        let now = ctx.input(|i| i.time);
+        self.filter_due = Some(now + FILTER_DEBOUNCE_SECS);
+        self.filter_pending = None;
+        self.filter_seq = self.filter_seq.wrapping_add(1);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(FILTER_DEBOUNCE_SECS));
+    }
+
+    pub fn poll_filter(
+        &mut self,
+        ctx: &Context,
+        my_recipes: &[CustomRecipeEntry],
+        registry: Option<&Registry>,
+    ) {
+        if let Some(rx) = &self.filter_pending {
+            match rx.try_recv() {
+                Ok(out) => {
+                    self.filter_pending = None;
+                    if out.seq == self.filter_seq
+                        && let Some(d) = self.data.clone()
                     {
-                        return false;
+                        self.current = None;
+                        self.apply_filter_output(&d, out.keep_cat, out.pages, out.unlisted);
                     }
-                    match self.status_filter {
-                        StatusFilter::All => true,
-                        StatusFilter::Active => st != RecipeStatus::Removed,
-                        StatusFilter::Modified => st == RecipeStatus::Modified,
-                        StatusFilter::Removed => st == RecipeStatus::Removed,
-                        StatusFilter::New => st == RecipeStatus::New,
-                    }
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if !pages.is_empty() {
-                self.pages.push((i, pages));
-            }
-        }
-        self.pages
-            .sort_by_key(|(i, _)| !d.categories[*i].id.starts_with("minecraft:"));
-        // A fresh dump can already reflect the script, so removed recipes
-        // may no longer have a station. Keep their project entries reachable.
-        if item_filter.is_none() {
-            for entry in my_recipes.iter().filter(|e| e.enabled) {
-                let id = patch_target(entry);
-                let matches = match self.status_filter {
-                    StatusFilter::Removed => entry.kind == CustomRecipeKind::Remove,
-                    StatusFilter::New => {
-                        entry.kind == CustomRecipeKind::Add
-                            && !entry.payload.as_ref().is_some_and(|p| p.replaces)
-                    }
-                    StatusFilter::Modified => {
-                        entry.kind == CustomRecipeKind::Add
-                            && entry.payload.as_ref().is_some_and(|p| p.replaces)
-                            && entry_status(id, my_recipes) == RecipeStatus::Modified
-                    }
-                    _ => false,
-                };
-                if matches
-                    && !represented.contains(id)
-                    && (q.is_empty()
-                        || id.to_lowercase().contains(&q)
-                        || entry.title.to_lowercase().contains(&q))
-                {
-                    self.unlisted.push(id.to_owned());
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(32));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.filter_pending = None;
                 }
             }
         }
+        let Some(due) = self.filter_due else { return };
+        let now = ctx.input(|i| i.time);
+        let remaining = due - now;
+        if remaining > 0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.min(0.1)));
+            return;
+        }
+        self.filter_due = None;
+        let Some(d) = self.data.clone() else { return };
+        // Legacy dumps may need `registry` to map EMI IDs to RecipeManager IDs.
+        if !d.bridge_v1() && !my_recipes.is_empty() && registry.is_some() {
+            self.apply_status_filter(my_recipes, registry);
+            return;
+        }
+        let seq = self.filter_seq;
+        let keep_cat = self.category_id().map(str::to_owned);
+        let query = self.query.clone();
+        let uses = self.uses;
+        let filter_kind = self.filter_kind;
+        let show_readonly = self.show_readonly;
+        let hide_removed = self.hide_removed;
+        let status_filter = self.status_filter;
+        let my_recipes = my_recipes.to_vec();
+        let ctx_bg = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.filter_pending = Some(rx);
+        std::thread::spawn(move || {
+            let (pages, unlisted) = compute_status_filter(
+                &d,
+                &query,
+                uses,
+                filter_kind,
+                show_readonly,
+                hide_removed,
+                status_filter,
+                &my_recipes,
+                None,
+            );
+            let _ = tx.send(FilterOutput {
+                seq,
+                keep_cat,
+                pages,
+                unlisted,
+            });
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn apply_filter_output(
+        &mut self,
+        d: &Dump,
+        keep_cat: Option<String>,
+        pages: Vec<(usize, Vec<usize>)>,
+        unlisted: Vec<String>,
+    ) {
+        self.pages = pages;
+        self.unlisted = unlisted;
         if let Some(cid) = keep_cat
             && let Some(pos) = self
                 .pages
@@ -902,6 +927,7 @@ impl Browser {
         if self.data.is_none() {
             return;
         }
+        self.cancel_filter();
         self.editing = false;
         self.grid = None;
         self.uses = item.map(|_| uses);
@@ -922,7 +948,7 @@ impl Browser {
             if !d.bridge_v1() && excluded(c) {
                 continue;
             }
-            let all = q.is_empty() || c.title.to_lowercase().contains(&q) || c.id.contains(&q);
+            let all = q.is_empty() || contains_lower(&c.title, &q) || contains_lower(&c.id, &q);
             let pages: Vec<_> = c
                 .recipes
                 .iter()
@@ -937,7 +963,7 @@ impl Browser {
                         all || r.id.contains(&q)
                             || r.slots
                                 .iter()
-                                .any(|s| s.entries.iter().any(|id| id.to_lowercase().contains(&q)))
+                                .any(|s| s.entries.iter().any(|id| id.contains(&q)))
                     }
                 })
                 .map(|(i, _)| i)
@@ -1000,6 +1026,120 @@ pub(super) fn cycle<'a>(ctx: &Context, id: &'a str, tags: &'a Tags) -> &'a str {
     }
     &items[time as usize % items.len()]
 }
+#[allow(clippy::too_many_arguments)]
+fn compute_status_filter(
+    d: &Dump,
+    query: &str,
+    uses: Option<bool>,
+    filter_kind: Material,
+    show_readonly: bool,
+    hide_removed: bool,
+    status_filter: StatusFilter,
+    my_recipes: &[CustomRecipeEntry],
+    registry: Option<&Registry>,
+) -> (Vec<(usize, Vec<usize>)>, Vec<String>) {
+    let q = query.trim().to_lowercase();
+    let item_filter = if uses.is_some() && !q.is_empty() {
+        Some(query.trim().to_owned())
+    } else {
+        None
+    };
+    let uses = uses.unwrap_or(true);
+    let mut represented = HashSet::new();
+    let mut unlisted = Vec::new();
+    let mut pages = Vec::new();
+    for (i, c) in d.categories.iter().enumerate() {
+        if !d.bridge_v1() && excluded(c) {
+            continue;
+        }
+        let all = q.is_empty() || contains_lower(&c.title, &q) || contains_lower(&c.id, &q);
+        let cat_pages: Vec<_> = c
+            .recipes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| show_readonly || actionable(r))
+            .filter(|(_, r)| {
+                let (resolved, st) = if my_recipes.is_empty() {
+                    (String::new(), RecipeStatus::Normal)
+                } else {
+                    display_status(r, registry, my_recipes)
+                };
+                if st != RecipeStatus::Normal {
+                    represented.insert(resolved.clone());
+                }
+                let query_ok = if let Some(id) = &item_filter {
+                    let matches = |s: &Slot| s.matches_resource(d, filter_kind, id, uses);
+                    r.slots.iter().any(matches)
+                        || (st == RecipeStatus::Modified
+                            && replacement(&resolved, my_recipes).is_some_and(|(_, payload)| {
+                                let mut slots =
+                                    recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
+                                crate::recipe_patch::project_slots(
+                                    &c.id,
+                                    &payload.to_draft(),
+                                    &mut slots,
+                                );
+                                slots.iter().any(matches)
+                            }))
+                } else {
+                    all || r.id.contains(&q)
+                        || r.slots
+                            .iter()
+                            .any(|s| s.entries.iter().any(|id| id.contains(&q)))
+                };
+                if !query_ok {
+                    return false;
+                }
+                if status_filter != StatusFilter::Removed
+                    && hide_removed
+                    && st == RecipeStatus::Removed
+                {
+                    return false;
+                }
+                match status_filter {
+                    StatusFilter::All => true,
+                    StatusFilter::Active => st != RecipeStatus::Removed,
+                    StatusFilter::Modified => st == RecipeStatus::Modified,
+                    StatusFilter::Removed => st == RecipeStatus::Removed,
+                    StatusFilter::New => st == RecipeStatus::New,
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !cat_pages.is_empty() {
+            pages.push((i, cat_pages));
+        }
+    }
+    pages.sort_by_key(|(i, _)| !d.categories[*i].id.starts_with("minecraft:"));
+    // A fresh dump can already reflect the script, so removed recipes
+    // may no longer have a station. Keep their project entries reachable.
+    if item_filter.is_none() {
+        for entry in my_recipes.iter().filter(|e| e.enabled) {
+            let id = patch_target(entry);
+            let matches = match status_filter {
+                StatusFilter::Removed => entry.kind == CustomRecipeKind::Remove,
+                StatusFilter::New => {
+                    entry.kind == CustomRecipeKind::Add
+                        && !entry.payload.as_ref().is_some_and(|p| p.replaces)
+                }
+                StatusFilter::Modified => {
+                    entry.kind == CustomRecipeKind::Add
+                        && entry.payload.as_ref().is_some_and(|p| p.replaces)
+                        && entry_status(id, my_recipes) == RecipeStatus::Modified
+                }
+                _ => false,
+            };
+            if matches
+                && !represented.contains(id)
+                && (q.is_empty() || contains_lower(id, &q) || contains_lower(&entry.title, &q))
+            {
+                unlisted.push(id.to_owned());
+            }
+        }
+    }
+    (pages, unlisted)
+}
+
 fn display_status(
     r: &recipe_dump::Recipe,
     registry: Option<&Registry>,
@@ -3271,22 +3411,22 @@ impl RecipeView {
                             .on_hover_text(t.recipe_source_effect);
                     }
                 }
-                if !b.creating()
-                    && d.bridge_v1()
-                    && !managed(r)
-                    && r.id.starts_with("modklin_bridge:jei/")
-                {
-                    ui.weak(t.recipe_jei_only);
-                } else if !b.creating() && !d.bridge_v1() && b.target(registry).is_none() {
+                if !b.creating() && b.target(registry).is_none() {
                     ui.add_space(4.);
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
+                    let reason = if r.id.starts_with("modklin_bridge:jei/") {
+                        t.recipe_jei_only
+                    } else {
                         match r.source {
                             recipe_dump::Source::Datamap => t.recipe_datamap,
                             recipe_dump::Source::SyntheticEmi => t.recipe_synthetic,
                             _ => t.recipe_grouped,
-                        },
-                    );
+                        }
+                    };
+                    if d.bridge_v1() && r.id.starts_with("modklin_bridge:jei/") {
+                        ui.weak(reason);
+                    } else {
+                        ui.colored_label(ui.visuals().warn_fg_color, reason);
+                    }
                 } else if let Some(error) = &r.raw_json_error {
                     ui.weak(format!("raw_json: {error}"));
                 }
@@ -5639,5 +5779,54 @@ mod tests {
         assert!(captions.contains(&("requirements".into(), "arcana 32.5 · eterna 100".into())));
         assert!(captions.contains(&("max requirements".into(), "quanta 13.5".into())));
         assert!(captions.contains(&("wayfinder data".into(), "Wilden Den".into())));
+    }
+
+    #[test]
+    fn exact_id_rejects_synthetic_jei_and_emi_ids() {
+        assert!(recipe_dump::exact_id(
+            "allthemods:clear_draconicevolution/crafting_core"
+        ));
+        assert!(!recipe_dump::exact_id("modklin_bridge:jei/abc123"));
+        assert!(!recipe_dump::exact_id("emi:/crafting/demo"));
+        assert!(!recipe_dump::exact_id(""));
+    }
+
+    #[test]
+    fn custom_shapeless_maps_to_recipe_manager_and_preserves_type() {
+        let valid = serde_json::json!({
+            "type": "kubejs:shapeless",
+            "ingredients": [{"item": "demo:core"}],
+            "result": {"id": "demo:core", "count": 1}
+        });
+        assert!(crate::recipe_patch::custom_shapeless(&valid));
+        let invalid_empty = serde_json::json!({
+            "type": "demo:special",
+            "ingredients": [],
+            "result": {"id": "demo:core"}
+        });
+        assert!(!crate::recipe_patch::custom_shapeless(&invalid_empty));
+        let invalid_shaped = serde_json::json!({
+            "type": "demo:special",
+            "pattern": ["A"],
+            "key": {"A": {"item": "demo:a"}},
+            "ingredients": [{"item": "demo:a"}],
+            "result": {"id": "demo:core"}
+        });
+        assert!(!crate::recipe_patch::custom_shapeless(&invalid_shaped));
+        let invalid_sequence = serde_json::json!({
+            "type": "create:sequenced_assembly",
+            "ingredients": [{"item": "demo:a"}],
+            "sequence": [],
+            "result": {"id": "demo:core"}
+        });
+        assert!(!crate::recipe_patch::custom_shapeless(&invalid_sequence));
+    }
+
+    #[test]
+    fn contains_lower_handles_ascii_and_unicode() {
+        assert!(contains_lower("minecraft:iron_ingot", "iron"));
+        assert!(contains_lower("Iron Ingot", "iron"));
+        assert!(contains_lower("Дробление руды", "дробл"));
+        assert!(!contains_lower("minecraft:copper_ingot", "iron"));
     }
 }
