@@ -5,7 +5,9 @@ use crate::{
     locale::Text,
     project::ProjectFile,
     registry::Registry,
-    singularities::{CustomSingularity, SingularityProject},
+    singularities::{
+        CustomSingularity, SingularityProject, sample_icon_colors, suggest_names, suggest_slug,
+    },
     ui::mc_theme::{choice, mc_button},
 };
 use eframe::egui::*;
@@ -308,6 +310,31 @@ impl SingularitiesView {
                             ui.add_space(12.);
                             ui.label(l.color_inner);
                             ui.color_edit_button_srgb(&mut s.color_inner);
+                            if ui
+                                .add_enabled(
+                                    !s.ingredient.is_empty() && !s.ingredient.starts_with('#'),
+                                    mc_button(l.auto_color),
+                                )
+                                .clicked()
+                            {
+                                let src = registry
+                                    .and_then(|r| {
+                                        r.entries
+                                            .iter()
+                                            .find(|e| e.id == s.ingredient)
+                                            .map(|e| e.source.to_string())
+                                    })
+                                    .unwrap_or_default();
+                                if let Some((_, Some(icon))) = assets
+                                    .icons(vec![(s.ingredient.clone(), src)])
+                                    .into_iter()
+                                    .next()
+                                    && let Some((outer, inner)) = sample_icon_colors(&icon.rgba)
+                                {
+                                    s.color_outer = outer;
+                                    s.color_inner = inner;
+                                }
+                            }
                         });
 
                         ui.add_space(6.);
@@ -349,7 +376,26 @@ impl SingularitiesView {
                         );
 
                         ui.add_space(6.);
-                        ui.label(l.name);
+                        ui.horizontal(|ui| {
+                            ui.label(l.name);
+                            if ui
+                                .add_enabled(!s.ingredient.is_empty(), mc_button(l.auto_name))
+                                .clicked()
+                            {
+                                let (en, ru) = registry
+                                    .and_then(|r| r.entries.iter().find(|e| e.id == s.ingredient))
+                                    .map(|e| {
+                                        suggest_names(e.names.display(false), e.names.display(true))
+                                    })
+                                    .unwrap_or_else(|| suggest_names(Some(&s.ingredient), None));
+                                if let Some(v) = en {
+                                    s.names.insert("en_us".into(), v);
+                                }
+                                if let Some(v) = ru {
+                                    s.names.insert("ru_ru".into(), v);
+                                }
+                            }
+                        });
                         ui.horizontal(|ui| {
                             for loc in ["ru_ru", "en_us"] {
                                 choice(ui, lang_locale, loc.to_owned(), loc);
@@ -383,12 +429,50 @@ impl SingularitiesView {
                     selected: Some(s.ingredient.as_str()),
                 }
                 .show(ui, t);
-                let picked = selection.picked.map(|entry| entry.id.clone());
+                let picked = selection.picked.map(|entry| {
+                    (
+                        entry.id.clone(),
+                        entry.source.to_string(),
+                        entry.names.display(false).map(str::to_owned),
+                        entry.names.display(true).map(str::to_owned),
+                    )
+                });
                 for entry in selection.visible {
                     visible_icons.push((entry.id.clone(), entry.source.to_string()));
                 }
-                if let Some(id) = picked {
-                    s.ingredient = id;
+                if let Some((id, src, en_name, ru_name)) = picked {
+                    s.ingredient = id.clone();
+                    if s.id.is_empty()
+                        || (s.id.starts_with("custom_") && s.id.ends_with("_singularity"))
+                    {
+                        s.id = suggest_slug(&id);
+                    }
+                    if s.mod_condition.is_empty()
+                        && !id.starts_with('#')
+                        && let Some((ns, _)) = id.split_once(':')
+                        && ns != "minecraft"
+                    {
+                        s.mod_condition = ns.to_owned();
+                    }
+                    let (en, ru) = suggest_names(en_name.as_deref(), ru_name.as_deref());
+                    if s.names.get("en_us").is_none_or(|v| v.trim().is_empty())
+                        && let Some(v) = en
+                    {
+                        s.names.insert("en_us".into(), v);
+                    }
+                    if s.names.get("ru_ru").is_none_or(|v| v.trim().is_empty())
+                        && let Some(v) = ru
+                    {
+                        s.names.insert("ru_ru".into(), v);
+                    }
+                    if !id.starts_with('#')
+                        && let Some((_, Some(icon))) =
+                            assets.icons(vec![(id, src)]).into_iter().next()
+                        && let Some((outer, inner)) = sample_icon_colors(&icon.rgba)
+                    {
+                        s.color_outer = outer;
+                        s.color_inner = inner;
+                    }
                 }
             };
             if wide && let Some(reg) = registry {

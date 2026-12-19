@@ -79,6 +79,153 @@ pub fn argb_i32_to_rgb(argb: i32) -> [u8; 3] {
     [r, g, b]
 }
 
+/// Suggest a snake_case singularity slug from an item ID or `#tag`.
+pub fn suggest_slug(ingredient: &str) -> String {
+    let trimmed = ingredient.trim().trim_start_matches('#');
+    let raw = trimmed
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let mut base = raw.as_str();
+    for suffix in [
+        "_ingot", "_block", "_gem", "_nugget", "_dust", "_plate", "_crystal", "_shard",
+    ] {
+        if let Some(stripped) = base.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
+            base = stripped;
+            break;
+        }
+    }
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches('_');
+    if clean.is_empty() {
+        "custom_singularity".into()
+    } else if clean.ends_with("_singularity") {
+        clean.to_owned()
+    } else {
+        format!("{clean}_singularity")
+    }
+}
+
+/// Suggest localized singularity display names from the source item's EN/RU names.
+pub fn suggest_names(en: Option<&str>, ru: Option<&str>) -> (Option<String>, Option<String>) {
+    let en_out = en
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .map(|s| {
+            let mut base = s;
+            for suffix in [
+                " Ingot", " Block", " Gem", " Dust", " Nugget", " Plate", " Crystal", " Shard",
+            ] {
+                if let Some(stripped) = base.strip_suffix(suffix)
+                    && !stripped.trim().is_empty()
+                {
+                    base = stripped.trim();
+                    break;
+                }
+            }
+            if base.to_ascii_lowercase().ends_with("singularity") {
+                base.to_owned()
+            } else {
+                format!("{base} Singularity")
+            }
+        });
+    let ru_out = ru
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(':'))
+        .map(|s| {
+            let mut base = s;
+            for prefix in [
+                "Слиток ",
+                "Блок ",
+                "Самородок ",
+                "Пыль ",
+                "Кристалл ",
+                "Осколок ",
+            ] {
+                if let Some(stripped) = base.strip_prefix(prefix)
+                    && !stripped.trim().is_empty()
+                {
+                    base = stripped.trim();
+                    break;
+                }
+            }
+            for suffix in [
+                " слиток",
+                " блок",
+                " самородок",
+                " пыль",
+                " кристалл",
+                " осколок",
+            ] {
+                if let Some(stripped) = base.strip_suffix(suffix)
+                    && !stripped.trim().is_empty()
+                {
+                    base = stripped.trim();
+                    break;
+                }
+            }
+            if base.to_lowercase().contains("сингулярност") {
+                base.to_owned()
+            } else {
+                format!("Сингулярность: {base}")
+            }
+        });
+    (en_out, ru_out)
+}
+
+/// Extract `(color_outer, color_inner)` from an RGBA icon by taking the darker
+/// and brighter luminance bands of visible non-outline pixels.
+pub fn sample_icon_colors(rgba: &[u8]) -> Option<([u8; 3], [u8; 3])> {
+    let mut pixels: Vec<(f32, [u8; 3])> = Vec::new();
+    for px in rgba.chunks_exact(4) {
+        let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+        if a < 128 {
+            continue;
+        }
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        if max_c < 20 || min_c > 245 {
+            continue;
+        }
+        let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        pixels.push((lum, [r, g, b]));
+    }
+    if pixels.is_empty() {
+        return None;
+    }
+    pixels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let avg = |slice: &[(f32, [u8; 3])]| -> [u8; 3] {
+        let n = slice.len().max(1) as u32;
+        let (mut rs, mut gs, mut bs) = (0u32, 0u32, 0u32);
+        for &(_, [r, g, b]) in slice {
+            rs += u32::from(r);
+            gs += u32::from(g);
+            bs += u32::from(b);
+        }
+        [(rs / n) as u8, (gs / n) as u8, (bs / n) as u8]
+    };
+    let len = pixels.len();
+    let o0 = (len * 20) / 100;
+    let o1 = ((len * 50) / 100).max(o0 + 1).min(len);
+    let i0 = (len * 60) / 100;
+    let i1 = ((len * 90) / 100).max(i0 + 1).min(len);
+    let outer = avg(&pixels[o0..o1]);
+    let inner = avg(&pixels[i0..i1]);
+    Some((outer, inner))
+}
+
 fn ingredient_json(raw: &str) -> Option<Value> {
     let trimmed = raw.trim();
     if let Some(tag) = trimmed.strip_prefix('#') {
@@ -462,5 +609,30 @@ mod tests {
                 .plan_files(p20)
                 .contains_key("kubejs/data/avaritia/recipes/steel_singularity.json")
         );
+    }
+
+    #[test]
+    fn auto_suggests_slug_names_and_colors() {
+        assert_eq!(
+            suggest_slug("draconicevolution:draconium_ingot"),
+            "draconium_singularity"
+        );
+        assert_eq!(suggest_slug("#c:storage_blocks/steel"), "steel_singularity");
+        let (en, ru) = suggest_names(Some("Draconium Ingot"), Some("Дракониевый слиток"));
+        assert_eq!(en.as_deref(), Some("Draconium Singularity"));
+        assert_eq!(ru.as_deref(), Some("Сингулярность: Дракониевый"));
+
+        let mut rgba = Vec::new();
+        // 5 dark purple + 5 bright violet pixels + 1 transparent
+        for _ in 0..5 {
+            rgba.extend_from_slice(&[60, 30, 120, 255]);
+        }
+        for _ in 0..5 {
+            rgba.extend_from_slice(&[170, 95, 240, 255]);
+        }
+        rgba.extend_from_slice(&[0, 0, 0, 0]);
+        let (outer, inner) = sample_icon_colors(&rgba).unwrap();
+        assert_eq!(outer, [60, 30, 120]);
+        assert_eq!(inner, [170, 95, 240]);
     }
 }

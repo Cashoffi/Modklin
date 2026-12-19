@@ -366,6 +366,8 @@ pub struct SingularityText {
     pub cost: &'static str,
     pub mod_condition: &'static str,
     pub name: &'static str,
+    pub auto_color: &'static str,
+    pub auto_name: &'static str,
     pub invalid: &'static str,
     pub saved: &'static str,
 }
@@ -385,6 +387,8 @@ impl Text {
                 cost: "Количество для компрессора",
                 mod_condition: "Условие мода (необязательно)",
                 name: "Отображаемое имя (item.avaritia.<id>)",
+                auto_color: "Автоцвет",
+                auto_name: "Автоимя",
                 invalid: "Проверьте поле",
                 saved: "Сохранено",
             }
@@ -402,6 +406,8 @@ impl Text {
                 cost: "Compressor cost",
                 mod_condition: "Mod condition (optional)",
                 name: "Display name (item.avaritia.<id>)",
+                auto_color: "Auto color",
+                auto_name: "Auto name",
                 invalid: "Check field",
                 saved: "Saved",
             }
