@@ -132,6 +132,81 @@ fn validate_paths(root: &Path, v: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+const MAX_NDJSON_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_NDJSON_LINES: usize = 1_000_000;
+const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JSON_NODES: usize = 40_000_000;
+
+fn read_ndjson_stream(
+    root: &Path,
+    name: &str,
+    key: &str,
+    left: &mut usize,
+) -> Result<Value, String> {
+    use std::io::{BufRead, BufReader, Read};
+    let p = checked(root, name).map_err(|e| e.to_string())?;
+    let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{name}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{name}: not a regular file"));
+    }
+    if meta.len() > MAX_NDJSON_BYTES {
+        return Err(format!("{name}: file too large"));
+    }
+    let file = std::fs::File::open(&p).map_err(|e| format!("{name}: {e}"))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut buf = Vec::with_capacity(4096);
+    let mut rows = Vec::new();
+    let mut total_read = 0u64;
+    let mut line_no = 0usize;
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take(MAX_NDJSON_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_NDJSON_BYTES {
+            return Err(format!("{name}: file too large"));
+        }
+        if line_no == 0 && buf.starts_with(b"\xef\xbb\xbf") {
+            return Err(format!("{name}: BOM"));
+        }
+        if buf.len() > MAX_NDJSON_LINE_BYTES {
+            return Err(format!("{key}: limit"));
+        }
+        line_no += 1;
+        if line_no > MAX_NDJSON_LINES {
+            return Err(format!("{key}: limit"));
+        }
+        let line = buf.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        let row = match parse(line) {
+            Ok(v) => v,
+            Err(_) if key == "recipes" => continue,
+            Err(e) => return Err(format!("{name}:{line_no} {e}")),
+        };
+        if key == "recipes"
+            && (!row.is_object()
+                || row["status"] == "error"
+                || !row["encoding_error"].is_null()
+                || !row["error"].is_null())
+        {
+            continue;
+        }
+        if !row.is_object() {
+            return Err(format!("{name}:{line_no}"));
+        }
+        count(&row, left)?;
+        rows.push(row);
+    }
+    Ok(Value::Array(rows))
+}
+
 fn bytes(root: &Path, name: &str, left: &mut u64) -> Result<Vec<u8>, String> {
     let p = checked(root, name).map_err(|e| e.to_string())?;
     let b = recipe_dump::read(&p, left).map_err(|e| format!("{name}: {e}"))?;
@@ -194,7 +269,7 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
         return Err("mods: limit".into());
     }
     let mut budget = 128 * 1024 * 1024;
-    let mut left = 3_000_000;
+    let mut left = MAX_JSON_NODES;
     for key in SECTIONS.into_iter().chain(["fluids", "chemicals"]) {
         let c = &m["capabilities"][key];
         let optional = matches!(key, "fluids" | "chemicals");
@@ -225,37 +300,10 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
         if name.ends_with(".tmp") || name.ends_with(".part") {
             return Err(name.into());
         }
-        let b = bytes(root, name, &mut budget)?;
         let mut v = if c["format"] == "ndjson" || name.ends_with(".ndjson") {
-            let mut a = vec![];
-            for (i, line) in b.split(|x| *x == b'\n').enumerate() {
-                if line.trim_ascii().is_empty() {
-                    continue;
-                }
-                if i >= 250_000 || line.len() > 4194304 {
-                    return Err(format!("{key}: limit"));
-                }
-                let row = match parse(line) {
-                    Ok(v) => v,
-                    Err(_) if key == "recipes" => continue,
-                    Err(e) => return Err(format!("{name}:{} {e}", i + 1)),
-                };
-                if key == "recipes"
-                    && (!row.is_object()
-                        || row["status"] == "error"
-                        || !row["encoding_error"].is_null()
-                        || !row["error"].is_null())
-                {
-                    continue;
-                }
-                if !row.is_object() {
-                    return Err(format!("{name}:{}", i + 1));
-                }
-                count(&row, &mut left)?;
-                a.push(row)
-            }
-            Value::Array(a)
+            read_ndjson_stream(root, name, key, &mut left)?
         } else {
+            let b = bytes(root, name, &mut budget)?;
             let v = parse(&b)?;
             count(&v, &mut left)?;
             v
@@ -1642,4 +1690,36 @@ fn restores_sized_ingredient_input_counts_from_raw_json() {
     assert_eq!(slots[2].count, 2);
     assert_eq!(slots[3].count, 1);
     assert_eq!(slots[4].count, 1);
+}
+
+#[test]
+fn streams_ndjson_with_bom_check_and_error_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = root.join("recipes.ndjson");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"id\":\"a:1\",\"source\":\"recipe_manager\"}\n",
+            "\n",
+            "{broken json\n",
+            "{\"id\":\"a:err\",\"status\":\"error\"}\n",
+            "{\"id\":\"a:2\",\"source\":\"jei\"}\n"
+        ),
+    )
+    .unwrap();
+    let mut left = 1000;
+    let parsed = read_ndjson_stream(root, "recipes.ndjson", "recipes", &mut left).unwrap();
+    let rows = parsed.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "a:1");
+    assert_eq!(rows[1]["id"], "a:2");
+
+    let bom_path = root.join("bom.ndjson");
+    std::fs::write(&bom_path, b"\xef\xbb\xbf{\"id\":\"a:1\"}\n").unwrap();
+    assert!(
+        read_ndjson_stream(root, "bom.ndjson", "recipes", &mut left)
+            .unwrap_err()
+            .contains("BOM")
+    );
 }
