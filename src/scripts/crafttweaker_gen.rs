@@ -259,6 +259,7 @@ fn tags_and_replacements() -> io::Result<()> {
             scan.items.insert("b:iron".into(), Default::default());
             scan.config.groups.push(UnifyGroupRule {
                 tag_id: id.into(),
+                deepslate: false,
                 enabled: true,
                 canonical_item: "a:iron".into(),
                 duplicates: vec!["b:iron".into()],

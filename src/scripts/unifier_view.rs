@@ -257,15 +257,18 @@ impl UnifierView {
                 .show(ui, |ui| {
                     let mut any = false;
                     for g in &mut scan.config.groups {
-                        let members = &scan.groups[&g.tag_id];
+                        let members = &scan.groups[&g.key()];
                         if self.category != 0 && category(&g.tag_id) != Some(self.category)
                             || !g.tag_id.contains(&query)
                                 && !members.iter().any(|id| id.contains(&query))
+                                && !(g.deepslate
+                                    && (l.deepslate.to_lowercase().contains(&query)
+                                        || "deepslate".contains(&query)))
                         {
                             continue;
                         }
                         any = true;
-                        ui.push_id(&g.tag_id.clone(), |ui| {
+                        ui.push_id(g.key(), |ui| {
                             Frame::new()
                                 .fill(Color32::from_rgb(27, 30, 38))
                                 .corner_radius(7)
@@ -275,6 +278,15 @@ impl UnifierView {
                                     ui.horizontal(|ui| {
                                         ui.checkbox(&mut g.enabled, "");
                                         ui.strong(format!("{} · {}", l.items, members.len()));
+                                        if g.deepslate {
+                                            Frame::new()
+                                                .fill(Color32::from_rgb(47, 51, 70))
+                                                .inner_margin(3)
+                                                .corner_radius(4)
+                                                .show(ui, |ui| {
+                                                    ui.small(l.deepslate);
+                                                });
+                                        }
                                         ui.add(
                                             Label::new(
                                                 RichText::new(format!("#{}", g.tag_id)).strong(),
@@ -404,8 +416,22 @@ fn unifier_editor_and_previews_fit() {
                 client: None,
                 asset_sources: Default::default(),
             };
-            let mut scan = fixture(tmp.path(), Default::default());
+            let _ = fixture(tmp.path(), Default::default());
+            std::fs::write(
+                tmp.path().join(".modklin/dump/tags.json"),
+                r##"{
+"#c:ores/lead":["immersiveengineering:ore_lead","immersiveengineering:deepslate_ore_lead","mekanism:lead_ore","mekanism:deepslate_lead_ore"],
+"c:ingots/steel":["create:steel","thermal:steel"]
+}"##,
+            )
+            .unwrap();
+            let mut scan = Scan::load(tmp.path(), Default::default()).unwrap();
             scan.config.groups[0].enabled = true;
+            scan.config
+                .groups
+                .iter_mut()
+                .filter(|g| g.tag_id == "c:ores/lead")
+                .for_each(|g| g.enabled = true);
             let mut editor = UnifierView {
                 root: assets.game.clone(),
                 scan: Some(scan),

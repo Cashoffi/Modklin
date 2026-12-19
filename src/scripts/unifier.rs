@@ -23,6 +23,12 @@ const PRIORITY: [&str; 7] = [
     "kubejs",
 ];
 
+const DEEPSLATE_TAGS: [&str; 2] = [
+    "c:ores_in_ground/deepslate",
+    "forge:ores_in_ground/deepslate",
+];
+pub type GroupKey = (String, bool);
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub mod_priority: Vec<String>,
@@ -31,6 +37,8 @@ pub struct Config {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifyGroupRule {
     pub tag_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deepslate: bool,
     pub enabled: bool,
     pub canonical_item: String,
     pub duplicates: Vec<String>,
@@ -40,6 +48,9 @@ pub struct UnifyGroupRule {
     pub hide_duplicates: bool,
 }
 impl UnifyGroupRule {
+    pub fn key(&self) -> GroupKey {
+        (self.tag_id.clone(), self.deepslate)
+    }
     pub fn choose(&mut self, id: &str) {
         if let Some(i) = self.duplicates.iter().position(|v| v == id) {
             std::mem::swap(&mut self.canonical_item, &mut self.duplicates[i]);
@@ -57,12 +68,20 @@ pub struct Item {
 #[derive(Default)]
 pub struct Scan {
     pub items: BTreeMap<String, Item>,
-    pub groups: BTreeMap<String, Vec<String>>,
+    pub groups: BTreeMap<GroupKey, Vec<String>>,
     pub config: Config,
     pub profile: VersionProfile,
 }
 fn namespace(id: &str) -> &str {
     id.split(':').next().unwrap()
+}
+fn is_deepslate_ore(id: &str, tagged: &BTreeSet<&str>) -> bool {
+    if tagged.contains(id) {
+        return true;
+    }
+    let path = id.split_once(':').map_or(id, |(_, path)| path);
+    path.split(['_', '/', '-', '.'])
+        .any(|part| part.eq_ignore_ascii_case("deepslate"))
 }
 pub fn category(tag: &str) -> Option<usize> {
     if !tag.contains(':') {
@@ -170,50 +189,68 @@ impl Scan {
             profile,
             ..Default::default()
         };
-        let mut old: BTreeMap<_, _> = config
-            .groups
-            .drain(..)
-            .map(|g| (g.tag_id.clone(), g))
+        let deepslate_tagged: BTreeSet<&str> = DEEPSLATE_TAGS
+            .into_iter()
+            .filter_map(|t| index.get(t))
+            .flatten()
+            .map(String::as_str)
             .collect();
+        let mut old: BTreeMap<_, _> = config.groups.drain(..).map(|g| (g.key(), g)).collect();
         for (tag, ids) in &index {
             if !(tag.starts_with("c:")
                 || profile.kube.is_some_and(|v| v <= 6) && tag.starts_with("forge:")
                 || profile.ct() && crate::crafttweaker_gen::ore(tag))
                 || category(tag).is_none()
-                || ids
+            {
+                continue;
+            }
+            let variants: [(bool, BTreeSet<String>); 2] = if category(tag) == Some(2) {
+                let (deep, regular): (BTreeSet<_>, BTreeSet<_>) = ids
+                    .iter()
+                    .cloned()
+                    .partition(|id| is_deepslate_ore(id, &deepslate_tagged));
+                [(false, regular), (true, deep)]
+            } else {
+                [(false, ids.clone()), (true, BTreeSet::new())]
+            };
+            for (deepslate, variant_ids) in variants {
+                if variant_ids
                     .iter()
                     .map(|s| namespace(s))
                     .collect::<BTreeSet<_>>()
                     .len()
                     < 2
-            {
-                continue;
+                {
+                    continue;
+                }
+                let members: Vec<_> = variant_ids.iter().cloned().collect();
+                for id in &variant_ids {
+                    scan.items.entry(id.clone()).or_default();
+                }
+                let key = (tag.clone(), deepslate);
+                let mut g = old.remove(&key).unwrap_or_else(|| UnifyGroupRule {
+                    tag_id: tag.clone(),
+                    deepslate,
+                    enabled: false,
+                    canonical_item: String::new(),
+                    duplicates: vec![],
+                    replace_inputs: true,
+                    replace_outputs: true,
+                    clean_tags: true,
+                    hide_duplicates: true,
+                });
+                if !variant_ids.contains(&g.canonical_item) {
+                    g.enabled = false;
+                    g.canonical_item = preferred(&members, &config.mod_priority).to_owned();
+                }
+                g.duplicates = members
+                    .iter()
+                    .filter(|id| **id != g.canonical_item)
+                    .cloned()
+                    .collect();
+                config.groups.push(g);
+                scan.groups.insert(key, members);
             }
-            let members: Vec<_> = ids.iter().cloned().collect();
-            for id in ids {
-                scan.items.entry(id.clone()).or_default();
-            }
-            let mut g = old.remove(tag).unwrap_or_else(|| UnifyGroupRule {
-                tag_id: tag.clone(),
-                enabled: false,
-                canonical_item: String::new(),
-                duplicates: vec![],
-                replace_inputs: true,
-                replace_outputs: true,
-                clean_tags: true,
-                hide_duplicates: true,
-            });
-            if !ids.contains(&g.canonical_item) {
-                g.enabled = false;
-                g.canonical_item = preferred(&members, &config.mod_priority).to_owned();
-            }
-            g.duplicates = members
-                .iter()
-                .filter(|id| **id != g.canonical_item)
-                .cloned()
-                .collect();
-            config.groups.push(g);
-            scan.groups.insert(tag.clone(), members);
         }
         for (tag, ids) in &index {
             for id in ids {
@@ -264,10 +301,7 @@ impl Scan {
     }
     pub fn apply(&mut self) {
         for g in &mut self.config.groups {
-            g.choose(preferred(
-                &self.groups[&g.tag_id],
-                &self.config.mod_priority,
-            ))
+            g.choose(preferred(&self.groups[&g.key()], &self.config.mod_priority))
         }
     }
     pub fn generate(&self) -> Scripts {
@@ -541,5 +575,164 @@ mod tests {
                 assert!(!game.join(name).exists())
             }
         }
+    }
+    #[test]
+    fn splits_regular_and_deepslate_ores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+        let dir = game.join(".modklin/dump");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("tags.json"),
+            r##"{
+"c:ores/lead":["immersiveengineering:ore_lead","immersiveengineering:deepslate_ore_lead","mekanism:lead_ore","mekanism:deepslate_lead_ore"],
+"c:ores/silver":["immersiveengineering:ore_silver","immersiveengineering:deepslate_ore_silver","occultism:silver_ore","occultism:silver_ore_deepslate"],
+"c:ores/tin":["create:tin_ore","create:deepslate_tin_ore","thermal:tin_ore"],
+"c:ores/nickel":["alpha:nickel_ore","beta:deepslate_nickel_ore"],
+"c:ores/zinc":["alpha:zinc_ore","beta:dark_zinc_ore"],
+"c:ores_in_ground/deepslate":["beta:dark_zinc_ore"]
+}"##,
+        )
+        .unwrap();
+        fs::write(dir.join("recipes.json"), "[]").unwrap();
+        let profile = VersionProfile::detect(Some("1.21.1"), Some("NeoForge"));
+        let mut scan = Scan::load(game, profile).unwrap();
+
+        let keys: Vec<_> = scan
+            .config
+            .groups
+            .iter()
+            .map(|g| (g.tag_id.as_str(), g.deepslate))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("c:ores/lead", false),
+                ("c:ores/lead", true),
+                ("c:ores/silver", false),
+                ("c:ores/silver", true),
+                ("c:ores/tin", false),
+            ]
+        );
+        assert_eq!(
+            scan.groups[&("c:ores/lead".into(), false)],
+            vec!["immersiveengineering:ore_lead", "mekanism:lead_ore"]
+        );
+        assert_eq!(
+            scan.groups[&("c:ores/lead".into(), true)],
+            vec![
+                "immersiveengineering:deepslate_ore_lead",
+                "mekanism:deepslate_lead_ore"
+            ]
+        );
+        assert_eq!(
+            scan.groups[&("c:ores/silver".into(), false)],
+            vec!["immersiveengineering:ore_silver", "occultism:silver_ore"]
+        );
+        assert_eq!(
+            scan.groups[&("c:ores/silver".into(), true)],
+            vec![
+                "immersiveengineering:deepslate_ore_silver",
+                "occultism:silver_ore_deepslate"
+            ]
+        );
+
+        scan.config.groups[0].enabled = true;
+        scan.config.groups[1].enabled = true;
+        let js = scan.generate();
+        assert!(
+            js.server
+                .contains("event.remove('c:ores/lead', 'immersiveengineering:ore_lead')")
+        );
+        assert!(
+            js.server
+                .contains("event.add('c:ores/lead', 'mekanism:lead_ore')")
+        );
+        assert!(js.server.contains(
+            "event.replaceOutput({}, 'immersiveengineering:ore_lead', 'mekanism:lead_ore')"
+        ));
+        assert!(
+            js.server
+                .contains("event.remove('c:ores/lead', 'immersiveengineering:deepslate_ore_lead')")
+        );
+        assert!(
+            js.server
+                .contains("event.add('c:ores/lead', 'mekanism:deepslate_lead_ore')")
+        );
+        assert!(js.server.contains(
+            "event.replaceOutput({}, 'immersiveengineering:deepslate_ore_lead', 'mekanism:deepslate_lead_ore')"
+        ));
+        assert!(
+            js.client
+                .contains("event.remove('immersiveengineering:ore_lead')")
+                && js
+                    .client
+                    .contains("event.remove('immersiveengineering:deepslate_ore_lead')")
+                && !js.client.contains("mekanism:lead_ore")
+                && !js.client.contains("mekanism:deepslate_lead_ore")
+        );
+
+        scan.save(game).unwrap();
+        let raw_cfg = fs::read_to_string(game.join(CONFIG)).unwrap();
+        assert!(!raw_cfg.contains("\"deepslate\": false"));
+        assert!(raw_cfg.contains("\"deepslate\": true"));
+        let reloaded = Scan::load(game, profile).unwrap();
+        assert!(reloaded.config == scan.config);
+        assert!(reloaded.config.groups[0].enabled && reloaded.config.groups[1].enabled);
+
+        // Legacy unifier.json without `deepslate` where a deepslate item was canonical
+        // must reset the regular group to disabled and pick a regular ore instead.
+        fs::write(
+            game.join(CONFIG),
+            r#"{
+"mod_priority":["mekanism","immersiveengineering","occultism"],
+"groups":[{
+  "tag_id":"c:ores/silver",
+  "enabled":true,
+  "canonical_item":"immersiveengineering:deepslate_ore_silver",
+  "duplicates":["immersiveengineering:ore_silver","occultism:silver_ore","occultism:silver_ore_deepslate"],
+  "replace_inputs":true,
+  "replace_outputs":true,
+  "clean_tags":true,
+  "hide_duplicates":true
+}]
+}"#,
+        )
+        .unwrap();
+        let migrated = Scan::load(game, profile).unwrap();
+        let silver_regular = migrated
+            .config
+            .groups
+            .iter()
+            .find(|g| g.tag_id == "c:ores/silver" && !g.deepslate)
+            .unwrap();
+        let silver_deep = migrated
+            .config
+            .groups
+            .iter()
+            .find(|g| g.tag_id == "c:ores/silver" && g.deepslate)
+            .unwrap();
+        assert!(!silver_regular.enabled);
+        assert_eq!(
+            silver_regular.canonical_item,
+            "immersiveengineering:ore_silver"
+        );
+        assert!(!silver_deep.enabled);
+        assert_eq!(
+            silver_deep.canonical_item,
+            "immersiveengineering:deepslate_ore_silver"
+        );
+    }
+    #[test]
+    fn ore_variant_detection_ignores_namespace() {
+        let tagged = BTreeSet::from(["somemod:dark_ore"]);
+        assert!(is_deepslate_ore("somemod:dark_ore", &tagged));
+        assert!(is_deepslate_ore(
+            "immersiveengineering:deepslate_ore_lead",
+            &tagged
+        ));
+        assert!(is_deepslate_ore("occultism:silver_ore_deepslate", &tagged));
+        assert!(!is_deepslate_ore("deepslate:lead_ore", &tagged));
+        assert!(!is_deepslate_ore("mekanism:lead_ore", &tagged));
     }
 }
