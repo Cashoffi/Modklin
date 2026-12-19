@@ -2689,7 +2689,8 @@ pub struct Text {
     pub resource_tabs: [&'static str; 3],
     pub resource_search: &'static str,
     pub energy_editor: [&'static str; 4],
-    pub energy_roles: [&'static str; 2],
+    pub energy_roles: [&'static str; 3],
+    pub possible_inputs: [&'static str; 3],
     pub recipe_params: [&'static str; 18],
     pub recipe_layout_info: [&'static str; 6],
     pub recipe_items_hint: &'static str,
@@ -3529,7 +3530,12 @@ const ENGLISH: Text = Text {
         "Enter a valid amount in the original numeric format.",
         "The viewer reports energy, but the recipe has no recognized energy field. Check Raw JSON.",
     ],
-    energy_roles: ["Input", "Output"],
+    energy_roles: ["Input", "Output", "Energy"],
+    possible_inputs: [
+        "Possible inputs",
+        "Unconfirmed candidates from raw_json (read-only). Edit via Recipe parameters or Raw JSON.",
+        "OR alternatives",
+    ],
     recipe_params: [
         "Recipe parameters",
         "All fields",
@@ -4386,7 +4392,12 @@ const RUSSIAN: Text = Text {
         "Введите допустимое число в исходном формате.",
         "Энергия указана в просмотрщике, но в рецепте нет распознанного поля. Проверьте сырой JSON.",
     ],
-    energy_roles: ["Вход", "Выход"],
+    energy_roles: ["Вход", "Выход", "Энергия"],
+    possible_inputs: [
+        "Возможные входы",
+        "Неподтверждённые кандидаты из raw_json (только просмотр). Редактирование доступно через «Параметры рецепта» или «Сырой JSON».",
+        "варианты ИЛИ",
+    ],
     recipe_params: [
         "Параметры рецепта",
         "Все поля",

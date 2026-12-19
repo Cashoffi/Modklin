@@ -2436,6 +2436,49 @@ impl RecipeView {
                                         );
                                     });
                                 }
+                                if r.source == recipe_dump::Source::RecipeManager
+                                    && let Some(raw) = active_json.as_ref().or(r.raw_json.as_ref())
+                                {
+                                    let candidates = crate::recipe_patch::possible_inputs(raw);
+                                    if !candidates.is_empty() {
+                                        ui.add_space(4.);
+                                        ui.separator();
+                                        ui.colored_label(
+                                            Color32::from_rgb(70, 56, 36),
+                                            t.possible_inputs[0],
+                                        );
+                                        ui.label(
+                                            RichText::new(t.possible_inputs[1])
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(75, 70, 60)),
+                                        );
+                                        for cand in &candidates {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{}:", cand.field_path))
+                                                        .strong()
+                                                        .size(11.)
+                                                        .color(EMI_INK),
+                                                );
+                                                let value_text = if cand.options.len() > 1 {
+                                                    format!(
+                                                        "{} ({})",
+                                                        cand.options.join(" | "),
+                                                        t.possible_inputs[2]
+                                                    )
+                                                } else {
+                                                    cand.options.join("")
+                                                };
+                                                ui.label(
+                                                    RichText::new(value_text)
+                                                        .monospace()
+                                                        .size(11.)
+                                                        .color(Color32::from_rgb(40, 40, 40)),
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
                             });
                             return;
                         }
@@ -2462,12 +2505,21 @@ impl RecipeView {
                         let mut moved = false;
                         for (s, &(x, y)) in b.slots.iter().zip(&positions) {
                             moved |= (s.x, s.y) != (x, y);
-                            size.x = size
-                                .x
-                                .max(x.saturating_add_unsigned(s.width).min(4096) as f32);
-                            size.y = size
-                                .y
-                                .max(y.saturating_add_unsigned(s.height).min(4096) as f32);
+                            let tall_tank = s.material() != Material::Item
+                                && (s.width > 18 || s.height > 18)
+                                && c.background_png.is_some()
+                                && x >= 0
+                                && y >= 0
+                                && (x as u32) < c.width
+                                && (y as u32) < c.height;
+                            if !tall_tank {
+                                size.x = size
+                                    .x
+                                    .max(x.saturating_add_unsigned(s.width).min(4096) as f32);
+                                size.y = size
+                                    .y
+                                    .max(y.saturating_add_unsigned(s.height).min(4096) as f32);
+                            }
                         }
                         let ppp = ui.ctx().pixels_per_point();
                         let fit = ui.available_width() / size.x;
@@ -2637,11 +2689,26 @@ impl RecipeView {
                             output.count = self.draft.count as u64;
                         }
                         let bounds = |s: &Slot| (s.x, s.y, s.width, s.height);
+                        let bg_rect = bg
+                            .is_some()
+                            .then(|| Rect::from_min_size(origin, vec2(c.width as f32, c.height as f32) * scale));
                         let rect_for = |s: &Slot, (x, y): (i32, i32)| {
-                            Rect::from_min_size(
+                            let mut rect = Rect::from_min_size(
                                 origin + vec2(x as f32, y as f32) * scale,
                                 vec2(s.width as f32, s.height as f32) * scale,
-                            )
+                            );
+                            if let Some(bg_r) = bg_rect
+                                && s.material() != Material::Item
+                                && (s.width > 18 || s.height > 18)
+                                && rect.min.x >= bg_r.min.x
+                                && rect.min.y >= bg_r.min.y
+                                && rect.min.x < bg_r.max.x
+                                && rect.min.y < bg_r.max.y
+                            {
+                                rect.max.x = rect.max.x.min(bg_r.max.x);
+                                rect.max.y = rect.max.y.min(bg_r.max.y);
+                            }
+                            rect
                         };
                         let apparatus = bg.as_ref().is_none_or(|image| image.empty_center)
                             && b.grid.is_none()
@@ -3365,6 +3432,40 @@ impl RecipeView {
                     });
                 }
 
+                if r.source == recipe_dump::Source::RecipeManager
+                    && !b.creating()
+                    && !b.slots.is_empty()
+                    && !b.slots.iter().any(|s| s.role == "input")
+                    && let Some(raw) = active_json.as_ref().or(r.raw_json.as_ref())
+                {
+                    let candidates = crate::recipe_patch::possible_inputs(raw);
+                    if !candidates.is_empty() {
+                        Frame::new()
+                            .fill(Color32::from_rgb(38, 36, 32))
+                            .stroke(Stroke::new(1_f32, Color32::from_rgb(108, 92, 62)))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.colored_label(mc::GOLD, t.possible_inputs[0]);
+                                ui.weak(RichText::new(t.possible_inputs[1]).size(11.));
+                                for cand in &candidates {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong(format!("{}:", cand.field_path));
+                                        let value_text = if cand.options.len() > 1 {
+                                            format!(
+                                                "{} ({})",
+                                                cand.options.join(" | "),
+                                                t.possible_inputs[2]
+                                            )
+                                        } else {
+                                            cand.options.join("")
+                                        };
+                                        ui.monospace(value_text);
+                                    });
+                                }
+                            });
+                    }
+                }
                 if assembly_changed && let Some(raw) = &active_json {
                     self.draft.custom = serde_json::to_string_pretty(raw).unwrap();
                 }
@@ -3443,10 +3544,12 @@ impl RecipeView {
                                     ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
                                 crate::design::paint_sprite(ui.painter(), icon, "forge_energy");
                                 ui.strong(t.energy_editor[0]);
-                                ui.colored_label(
-                                    if field.output { mc::ACCENT } else { mc::GOLD },
-                                    t.energy_roles[usize::from(field.output)],
-                                );
+                                let (role_color, role_label) = match field.output {
+                                    Some(true) => (mc::ACCENT, t.energy_roles[1]),
+                                    Some(false) => (mc::GOLD, t.energy_roles[0]),
+                                    None => (Color32::from_rgb(180, 190, 210), t.energy_roles[2]),
+                                };
+                                ui.colored_label(role_color, role_label);
                                 if editable {
                                     let text = b
                                         .energy_inputs

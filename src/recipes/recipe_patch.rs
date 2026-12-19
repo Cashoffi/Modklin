@@ -1336,7 +1336,7 @@ pub fn editable_chance(raw: &Value, original: &[Slot], index: usize, tags: &Tags
 pub struct EnergyField {
     pub path: String,
     pub unit: String,
-    pub output: bool,
+    pub output: Option<bool>,
     pub per_tick: bool,
 }
 
@@ -1446,7 +1446,7 @@ pub fn energy_fields(raw: &Value, slots: &[Slot]) -> Vec<EnergyField> {
         fields.push(EnergyField {
             path,
             unit: unit.into(),
-            output: role.unwrap_or_else(|| slot.is_some_and(Slot::output)),
+            output: role.or_else(|| slot.map(Slot::output)),
             per_tick: per_tick || unit.ends_with("/t") || slot.is_some_and(slot_per_tick),
         });
     };
@@ -1780,7 +1780,7 @@ fn energy_suffixes_preserve_codec() {
     let fields = energy_fields(&raw, &[]);
     assert_eq!(fields.len(), 2);
     for f in fields {
-        if f.output {
+        if f.output == Some(true) {
             assert!(f.set(&mut raw, "3"));
             assert_eq!(raw["energy_output"], "3.0MJ");
             assert!(f.set(&mut raw, "3.25"));
@@ -1806,7 +1806,7 @@ fn energy_formats_and_units() {
     let get = |key: &str| fields.iter().find(|f| f.path == key).unwrap();
     assert!(get("/energyPerTick").per_tick);
     assert_eq!(get("/rf_per_tick").unit, "RF");
-    assert!(get("/tickOutputs/eu/0/content").output);
+    assert_eq!(get("/tickOutputs/eu/0/content").output, Some(true));
     assert_eq!(get("/energy/output").unit, "MJ");
     assert!(get("/energy/input").set(&mut recipe, "25,75"));
     assert!(get("/EUt").set(&mut recipe, "-128"));
@@ -2544,6 +2544,227 @@ fn parses_and_patches_mekanism_121_chemical_recipes() {
     assert_eq!(tpl.results[0].id, "mekanism:hdpe_pellet");
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputCandidate {
+    pub field_path: String,
+    /// Labels for a single logical position. More than one entry means explicit OR alternatives.
+    pub options: Vec<String>,
+}
+
+const SKIP_CANDIDATE_KEYS: &[&str] = &[
+    "type",
+    "category",
+    "group",
+    "show_notification",
+    "id",
+    "neoforge:conditions",
+    "forge:conditions",
+    "conditions",
+    "result",
+    "results",
+    "output",
+    "outputs",
+    "item_output",
+    "fluid_output",
+    "chemical_output",
+    "left_chemical_output",
+    "right_chemical_output",
+    "secondary",
+    "secondaries",
+    "byproduct",
+    "byproducts",
+    "extra",
+    "extras",
+    "chanced_output",
+    "energy",
+    "energy_required",
+    "energy_cost",
+    "energy_input",
+    "energy_output",
+    "duration",
+    "time",
+    "processing_time",
+    "processingTime",
+    "cookingtime",
+    "cookingTime",
+    "experience",
+    "xp",
+    "heat",
+    "heat_requirement",
+    "heatRequirement",
+    "source",
+    "sourceCost",
+    "exp",
+    "cost",
+    "color",
+];
+
+fn format_resource_node(v: &Value) -> Option<String> {
+    let map = v.as_object()?;
+    let (id, is_tag) = if let Some(s) = map.get("item").and_then(Value::as_str) {
+        (s.to_owned(), false)
+    } else if let Some(s) = map.get("fluid").and_then(Value::as_str) {
+        (s.to_owned(), false)
+    } else if let Some(s) = map.get("chemical").and_then(Value::as_str) {
+        (s.to_owned(), false)
+    } else if let Some(s) = map.get("tag").and_then(Value::as_str) {
+        (format!("#{}", s.trim_start_matches('#')), true)
+    } else if let Some(s) = map.get("fluidTag").and_then(Value::as_str) {
+        (format!("#{}", s.trim_start_matches('#')), true)
+    } else if let Some(s) = map.get("chemicalTag").and_then(Value::as_str) {
+        (format!("#{}", s.trim_start_matches('#')), true)
+    } else if let Some(s) = map.get("id").and_then(Value::as_str)
+        && (map.contains_key("count")
+            || map.contains_key("amount")
+            || map.contains_key("components"))
+    {
+        (s.to_owned(), false)
+    } else {
+        return None;
+    };
+    let _ = is_tag;
+    let qty = map
+        .get("amount")
+        .or_else(|| map.get("count"))
+        .and_then(|n| {
+            n.as_i64()
+                .map(|v| v.to_string())
+                .or_else(|| n.as_u64().map(|v| v.to_string()))
+        });
+    Some(match qty {
+        Some(q) => format!("{id} × {q}"),
+        None => id,
+    })
+}
+
+fn is_compound_or(v: &Value) -> Option<&Vec<Value>> {
+    let map = v.as_object()?;
+    let ty = map.get("type").and_then(Value::as_str)?;
+    if ty == "neoforge:compound" || ty == "forge:compound" || ty.ends_with(":compound") {
+        return map.get("children").and_then(Value::as_array);
+    }
+    None
+}
+
+fn collect_or_labels(items: &[Value], depth: usize) -> Vec<String> {
+    if depth == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(children) = is_compound_or(item) {
+            out.extend(collect_or_labels(children, depth - 1));
+        } else if let Some(label) = format_resource_node(item) {
+            out.push(label);
+        } else if let Some(inner) = item.get("ingredient").and_then(format_resource_node) {
+            out.push(inner);
+        } else if let Some(s) = item.as_str()
+            && s.contains(':')
+        {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+fn collect_candidates(v: &Value, path: &str, depth: usize, out: &mut Vec<InputCandidate>) {
+    const MAX_CANDIDATES: usize = 64;
+    if depth == 0 || out.len() >= MAX_CANDIDATES {
+        return;
+    }
+    if let Some(children) = is_compound_or(v) {
+        let options = collect_or_labels(children, depth);
+        if !options.is_empty() {
+            out.push(InputCandidate {
+                field_path: path.to_owned(),
+                options,
+            });
+        }
+        return;
+    }
+    if let Some(label) = format_resource_node(v) {
+        out.push(InputCandidate {
+            field_path: path.to_owned(),
+            options: vec![label],
+        });
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                if SKIP_CANDIDATE_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if k == "neoforge:conditions" || k == "forge:conditions" {
+                    continue;
+                }
+                let child_path = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}/{k}")
+                };
+                if out.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                // Check explicit wrapped ingredient/fluid/chemical objects while preserving outer amount
+                if matches!(k.as_str(), "ingredient" | "fluid" | "chemical" | "item")
+                    && let Some(label) = format_resource_node(val)
+                {
+                    let qty = map
+                        .get("amount")
+                        .or_else(|| map.get("count"))
+                        .and_then(|n| {
+                            n.as_i64()
+                                .map(|x| x.to_string())
+                                .or_else(|| n.as_u64().map(|x| x.to_string()))
+                        });
+                    let full = match qty {
+                        Some(q) if !label.contains(" × ") => format!("{label} × {q}"),
+                        _ => label,
+                    };
+                    out.push(InputCandidate {
+                        field_path: path.to_owned(),
+                        options: vec![full],
+                    });
+                    return;
+                }
+                collect_candidates(val, &child_path, depth - 1, out);
+            }
+        }
+        Value::Array(arr) => {
+            // Do NOT collapse a list of separate slot positions (e.g. two items in `modifiers`
+            // or `ingredients`). Only collapse an array nested directly inside an outer array
+            // (representing OR alternatives for a single slot position).
+            for (i, item) in arr.iter().enumerate() {
+                if out.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                let child_path = format!("{path}/{i}");
+                if let Value::Array(or_items) = item {
+                    let options = collect_or_labels(or_items, depth - 1);
+                    if !options.is_empty() {
+                        out.push(InputCandidate {
+                            field_path: child_path,
+                            options,
+                        });
+                    }
+                } else {
+                    collect_candidates(item, &child_path, depth - 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract unconfirmed read-only input candidates from `raw_json` when the dump
+/// has no visual JEI input slots. Never hardcodes mod names or declares slots editable.
+pub fn possible_inputs(raw: &Value) -> Vec<InputCandidate> {
+    let mut out = Vec::new();
+    collect_candidates(raw, "", 6, &mut out);
+    out
+}
+
 #[test]
 fn brush_guard_blocks_incompatible_domains_and_tags() {
     let fluid_target = SlotTarget {
@@ -2778,5 +2999,145 @@ fn slot_click_auto_switches_palette_tab_even_without_json_path() {
             ResourceDomain::Item
         )),
         Err(BrushBlockReason::RoleNotEditable(SlotRole::Catalyst))
+    );
+}
+
+#[test]
+fn possible_inputs_skips_conditions_and_keeps_distinct_list_positions() {
+    let raw = json!({
+        "type": "actuallyadditions:empowering",
+        "neoforge:conditions": [
+            {"type": "neoforge:mod_loaded", "modid": "actuallyadditions"}
+        ],
+        "base": {"item": "actuallyadditions:void_crystal_block"},
+        "modifiers": [
+            {"item": "minecraft:ink_sac"},
+            {"item": "minecraft:coal"}
+        ],
+        "alt_input": {
+            "type": "neoforge:compound",
+            "children": [
+                {"item": "minecraft:iron_ingot"},
+                {"tag": "c:ingots/copper"}
+            ]
+        },
+        "energy": 50000,
+        "result": {"id": "actuallyadditions:empowered_void_crystal_block", "count": 1}
+    });
+
+    let cands = possible_inputs(&raw);
+    assert!(
+        !cands.iter().any(|c| c.field_path.contains("conditions")
+            || c.field_path.contains("result")
+            || c.field_path.contains("energy")),
+        "unexpected metadata/condition/output in candidates: {cands:?}"
+    );
+    assert!(cands.iter().any(
+        |c| c.field_path == "base" && c.options == vec!["actuallyadditions:void_crystal_block"]
+    ));
+    // Two distinct list positions in `modifiers` MUST remain two separate candidates.
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.field_path == "modifiers/0" && c.options == vec!["minecraft:ink_sac"])
+    );
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.field_path == "modifiers/1" && c.options == vec!["minecraft:coal"])
+    );
+    // Explicit neoforge:compound OR node collapses into ONE candidate with 2 options.
+    assert!(cands.iter().any(|c| {
+        c.field_path == "alt_input" && c.options == vec!["minecraft:iron_ingot", "#c:ingots/copper"]
+    }));
+}
+
+#[test]
+fn chemical_i64_amount_roundtrip_without_f64_loss() {
+    const EXACT_AMOUNT: i64 = 9_007_199_254_740_993; // 2^53 + 1, loses precision in f64
+    let raw = json!({
+        "type": "mekanism:oxidizing",
+        "input": {"item": "mekanism:diamond_dust"},
+        "output": {"chemical": "mekanism:diamond", "amount": EXACT_AMOUNT}
+    });
+    let slots: Vec<Slot> = serde_json::from_value(json!([
+        {"kind":"item","role":"input","x":0,"y":0,"width":18,"height":18,"entries":["mekanism:diamond_dust"],"count":1},
+        {"kind":"chemical","role":"output","x":80,"y":0,"width":18,"height":58,"entries":["mekanism:diamond"],"count":EXACT_AMOUNT}
+    ]))
+    .unwrap();
+
+    // No-op export round-trip
+    let exported = patch_original(&raw, &slots, &slots, None, &Tags::new()).unwrap();
+    let reimported: Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(reimported["output"]["amount"].as_i64(), Some(EXACT_AMOUNT));
+
+    // Also verify possible_inputs formats exact i64 without f64 rounding
+    let cands = possible_inputs(&json!({
+        "type": "demo:chem_in",
+        "chemical_input": {"chemical": "mekanism:oxygen", "amount": EXACT_AMOUNT}
+    }));
+    assert_eq!(
+        cands[0].options,
+        vec![format!("mekanism:oxygen × {EXACT_AMOUNT}")]
+    );
+}
+
+#[test]
+fn noop_export_preserves_components_removal_flat_nested_and_custom_type() {
+    let raw = json!({
+        "type": "demo:modern_machine",
+        "flat_input": {"item": "minecraft:iron_sword", "count": 2},
+        "nested_input": {
+            "type": "neoforge:sized",
+            "ingredient": {"tag": "c:ingots/iron"},
+            "count": 3
+        },
+        "fluid_input": {
+            "fluid": "minecraft:water",
+            "amount": 500
+        },
+        "result": {
+            "id": "minecraft:diamond_sword",
+            "count": 1,
+            "components": {
+                "minecraft:custom_name": "{\"text\":\"Modklin\"}",
+                "!minecraft:damage": {}
+            }
+        }
+    });
+    let slots: Vec<Slot> = serde_json::from_value(json!([
+        {"kind":"item","role":"input","x":0,"y":0,"width":18,"height":18,"entries":["minecraft:iron_sword"],"count":2},
+        {"kind":"item","role":"output","x":80,"y":0,"width":18,"height":18,"entries":["minecraft:diamond_sword"],"count":1}
+    ]))
+    .unwrap();
+
+    let exported = patch_original(&raw, &slots, &slots, None, &Tags::new()).unwrap();
+    let parsed: Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(parsed, raw);
+    assert_eq!(parsed["nested_input"]["type"], "neoforge:sized");
+    assert_eq!(parsed["nested_input"]["ingredient"]["tag"], "c:ingots/iron");
+    assert_eq!(parsed["flat_input"]["count"], 2);
+    assert_eq!(
+        parsed["result"]["components"]["!minecraft:damage"],
+        json!({})
+    );
+}
+
+#[test]
+fn energy_field_without_direction_is_neutral() {
+    let raw = json!({
+        "type": "ironfurnaces:generator_blasting",
+        "energy": 750000
+    });
+    let fields = energy_fields(&raw, &[]);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].output, None);
+    assert_eq!(
+        crate::locale::Language::Russian.text().energy_roles[2],
+        "Энергия"
+    );
+    assert_eq!(
+        crate::locale::Language::English.text().energy_roles[2],
+        "Energy"
     );
 }
