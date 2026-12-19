@@ -597,7 +597,8 @@ impl QuestView {
             match result {
                 Ok(doc) => {
                     self.doc = Some(doc);
-                    self.saved = true
+                    self.saved = true;
+                    self.chain_undo = None;
                 }
                 Err(e) => self.error = format!("{} · {e}", l.saveerror),
             }
@@ -668,6 +669,7 @@ impl QuestView {
         if self.saved && ui.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty()) {
             self.saved = false
         }
+        let mut reload_disk = false;
         if waiting || !self.error.is_empty() || self.doc.is_none() || !mode.writable {
             ui.horizontal_wrapped(|ui| {
                 if self.doc.is_none() {
@@ -692,8 +694,21 @@ impl QuestView {
                     {
                         ui.ctx().copy_text(self.error.clone())
                     }
+                    if self.doc.is_some()
+                        && !waiting
+                        && ui
+                            .add(mc_button(l.retry))
+                            .on_hover_text(&self.error)
+                            .clicked()
+                    {
+                        reload_disk = true;
+                    }
                 }
             });
+        }
+        if reload_disk {
+            self.start(ui.ctx(), assets.game.clone(), view.profile, self.profile);
+            return close;
         }
         if waiting {
             ui.disable()
@@ -1032,10 +1047,12 @@ impl QuestView {
                 self.chain = None;
             }
         }
-        if self.chain.is_none()
-            && let Some((ch_key, _)) = self.chain_undo.as_ref()
-            && ch_key == &e.chapter
+        if let Some((ch_key, _)) = self.chain_undo.as_ref()
+            && ch_key != &e.chapter
         {
+            self.chain_undo = None;
+        }
+        if self.chain.is_none() && self.chain_undo.is_some() {
             let chain_l = t.quest_chain();
             Area::new(Id::new("ftb_quest_chain_undo"))
                 .anchor(Align2::CENTER_BOTTOM, vec2(0., -52.))
@@ -1045,11 +1062,16 @@ impl QuestView {
                         .stroke(Stroke::new(1_f32, LINE))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
-                            if ui.add(mc_button(chain_l.undo)).clicked()
-                                && let Some((key, prev)) = self.chain_undo.take()
-                            {
-                                doc.chapters.insert(key, prev);
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.add(mc_button(chain_l.undo)).clicked()
+                                    && let Some((key, prev)) = self.chain_undo.take()
+                                {
+                                    doc.chapters.insert(key, prev);
+                                }
+                                if ui.add(mc_button("×")).clicked() {
+                                    self.chain_undo = None;
+                                }
+                            });
                         });
                 });
         }
