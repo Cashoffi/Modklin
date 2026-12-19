@@ -1030,7 +1030,17 @@ fn energy_shape(key: &str) -> Option<(&'static str, Option<bool>, bool)> {
         "rf" | "rft" | "rf/t" | "rfcost" => ("RF", None),
         "eu" | "eut" | "eu/t" | "eucost" => ("EU", None),
         "joules" => ("J", None),
+        "power" | "powercost" | "powerusage" | "powerrate" | "energyperoperation"
+        | "energyneeded" | "energyamount" => ("", None),
+        "powerinput" => ("", Some(false)),
+        "poweroutput" => ("", Some(true)),
         "mana" | "manacost" => ("mana", None),
+        "vis" => ("vis", None),
+        "aura" => ("aura", None),
+        "ember" => ("ember", None),
+        "essence" => ("essence", None),
+        "blood" | "syphon" => ("LP", None),
+        "stress" | "su" => ("SU", None),
         _ => return None,
     };
     Some((unit, out, tick))
@@ -1222,6 +1232,16 @@ pub(crate) fn is_time_param(name: &str) -> bool {
             | "cooktime"
             | "processtime"
             | "crafttime"
+            | "craftingtime"
+            | "smelttime"
+            | "burntime"
+            | "brewtime"
+            | "recipetime"
+            | "operatingtime"
+            | "worktime"
+            | "totaltime"
+            | "cycletime"
+            | "maxprogress"
             | "time"
     )
 }
@@ -2046,12 +2066,42 @@ fn detects_universal_time_parameters_and_vanilla_furnace_defaults() {
         ("craft_time", 100),
         ("processingTime", 250),
         ("duration", 40),
+        ("smelt_time", 160),
+        ("burn_time", 200),
+        ("brew_time", 400),
+        ("recipe_time", 80),
+        ("crafting_time", 100),
+        ("operating_time", 60),
+        ("work_time", 50),
+        ("total_time", 120),
+        ("cycle_time", 30),
+        ("max_progress", 200),
     ] {
         let raw = json!({"type": "demo:machine", key: value});
         let p = parameters(&raw, true);
         assert!(
             p.iter().any(|x| x.key == key && x.value == value),
             "missing time parameter {key}"
+        );
+    }
+
+    for (key, unit) in [
+        ("energy_per_tick", "FE"),
+        ("energy_per_operation", "FE"),
+        ("power_cost", "FE"),
+        ("mana", "mana"),
+        ("vis", "vis"),
+        ("aura", "aura"),
+        ("ember", "ember"),
+        ("essence", "essence"),
+        ("syphon", "LP"),
+        ("stress", "SU"),
+    ] {
+        let raw = json!({"type": "demo:machine", key: 500});
+        let fields = energy_fields(&raw, &[]);
+        assert!(
+            fields.iter().any(|f| f.path == format!("/{key}")),
+            "missing energy/magic field {key} ({unit})"
         );
     }
 }
