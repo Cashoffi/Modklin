@@ -19,6 +19,13 @@ pub(crate) fn source_label<'a>(files: &'a [ProjectFile], source: &'a str) -> &'a
     source.rsplit('/').next().unwrap_or(source)
 }
 
+// Owned by the registry so a project reload invalidates all cached indices.
+pub(crate) struct RecipeSearch {
+    needle: String,
+    tags: bool,
+    indices: Vec<usize>,
+}
+
 #[derive(Clone, Default)]
 struct PickerState {
     material: usize,
@@ -223,52 +230,6 @@ impl<'a> ItemPickerWidget<'a> {
             0
         };
         let mut seen = HashSet::new();
-        let matches: Vec<_> = self.registry.picker_order[order]
-            .iter()
-            .map(|&index| &self.registry.entries[index])
-            .take(if material == 0 { usize::MAX } else { 0 })
-            .chain(material_entries.into_iter().flatten())
-            .filter(|entry| extra.is_none() || entry.kind == Kind::Item)
-            .filter(|entry| !blocks || entry.kind == Kind::Block)
-            .chain(extra.into_iter().flat_map(|r| r.entries.iter()))
-            .filter(|entry| {
-                if entry.kind == Kind::Tag
-                    && (!self.tags || tag_query.is_none() && state.filter != 4)
-                {
-                    return false;
-                }
-                let namespace = entry
-                    .id
-                    .trim_start_matches('#')
-                    .split_once(':')
-                    .map_or("", |(ns, _)| ns);
-                let allowed = match state.filter {
-                    1 => entry.kind == Kind::Block,
-                    2 => entry.kind == Kind::Item,
-                    3 => namespace != "minecraft",
-                    4 => match material {
-                        1 => favorites.contains(&format!("fluid/{}", entry.id)),
-                        2 => favorites.contains(&format!("chemical/{}", entry.id)),
-                        _ => favorites.contains(&entry.id),
-                    },
-                    _ => true,
-                };
-                if !allowed {
-                    return false;
-                }
-                let matched = if let Some(query) = mod_query {
-                    namespace.contains(query)
-                        || mod_names
-                            .get(entry.source.as_ref())
-                            .is_some_and(|name| name.contains(query))
-                } else if let Some(query) = tag_query {
-                    entry.kind == Kind::Tag && entry.search_score(query).is_some()
-                } else {
-                    entry.search_score(&needle).is_some()
-                };
-                matched && seen.insert(entry.id.as_str())
-            })
-            .collect();
         let width = ui.available_width();
         let (minimum, gap) = (37., 4.);
         let columns = ((width + gap) / (minimum + gap)).floor().max(1.) as usize;
@@ -276,10 +237,95 @@ impl<'a> ItemPickerWidget<'a> {
         let remaining = height - (ui.cursor().top() - top) - 32.;
         let rows = (remaining / (slot + gap)).floor().clamp(1., 32.) as usize;
         let page_size = columns * rows;
-        let pages = matches.len().div_ceil(page_size);
-        state.page = state.page.min(pages.saturating_sub(1));
-        let start = state.page * page_size;
-        let visible = matches[start..(start + page_size).min(matches.len())].to_vec();
+        let mut accept = |entry: &'a Entry| {
+            if entry.kind == Kind::Tag && (!self.tags || tag_query.is_none() && state.filter != 4) {
+                return false;
+            }
+            let namespace = entry
+                .id
+                .trim_start_matches('#')
+                .split_once(':')
+                .map_or("", |(ns, _)| ns);
+            let allowed = match state.filter {
+                1 => entry.kind == Kind::Block,
+                2 => entry.kind == Kind::Item,
+                3 => namespace != "minecraft",
+                4 => match material {
+                    1 => favorites.contains(&format!("fluid/{}", entry.id)),
+                    2 => favorites.contains(&format!("chemical/{}", entry.id)),
+                    _ => favorites.contains(&entry.id),
+                },
+                _ => true,
+            };
+            if !allowed {
+                return false;
+            }
+            let matched = if let Some(query) = mod_query {
+                namespace.contains(query)
+                    || mod_names
+                        .get(entry.source.as_ref())
+                        .is_some_and(|name| name.contains(query))
+            } else if let Some(query) = tag_query {
+                entry.kind == Kind::Tag && entry.search_score(query).is_some()
+            } else {
+                entry.search_score(&needle).is_some()
+            };
+            matched && seen.insert(entry.id.as_str())
+        };
+        let page = |len: usize| {
+            let pages = len.div_ceil(page_size);
+            let current = state.page.min(pages.saturating_sub(1));
+            let start = current * page_size;
+            (pages, current, start..(start + page_size).min(len))
+        };
+        // The compact recipe picker uses EMI order. Favorites and @mod depend
+        // on external lists and are evaluated against their live values.
+        let (pages, current, visible) = if self.id == "recipe_items"
+            && extra.is_none()
+            && state.filter == 0
+            && mod_query.is_none()
+        {
+            let mut cached = self.registry.recipe_search.lock().unwrap();
+            if cached
+                .as_ref()
+                .is_none_or(|c| c.needle != needle || c.tags != self.tags)
+            {
+                let indices = self.registry.picker_order[0]
+                    .iter()
+                    .copied()
+                    .filter(|&i| accept(&self.registry.entries[i]))
+                    .collect();
+                *cached = Some(RecipeSearch {
+                    needle: needle.clone(),
+                    tags: self.tags,
+                    indices,
+                });
+            }
+            let indices = &cached.as_ref().unwrap().indices;
+            let (pages, current, range) = page(indices.len());
+            (
+                pages,
+                current,
+                indices[range]
+                    .iter()
+                    .map(|&i| &self.registry.entries[i])
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            let matches: Vec<_> = self.registry.picker_order[order]
+                .iter()
+                .map(|&index| &self.registry.entries[index])
+                .take(if material == 0 { usize::MAX } else { 0 })
+                .chain(material_entries.into_iter().flatten())
+                .filter(|entry| extra.is_none() || entry.kind == Kind::Item)
+                .filter(|entry| !blocks || entry.kind == Kind::Block)
+                .chain(extra.into_iter().flat_map(|r| r.entries.iter()))
+                .filter(|entry| accept(entry))
+                .collect();
+            let (pages, current, range) = page(matches.len());
+            (pages, current, matches[range].to_vec())
+        };
+        state.page = current;
         let mut picked = None;
         let mut context = None;
         let mut favorites_changed = false;
