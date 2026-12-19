@@ -1055,15 +1055,25 @@ impl Snapshot {
             }
             recipe_dump::static_recipe(&mut categories, &ir);
             let category = categories.get_mut(&ir.recipe_type).unwrap();
-            category.icon_item = match ir.recipe_type.as_str() {
-                "minecraft:smelting" => Some("minecraft:furnace".into()),
+            let default_icon = match ir.recipe_type.as_str() {
+                "minecraft:smelting" => Some("minecraft:furnace"),
+                "minecraft:blasting" => Some("minecraft:blast_furnace"),
+                "minecraft:smoking" => Some("minecraft:smoker"),
+                "minecraft:campfire_cooking" => Some("minecraft:campfire"),
+                "minecraft:stonecutting" => Some("minecraft:stonecutter"),
+                "minecraft:smithing_transform" | "minecraft:smithing_trim" => {
+                    Some("minecraft:smithing_table")
+                }
                 ty if recipe_dump::is_crafting_category(ty)
                     || ty == "minecraft:crafting_special" =>
                 {
-                    Some("minecraft:crafting_table".into())
+                    Some("minecraft:crafting_table")
                 }
                 _ => None,
             };
+            if let Some(icon) = default_icon {
+                category.icon_item = Some(icon.into());
+            }
             if category.recipes.len() == 1
                 && !ir.recipe_type.starts_with("minecraft:")
                 && let Some(&title) = titles.get(&ir.recipe_type)
@@ -1072,7 +1082,9 @@ impl Snapshot {
             }
             let layout = layouts.get(ir.recipe_type.as_str());
             if let Some((jei, layout)) = layout {
-                category.icon_item = stack(&jei["icon_item"]).or(category.icon_item.take());
+                if let Some(icon) = stack(&jei["icon_item"]) {
+                    category.icon_item = Some(icon);
+                }
                 if category.recipes.len() == 1 {
                     category.workstations = jei["workstations"]
                         .as_array()
