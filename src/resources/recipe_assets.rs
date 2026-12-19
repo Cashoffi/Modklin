@@ -47,6 +47,7 @@ pub struct Source {
     pub asset_sources: Arc<BTreeMap<String, Vec<Arc<str>>>>,
 }
 
+#[derive(Clone)]
 pub struct Icon {
     pub width: usize,
     pub height: usize,
@@ -286,6 +287,7 @@ impl Source {
             source: self,
             opened: HashMap::new(),
         };
+        let mut tacz_icons: Option<HashMap<String, Icon>> = None;
         let cache = IconCache::for_source(self);
         for (id, source) in requests {
             let preferred = if source.starts_with("kubejs/") {
@@ -330,13 +332,21 @@ impl Source {
                         assets.bytes(preferred, namespace, path, limit)
                     })
                     .or_else(|| {
-                        let fallback = icon(&mut assets, preferred, base).or_else(|| {
-                            let plain = crate::bridge_v1::base_item(&id);
-                            if plain == base {
-                                return None;
-                            }
-                            icon(&mut assets, preferred, plain)
-                        })?;
+                        let fallback = icon(&mut assets, preferred, base)
+                            .or_else(|| {
+                                let plain = crate::bridge_v1::base_item(&id);
+                                if plain == base {
+                                    return None;
+                                }
+                                icon(&mut assets, preferred, plain)
+                            })
+                            .or_else(|| {
+                                let map = tacz_icons
+                                    .get_or_insert_with(|| load_tacz_slot_icons(&self.game));
+                                map.get(base)
+                                    .cloned()
+                                    .or_else(|| map.get(crate::bridge_v1::base_item(&id)).cloned())
+                            })?;
                         let image = image::RgbaImage::from_raw(
                             fallback.width as u32,
                             fallback.height as u32,
@@ -817,6 +827,191 @@ fn decode_icon(bytes: Vec<u8>, animated: bool) -> Option<Icon> {
     })
 }
 
+fn parse_tacz_slot_key(entry_path: &str) -> Option<String> {
+    let normalized = entry_path.replace('\\', "/");
+    let idx = normalized.rfind("assets/")?;
+    if idx > 0 && normalized.as_bytes()[idx - 1] != b'/' {
+        return None;
+    }
+    let after_assets = &normalized[idx + "assets/".len()..];
+    let mut parts = after_assets.split('/');
+    let ns = parts.next()?;
+    if parts.next()? != "textures" {
+        return None;
+    }
+    let kind = parts.next()?;
+    if !matches!(kind, "gun" | "ammo" | "attachment") {
+        return None;
+    }
+    if parts.next()? != "slot" {
+        return None;
+    }
+    let file = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let name = file.strip_suffix(".png")?;
+    let id = format!("{ns}:{name}");
+    valid_id(&id).then_some(id)
+}
+
+fn read_bounded_bytes(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+fn scan_tacz_archive(
+    path: &Path,
+    icons: &mut HashMap<String, Icon>,
+    total_bytes: &mut u64,
+    overwrite: bool,
+) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return;
+    };
+    let count = archive.len().min(MAX_CATALOG_FILES);
+    for i in 0..count {
+        if *total_bytes >= MAX_CATALOG_BYTES {
+            break;
+        }
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(id) = parse_tacz_slot_key(entry.name()) else {
+            continue;
+        };
+        if !overwrite && icons.contains_key(&id) {
+            continue;
+        }
+        let Some(bytes) = read_bounded_bytes(entry, MAX_PNG) else {
+            continue;
+        };
+        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if let Some(icon) = decode_icon(bytes, true) {
+            icons.insert(id, icon);
+        }
+    }
+}
+
+fn scan_tacz_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    icons: &mut HashMap<String, Icon>,
+    total_bytes: &mut u64,
+) {
+    if depth > 12 || *visited >= MAX_CATALOG_FILES || *total_bytes >= MAX_CATALOG_BYTES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if *visited >= MAX_CATALOG_FILES || *total_bytes >= MAX_CATALOG_BYTES {
+            break;
+        }
+        *visited += 1;
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            scan_tacz_dir(root, &path, depth + 1, visited, icons, total_bytes);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel_str) = rel.to_str() else {
+            continue;
+        };
+        let Some(id) = parse_tacz_slot_key(rel_str) else {
+            continue;
+        };
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let Some(bytes) = read_bounded_bytes(file, MAX_PNG) else {
+            continue;
+        };
+        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if let Some(icon) = decode_icon(bytes, true) {
+            icons.insert(id, icon);
+        }
+    }
+}
+
+fn load_tacz_slot_icons(game: &Path) -> HashMap<String, Icon> {
+    let mut icons = HashMap::new();
+    let mut total_bytes = 0u64;
+
+    let mods_dir = game.join("mods");
+    if let Ok(entries) = std::fs::read_dir(&mods_dir) {
+        let mut jars: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                    && p.is_file()
+            })
+            .collect();
+        jars.sort();
+        for jar in jars {
+            if total_bytes >= MAX_CATALOG_BYTES {
+                break;
+            }
+            scan_tacz_archive(&jar, &mut icons, &mut total_bytes, false);
+        }
+    }
+
+    let tacz_dir = game.join("tacz");
+    if let Ok(entries) = std::fs::read_dir(&tacz_dir) {
+        let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        items.sort();
+        let mut visited = 0usize;
+        for item in items {
+            if total_bytes >= MAX_CATALOG_BYTES || visited >= MAX_CATALOG_FILES {
+                break;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&item) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file()
+                && item
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            {
+                scan_tacz_archive(&item, &mut icons, &mut total_bytes, true);
+            } else if meta.is_dir() {
+                scan_tacz_dir(&item, &item, 0, &mut visited, &mut icons, &mut total_bytes);
+            }
+        }
+    }
+
+    icons
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,6 +1247,106 @@ mod tests {
         assert_eq!(&icon.rgba[..4], &[0; 4]);
         let center = 4 * (32 * icon.width + 32);
         assert_eq!(&icon.rgba[center..center + 4], &[3, 7, 229, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn loads_tacz_slot_icons_from_mod_jars_and_external_gunpacks() -> io::Result<()> {
+        use image::ImageEncoder;
+        let encode_rect = |rgba: [u8; 4]| {
+            let mut bytes = Vec::new();
+            let pixels = [
+                rgba[0], rgba[1], rgba[2], rgba[3], rgba[0], rgba[1], rgba[2], rgba[3],
+            ];
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(&pixels, 2, 1, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            bytes
+        };
+
+        assert_eq!(
+            parse_tacz_slot_key(
+                "assets/tacz/custom/default/assets/tacz/textures/gun/slot/kar98.png"
+            )
+            .as_deref(),
+            Some("tacz:kar98")
+        );
+        assert_eq!(
+            parse_tacz_slot_key("pack\\assets\\demo\\textures\\ammo\\slot\\9mm.png").as_deref(),
+            Some("demo:9mm")
+        );
+        assert!(parse_tacz_slot_key("myassets/tacz/textures/gun/slot/kar98.png").is_none());
+        assert!(parse_tacz_slot_key("assets/tacz/textures/gun/slot/sub/kar98.png").is_none());
+        assert!(parse_tacz_slot_key("assets/tacz/textures/gun/hud/kar98.png").is_none());
+
+        let directory = tempfile::tempdir()?;
+        let game = directory.path();
+        std::fs::create_dir_all(game.join("mods"))?;
+        std::fs::create_dir_all(game.join("tacz"))?;
+        let options = zip::write::SimpleFileOptions::default();
+
+        let mut jar = zip::ZipWriter::new(File::create(game.join("mods/tacz.jar"))?);
+        jar.start_file(
+            "assets/tacz/custom/tacz_default_gun/assets/tacz/textures/gun/slot/kar98.png",
+            options,
+        )?;
+        jar.write_all(&encode_rect([10, 200, 30, 255]))?;
+        jar.start_file(
+            "assets/tacz/custom/tacz_default_gun/assets/tacz/textures/ammo/slot/9mm.png",
+            options,
+        )?;
+        jar.write_all(&encode_rect([20, 40, 220, 255]))?;
+        jar.start_file(
+            "assets/tacz/custom/tacz_default_gun/assets/tacz/textures/gun/slot/m4a1.png",
+            options,
+        )?;
+        jar.write_all(&encode_rect([100, 100, 100, 255]))?;
+        jar.finish()?;
+
+        let mut pack_zip = zip::ZipWriter::new(File::create(game.join("tacz/addon.zip"))?);
+        pack_zip.start_file(
+            "assets/addon/textures/attachment/slot/scope_lpvo.png",
+            options,
+        )?;
+        pack_zip.write_all(&encode_rect([240, 120, 10, 255]))?;
+        pack_zip.finish()?;
+
+        let unpacked = game.join("tacz/override/assets/tacz/textures/gun/slot/m4a1.png");
+        std::fs::create_dir_all(unpacked.parent().unwrap())?;
+        std::fs::write(&unpacked, encode_rect([250, 10, 150, 255]))?;
+
+        let source = Source {
+            game: game.into(),
+            client: None,
+            asset_sources: Default::default(),
+        };
+        let icons = source.icons(vec![
+            ("tacz:kar98".into(), "mods/tacz.jar".into()),
+            ("tacz:9mm".into(), "mods/tacz.jar".into()),
+            ("addon:scope_lpvo".into(), "mods/tacz.jar".into()),
+            ("tacz:m4a1".into(), "mods/tacz.jar".into()),
+        ]);
+
+        let center_pixel = |icon: &Icon| -> [u8; 4] {
+            let idx = 4 * ((icon.height / 2) * icon.width + icon.width / 2);
+            icon.rgba[idx..idx + 4].try_into().unwrap()
+        };
+        assert_eq!(
+            center_pixel(icons[0].1.as_ref().expect("jar gun icon")),
+            [10, 200, 30, 255]
+        );
+        assert_eq!(
+            center_pixel(icons[1].1.as_ref().expect("jar ammo icon")),
+            [20, 40, 220, 255]
+        );
+        assert_eq!(
+            center_pixel(icons[2].1.as_ref().expect("zip attachment icon")),
+            [240, 120, 10, 255]
+        );
+        assert_eq!(
+            center_pixel(icons[3].1.as_ref().expect("unpacked override icon")),
+            [250, 10, 150, 255]
+        );
         Ok(())
     }
 }
