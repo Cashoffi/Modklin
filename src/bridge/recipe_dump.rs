@@ -535,11 +535,13 @@ impl Slot {
     }
 
     pub fn replacement_kind(&self, id: &str) -> &'static str {
-        match (self.fluid(), id.starts_with('#')) {
-            (true, true) => "fluid_tag",
-            (true, false) => "fluid",
-            (false, true) => "tag",
-            (false, false) => "item",
+        match (self.material(), id.starts_with('#')) {
+            (Material::Fluid, true) => "fluid_tag",
+            (Material::Fluid, false) => "fluid",
+            (Material::Chemical, true) => "chemical_tag",
+            (Material::Chemical, false) => "chemical",
+            (_, true) => "tag",
+            (_, false) => "item",
         }
     }
     pub fn fluid(&self) -> bool {

@@ -1577,21 +1577,29 @@ pub fn patch_original(
             {
                 return None;
             }
-            let fluid_tag = before.fluid()
+            let material_tag = (before.fluid()
+                || before.material() == crate::recipe_dump::Material::Chemical)
                 && field.id_key == "tag"
                 && field.count == Some(before.count)
-                && pairs.iter().filter(|(s, _)| s.fluid()).count() == 1
+                && pairs
+                    .iter()
+                    .filter(|(s, _)| s.material() == before.material())
+                    .count()
+                    == 1
                 && fields
                     .iter()
                     .filter(|f| f.count == Some(before.count) && f.id_key == "tag")
                     .count()
                     == 1;
-            if (!matches_id(before, &field.id) && !fluid_tag) || before.fluid() != after.fluid() {
+            if (!matches_id(before, &field.id) && !material_tag)
+                || before.material() != after.material()
+            {
                 return None;
             }
             if before.entries != after.entries {
                 let id = after.entries.first()?;
-                if (before.fluid() && id.starts_with('#') != (field.id_key == "tag"))
+                if ((before.fluid() || before.material() == crate::recipe_dump::Material::Chemical)
+                    && id.starts_with('#') != (field.id_key == "tag"))
                     || (field.id_key == "id" && id.starts_with('#'))
                     || !set_machine_slot_id(&mut json, field, id)
                 {
@@ -2104,4 +2112,63 @@ fn detects_universal_time_parameters_and_vanilla_furnace_defaults() {
             "missing energy/magic field {key} ({unit})"
         );
     }
+}
+
+#[test]
+fn parses_and_patches_mekanism_121_chemical_recipes() {
+    use crate::recipes::parse_machine_template;
+
+    let oxidizing = json!({
+        "type": "mekanism:oxidizing",
+        "input": {"count": 1, "tag": "c:dusts/diamond"},
+        "output": {"amount": 10, "id": "mekanism:diamond"}
+    });
+    let tpl = parse_machine_template(&oxidizing).unwrap();
+    assert_eq!(tpl.ingredients.len(), 1);
+    assert_eq!(tpl.ingredients[0].id, "#c:dusts/diamond");
+    assert_eq!(tpl.results.len(), 1);
+    assert_eq!(tpl.results[0].id, "mekanism:diamond");
+    assert_eq!(tpl.results[0].count, Some(10));
+
+    let before: Vec<Slot> = serde_json::from_value(json!([
+        {"kind":"item","role":"input","x":0,"y":0,"width":18,"height":18,"entries":["#c:dusts/diamond"],"count":1},
+        {"kind":"chemical","role":"output","x":80,"y":0,"width":18,"height":58,"entries":["mekanism:diamond"],"count":10}
+    ]))
+    .unwrap();
+    let mut after = before.clone();
+    after[1].entries = vec!["mekanism:emerald".into()];
+    after[1].count = 25;
+    let patched: Value = serde_json::from_str(
+        &patch_original(&oxidizing, &before, &after, None, &Tags::new()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(patched["output"]["id"], "mekanism:emerald");
+    assert_eq!(patched["output"]["amount"], 25);
+
+    let infusing = json!({
+        "type": "mekanism:chemical_infusing",
+        "left_input": {"amount": 1, "chemical": "mekanism:hydrofluoric_acid"},
+        "right_input": {"amount": 1, "chemical": "mekanism:uranium_oxide"},
+        "output": {"amount": 2, "id": "mekanism:uranium_hexafluoride"}
+    });
+    let tpl = parse_machine_template(&infusing).unwrap();
+    assert_eq!(tpl.ingredients.len(), 2);
+    assert_eq!(tpl.ingredients[0].id, "mekanism:hydrofluoric_acid");
+    assert_eq!(tpl.ingredients[0].id_key, "chemical");
+    assert_eq!(tpl.ingredients[1].id, "mekanism:uranium_oxide");
+    assert_eq!(tpl.results[0].id, "mekanism:uranium_hexafluoride");
+
+    let reaction = json!({
+        "type": "mekanism:reaction",
+        "chemical_input": {"amount": 10, "chemical": "mekanism:oxygen"},
+        "duration": 60,
+        "energy_required": 1000,
+        "fluid_input": {"amount": 50, "tag": "c:ethene"},
+        "item_input": {"count": 1, "item": "mekanism:substrate"},
+        "item_output": {"count": 1, "id": "mekanism:hdpe_pellet"}
+    });
+    let tpl = parse_machine_template(&reaction).unwrap();
+    assert_eq!(tpl.ingredients.len(), 3);
+    assert_eq!(tpl.results.len(), 1);
+    assert_eq!(tpl.results[0].id, "mekanism:hdpe_pellet");
 }

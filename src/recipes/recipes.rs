@@ -164,11 +164,31 @@ fn is_ingredient_key(key: &str) -> bool {
             | "base"
             | "addition"
             | "catalyst"
+            | "chemical_input"
+            | "fluid_input"
+            | "item_input"
+            | "left_input"
+            | "right_input"
+            | "main_input"
+            | "extra_input"
     )
 }
 
 fn is_result_key(key: &str) -> bool {
-    matches!(key, "results" | "outputs" | "result" | "output")
+    matches!(
+        key,
+        "results"
+            | "outputs"
+            | "result"
+            | "output"
+            | "chemical_output"
+            | "fluid_output"
+            | "item_output"
+            | "left_chemical_output"
+            | "right_chemical_output"
+            | "main_output"
+            | "secondary_output"
+    )
 }
 
 fn extract_machine_slot(
@@ -229,6 +249,13 @@ fn extract_machine_slot(
                         "fluid".into(),
                         format!("{entry_ptr}/fluid"),
                         fluid.clone(),
+                    )
+                } else if let Some(Value::String(chemical)) = map.get("chemical") {
+                    (
+                        entry_ptr.to_owned(),
+                        "chemical".into(),
+                        format!("{entry_ptr}/chemical"),
+                        chemical.clone(),
                     )
                 } else if let Some(Value::String(item)) = map.get("item") {
                     (
@@ -481,6 +508,17 @@ pub fn set_machine_slot_id(recipe: &mut Value, slot: &MachineSlot, new_id: &str)
         && let Some(Value::Object(parent)) = recipe.pointer_mut(&slot.parent_pointer)
     {
         let next_key = if is_tag { "tag" } else { "item" };
+        if next_key != slot.id_key {
+            parent.remove(&slot.id_key);
+        }
+        parent.insert(next_key.into(), Value::String(bare.to_owned()));
+        return true;
+    }
+    if !slot.parent_pointer.is_empty()
+        && slot.id_key == "chemical"
+        && let Some(Value::Object(parent)) = recipe.pointer_mut(&slot.parent_pointer)
+    {
+        let next_key = if is_tag { "tag" } else { "chemical" };
         if next_key != slot.id_key {
             parent.remove(&slot.id_key);
         }

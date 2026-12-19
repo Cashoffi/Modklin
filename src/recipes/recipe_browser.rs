@@ -2553,7 +2553,6 @@ impl RecipeView {
                                     .original_json
                                     .as_ref()
                                     .is_some_and(crate::recipe_patch::requires_raw)
-                                && s.material() != Material::Chemical
                                 && s.role != "catalyst"
                             {
                                 if (resp.middle_clicked() || (middle_clicked && slot_contains))
