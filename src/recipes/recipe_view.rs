@@ -3708,15 +3708,37 @@ impl RecipeView {
             .is_some_and(|s| s.chance > 1.)
             || b.category_id().is_some_and(|id| id.starts_with("thermal:"));
         let s = &mut b.slots[i];
+        let is_liquid = matches!(
+            s.material(),
+            crate::recipe_dump::Material::Fluid | crate::recipe_dump::Material::Chemical
+        );
         let mut count = if editable {
             crate::recipe_ir::guaranteed_count(s.count, s.chance)
         } else {
             s.count
         };
+        if is_liquid && let Some(id) = s.entries.first() {
+            ui.label(RichText::new(id).monospace().size(12.).weak());
+        }
         ui.label(RichText::new(format!("{}:", t.recipe_count)).size(12.5));
-        let mut changed = ui
-            .add(DragValue::new(&mut count).range(1..=1_000_000))
-            .changed();
+        let mut drag = DragValue::new(&mut count).range(1..=1_000_000);
+        if is_liquid {
+            drag = drag.speed(10.0);
+        }
+        let mut changed = ui.add(drag).changed();
+        if is_liquid {
+            ui.label(RichText::new("mB").size(12.).weak());
+            for preset in [100_u64, 250, 500, 1000] {
+                if ui
+                    .selectable_label(count == preset, RichText::new(preset.to_string()).size(11.5))
+                    .clicked()
+                    && count != preset
+                {
+                    count = preset;
+                    changed = true;
+                }
+            }
+        }
         if editable {
             let mut bonus = s.chance > 1. || b.bonus_slot == Some(i);
             let mut percent = if bonus { s.chance.fract() } else { s.chance } * 100.;
