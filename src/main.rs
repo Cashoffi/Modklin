@@ -122,6 +122,8 @@ mod registry_view;
 mod report;
 #[path = "app/settings.rs"]
 mod settings;
+#[path = "recipes/singularities.rs"]
+mod singularities;
 #[allow(dead_code)]
 #[path = "quests/snbt.rs"]
 mod snbt;

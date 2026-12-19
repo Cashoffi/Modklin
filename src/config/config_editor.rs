@@ -199,6 +199,7 @@ pub(crate) enum ToolScreen {
 pub(crate) enum Tool {
     Recipes,
     Unifier,
+    Singularities,
     Startup,
     Viewer,
     Tags,
@@ -433,6 +434,7 @@ pub struct ConfigEditor {
     pub worldgen: recipe_view::worldgen_rules_view::WorldgenView,
     pub stages: recipe_view::astages_view::StageView,
     unifier: recipe_view::unifier_view::UnifierView,
+    singularities: recipe_view::singularities_view::SingularitiesView,
     startup: recipe_view::startup_content_view::View,
     viewer: recipe_view::viewer_tooltips_view::ViewerView,
     pub quests: recipe_view::ftb_quests_view::QuestView,
@@ -1233,6 +1235,7 @@ impl ConfigEditor {
             (self.quests.open, t.quests().title),
             (self.stages.open, t.stages().title),
             (self.unifier.open, t.unifier().title),
+            (self.singularities.open, t.singularities().title),
             (self.startup.open, t.startup().title),
             (self.viewer.open, t.viewer().title),
         ]
@@ -1251,6 +1254,7 @@ impl ConfigEditor {
             && !self.quests.open
             && !self.stages.open
             && !self.unifier.open
+            && !self.singularities.open
             && !self.startup.open
             && !self.viewer.open
     }
@@ -1485,6 +1489,7 @@ impl ConfigEditor {
                             (t.startup().title, Tool::Startup),
                             (t.viewer().title, Tool::Viewer),
                             (t.tag_editor, Tool::Tags),
+                            (t.singularities().title, Tool::Singularities),
                             (t.wg.title, Tool::Worldgen),
                         ],
                     );
@@ -1511,6 +1516,7 @@ impl ConfigEditor {
                         match tool {
                             Tool::Recipes => self.recipe_visible = true,
                             Tool::Unifier => self.unifier.open = true,
+                            Tool::Singularities => self.singularities.open = true,
                             Tool::Startup => self.startup.open = true,
                             Tool::Viewer => self.viewer.open = true,
                             Tool::Tags => self.tags.open = true,
@@ -1531,6 +1537,7 @@ impl ConfigEditor {
             || self.quests.open
             || self.stages.open
             || self.unifier.open
+            || self.singularities.open
             || self.startup.open
             || self.viewer.open
         {
@@ -1609,6 +1616,15 @@ impl ConfigEditor {
                 {
                     self.unifier.open = false;
                     self.recipe_registry_requested = false;
+                }
+                return;
+            }
+            if self.singularities.open {
+                if self
+                    .singularities
+                    .show(ui, t, &self.recipe_view, &assets, writable && !busy)
+                {
+                    self.singularities.open = false;
                 }
                 return;
             }
@@ -2102,6 +2118,7 @@ mod tests {
                     t.tools_economy,
                     t.recipe_builder,
                     t.unifier().title,
+                    t.singularities().title,
                     t.startup().title,
                     t.viewer().title,
                     t.tag_editor,

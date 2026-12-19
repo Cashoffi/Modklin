@@ -353,6 +353,62 @@ impl Text {
         }
     }
 }
+pub struct SingularityText {
+    pub title: &'static str,
+    pub add: &'static str,
+    pub empty: &'static str,
+    pub preview_empty: &'static str,
+    pub enabled: &'static str,
+    pub id: &'static str,
+    pub color_outer: &'static str,
+    pub color_inner: &'static str,
+    pub ingredient: &'static str,
+    pub cost: &'static str,
+    pub mod_condition: &'static str,
+    pub name: &'static str,
+    pub invalid: &'static str,
+    pub saved: &'static str,
+}
+impl Text {
+    pub fn singularities(&self) -> SingularityText {
+        if self.russian {
+            SingularityText {
+                title: "Сингулярности Avaritia",
+                add: "Новая сингулярность",
+                empty: "Добавьте первую кастомную сингулярность слева.",
+                preview_empty: "Нет активных корректных сингулярностей для экспорта.",
+                enabled: "Включена",
+                id: "ID сингулярности (snake_case)",
+                color_outer: "Внешний цвет",
+                color_inner: "Внутренний цвет",
+                ingredient: "Ингредиент (item:id или #тег)",
+                cost: "Количество для компрессора",
+                mod_condition: "Условие мода (необязательно)",
+                name: "Отображаемое имя (item.avaritia.<id>)",
+                invalid: "Проверьте поле",
+                saved: "Сохранено",
+            }
+        } else {
+            SingularityText {
+                title: "Avaritia Singularities",
+                add: "New singularity",
+                empty: "Add your first custom singularity on the left.",
+                preview_empty: "No enabled valid singularities to export.",
+                enabled: "Enabled",
+                id: "Singularity ID (snake_case)",
+                color_outer: "Outer color",
+                color_inner: "Inner color",
+                ingredient: "Ingredient (item:id or #tag)",
+                cost: "Compressor cost",
+                mod_condition: "Mod condition (optional)",
+                name: "Display name (item.avaritia.<id>)",
+                invalid: "Check field",
+                saved: "Saved",
+            }
+        }
+    }
+}
+
 pub struct UnifierText {
     pub title: &'static str,
     pub rescan: &'static str,
@@ -4690,6 +4746,10 @@ impl Text {
         let (ru, en) = match tool {
             Recipes => ("Рецепты и рабочие станции", "Recipes and workstations"),
             Unifier => ("Замена дублей материалов", "Material replacements"),
+            Singularities => (
+                "Кастомные сингулярности AvaritiaNeo",
+                "Custom AvaritiaNeo singularities",
+            ),
             Startup => ("Предметы и блоки", "Items and blocks"),
             Viewer => ("Видимость и подсказки", "Visibility and tooltips"),
             Tags => ("Состав тегов", "Tag membership"),

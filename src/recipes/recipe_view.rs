@@ -28,6 +28,8 @@ mod browser;
 pub mod ftb_quests_view;
 #[path = "../loot/loot_rules_view.rs"]
 pub mod loot_rules_view;
+#[path = "singularities_view.rs"]
+pub mod singularities_view;
 #[path = "../scripts/startup_content_view.rs"]
 pub mod startup_content_view;
 #[path = "../scripts/tag_view.rs"]
