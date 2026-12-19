@@ -138,21 +138,13 @@ impl Scan {
     pub fn load(game: &Path, profile: VersionProfile) -> Result<Self, String> {
         let dir = game.join(".modklin/dump");
         let mut budget = 128 * 1024 * 1024;
-        let (tags, recipes): (Tags, Vec<Recipe>) = if dir.join("manifest.json").is_file() {
-            let s = crate::bridge_v1::load_metadata(&dir)?;
-            let mut recipes = Vec::new();
-            crate::bridge_v1::for_each_recipe(&dir, &s.manifest, |v| {
-                if let Ok(r) = serde_json::from_value::<Recipe>(v) {
-                    recipes.push(r);
-                }
-                Ok(())
-            })?;
-            (s.tags("item").into_iter().collect(), recipes)
+        // Build the small material index before consuming recipe rows. Holding
+        // every expanded ingredient until then duplicates the recipe browser.
+        let (tags, manifest) = if dir.join("manifest.json").is_file() {
+            let snapshot = crate::bridge_v1::load_catalog_metadata(&dir)?;
+            (snapshot.tags("item"), Some(snapshot.manifest))
         } else {
-            (
-                parse(&dir.join("tags.json"), &mut budget)?,
-                parse(&dir.join("recipes.json"), &mut budget)?,
-            )
+            (parse::<Tags>(&dir.join("tags.json"), &mut budget)?, None)
         };
         let path = game.join(CONFIG);
         let mut config: Config = if path.try_exists().map_err(|e| e.to_string())? {
@@ -287,7 +279,7 @@ impl Scan {
                 }
             }
         }
-        for r in recipes {
+        let mut count_recipe = |r: Recipe| {
             let ty = r
                 .recipe_type
                 .or_else(|| r.raw_json.and_then(|x| x.r#type))
@@ -322,6 +314,13 @@ impl Scan {
                         count(entry)
                     }
                 }
+            }
+        };
+        if let Some(manifest) = manifest {
+            crate::bridge_v1::visit_recipes(&dir, &manifest, count_recipe)?;
+        } else {
+            for recipe in parse::<Vec<Recipe>>(&dir.join("recipes.json"), &mut budget)? {
+                count_recipe(recipe);
             }
         }
         scan.config = config;

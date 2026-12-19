@@ -23,6 +23,8 @@ pub struct UnifierView {
     client: bool,
     category: usize,
     query: String,
+    heights: std::collections::HashMap<GroupKey, f32>,
+    geometry: Option<(f32, f32, bool)>,
 }
 impl UnifierView {
     fn start(&mut self, ctx: &Context, assets: &Source, view: &RecipeView) {
@@ -70,6 +72,7 @@ impl UnifierView {
                 self.loading = None;
                 match r {
                     Ok(scan) => {
+                        self.heights.clear();
                         self.saved = scan.config.clone();
                         self.scan = Some(scan)
                     }
@@ -255,9 +258,15 @@ impl UnifierView {
                 .id_salt("materials")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    let geometry = (ui.available_width(), ui.pixels_per_point(), t.russian);
+                    if self.geometry != Some(geometry) {
+                        self.geometry = Some(geometry);
+                        self.heights.clear();
+                    }
                     let mut any = false;
                     for g in &mut scan.config.groups {
-                        let members = &scan.groups[&g.key()];
+                        let key = g.key();
+                        let members = &scan.groups[&key];
                         if self.category != 0 && category(&g.tag_id) != Some(self.category)
                             || !g.tag_id.contains(&query)
                                 && !members.iter().any(|id| id.contains(&query))
@@ -268,7 +277,17 @@ impl UnifierView {
                             continue;
                         }
                         any = true;
-                        ui.push_id(g.key(), |ui| {
+                        // Cards wrap and have different member counts. Reuse measured
+                        // heights outside the viewport while preserving scroll extent.
+                        let top = ui.cursor().top();
+                        if let Some(&height) = self.heights.get(&key)
+                            && (top + height < ui.clip_rect().top()
+                                || top > ui.clip_rect().bottom())
+                        {
+                            ui.add_space(height);
+                            continue;
+                        }
+                        ui.push_id(&key, |ui| {
                             Frame::new()
                                 .fill(Color32::from_rgb(27, 30, 38))
                                 .corner_radius(7)
@@ -355,6 +374,7 @@ impl UnifierView {
                                 });
                         });
                         ui.add_space(7.);
+                        self.heights.insert(key, ui.cursor().top() - top);
                     }
                     if !any {
                         crate::config_editor::empty_card(ui, 120., |ui| {
@@ -439,7 +459,7 @@ fn unifier_editor_and_previews_fit() {
             };
             let mut view = RecipeView::default();
             let ctx = Context::default();
-            for (preview, client) in [(false, false), (true, false), (true, true)] {
+            for (preview, client) in [(false, false), (false, false), (true, false), (true, true)] {
                 editor.preview = preview;
                 editor.client = client;
                 let _ = ctx.run(
