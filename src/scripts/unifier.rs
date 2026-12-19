@@ -252,6 +252,33 @@ impl Scan {
                 scan.groups.insert(key, members);
             }
         }
+        // Keep previously saved rules visible even when a post-unification dump
+        // now contains only a single mod per tag, so users can toggle/undo/re-run them.
+        for (key, mut g) in old {
+            let mut members_set = BTreeSet::new();
+            if !g.canonical_item.is_empty() {
+                members_set.insert(g.canonical_item.clone());
+            }
+            for dup in &g.duplicates {
+                if !dup.is_empty() {
+                    members_set.insert(dup.clone());
+                }
+            }
+            if members_set.len() < 2 {
+                continue;
+            }
+            let members: Vec<_> = members_set.into_iter().collect();
+            for id in &members {
+                scan.items.entry(id.clone()).or_default();
+            }
+            g.duplicates = members
+                .iter()
+                .filter(|id| **id != g.canonical_item)
+                .cloned()
+                .collect();
+            config.groups.push(g);
+            scan.groups.insert(key, members);
+        }
         for (tag, ids) in &index {
             for id in ids {
                 if let Some(item) = scan.items.get_mut(id) {
@@ -734,5 +761,49 @@ mod tests {
         assert!(is_deepslate_ore("occultism:silver_ore_deepslate", &tagged));
         assert!(!is_deepslate_ore("deepslate:lead_ore", &tagged));
         assert!(!is_deepslate_ore("mekanism:lead_ore", &tagged));
+    }
+    #[test]
+    fn preserves_saved_groups_after_post_unification_dump() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+        let dir = game.join(".modklin/dump");
+        fs::create_dir_all(&dir).unwrap();
+        // Post-unification dump: only one mod remains in #c:ingots/steel.
+        fs::write(
+            dir.join("tags.json"),
+            r##"{"c:ingots/steel":["create:steel"]}"##,
+        )
+        .unwrap();
+        fs::write(dir.join("recipes.json"), "[]").unwrap();
+        fs::write(
+            game.join(CONFIG),
+            r#"{
+"mod_priority":["create","thermal"],
+"groups":[{
+  "tag_id":"c:ingots/steel",
+  "enabled":true,
+  "canonical_item":"create:steel",
+  "duplicates":["thermal:steel"],
+  "replace_inputs":true,
+  "replace_outputs":true,
+  "clean_tags":true,
+  "hide_duplicates":true
+}]
+}"#,
+        )
+        .unwrap();
+        let profile = VersionProfile::detect(Some("1.21.1"), Some("NeoForge"));
+        let mut scan = Scan::load(game, profile).unwrap();
+        assert_eq!(scan.config.groups.len(), 1);
+        assert_eq!(scan.config.groups[0].tag_id, "c:ingots/steel");
+        assert!(scan.config.groups[0].enabled);
+        assert_eq!(
+            scan.groups[&("c:ingots/steel".into(), false)],
+            vec!["create:steel", "thermal:steel"]
+        );
+        // User can now disable/undo and re-save cleanly.
+        scan.config.groups[0].enabled = false;
+        scan.save(game).unwrap();
+        assert!(!game.join(SERVER).exists());
     }
 }

@@ -153,6 +153,72 @@ fn title_from_id(item_id: &str) -> String {
         .join(" ")
 }
 
+fn to_ru_genitive_word(word: &str, adj: bool) -> String {
+    let w = word.to_lowercase();
+    if adj {
+        if let Some(stem) = w.strip_suffix("ий") {
+            return format!("{stem}его");
+        }
+        if let Some(stem) = w.strip_suffix("ый").or_else(|| w.strip_suffix("ой")) {
+            return format!("{stem}ого");
+        }
+        return w;
+    }
+    match w.as_str() {
+        "слиток" => return "слитка".into(),
+        "самородок" => return "самородка".into(),
+        "осколок" => return "осколка".into(),
+        "уголь" => return "угля".into(),
+        _ => {}
+    }
+    if let Some(stem) = w.strip_suffix('о') {
+        format!("{stem}а")
+    } else if let Some(stem) = w.strip_suffix('е') {
+        format!("{stem}я")
+    } else if let Some(stem) = w.strip_suffix('а') {
+        let prev = stem.chars().last().unwrap_or(' ');
+        if matches!(prev, 'г' | 'к' | 'х' | 'ж' | 'ч' | 'ш' | 'щ') {
+            format!("{stem}и")
+        } else {
+            format!("{stem}ы")
+        }
+    } else if let Some(stem) = w.strip_suffix('я') {
+        format!("{stem}и")
+    } else if let Some(stem) = w.strip_suffix('ь') {
+        format!("{stem}и")
+    } else if let Some(stem) = w.strip_suffix('й') {
+        format!("{stem}я")
+    } else if matches!(
+        w.chars().last(),
+        Some('б'..='д' | 'ж' | 'з' | 'к'..='н' | 'п'..='т' | 'ф'..='щ')
+    ) {
+        format!("{w}а")
+    } else {
+        w
+    }
+}
+
+fn to_ru_genitive_phrase(phrase: &str) -> String {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let last = words.len() - 1;
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let is_adj = i < last && (w.ends_with("ый") || w.ends_with("ий") || w.ends_with("ой"));
+            if i == last || is_adj {
+                to_ru_genitive_word(w, is_adj)
+            } else {
+                w.to_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Suggest localized singularity display names from the source item's ID and EN/RU names.
 pub fn suggest_names(
     item_id: &str,
@@ -190,7 +256,9 @@ pub fn suggest_names(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains(':'))
         .map(|s| {
-            let mut base = s;
+            if s.to_lowercase().contains("сингулярност") {
+                return s.to_owned();
+            }
             for prefix in [
                 "Слиток ",
                 "Блок ",
@@ -199,18 +267,14 @@ pub fn suggest_names(
                 "Кристалл ",
                 "Осколок ",
             ] {
-                if let Some(stripped) = base.strip_prefix(prefix)
+                if let Some(stripped) = s.strip_prefix(prefix)
                     && !stripped.trim().is_empty()
                 {
-                    base = stripped.trim();
-                    break;
+                    // Already in genitive case after these prefixes (e.g. "Слиток стали" -> "стали").
+                    return format!("Сингулярность {}", stripped.trim().to_lowercase());
                 }
             }
-            if base.to_lowercase().contains("сингулярност") {
-                base.to_owned()
-            } else {
-                format!("Сингулярность: {base}")
-            }
+            format!("Сингулярность {}", to_ru_genitive_phrase(s))
         });
     (en_out, ru_out)
 }
@@ -672,7 +736,24 @@ mod tests {
             Some("Дракониевый слиток"),
         );
         assert_eq!(en.as_deref(), Some("Draconium Singularity"));
-        assert_eq!(ru.as_deref(), Some("Сингулярность: Дракониевый слиток"));
+        assert_eq!(ru.as_deref(), Some("Сингулярность дракониевого слитка"));
+
+        let (_, ru_soup) = suggest_names(
+            "minecraft:beetroot_soup",
+            Some("Свекольный суп"),
+            Some("Свекольный суп"),
+        );
+        assert_eq!(ru_soup.as_deref(), Some("Сингулярность свекольного супа"));
+
+        let (_, ru_dia) = suggest_names("minecraft:diamond", Some("Алмаз"), Some("Алмаз"));
+        assert_eq!(ru_dia.as_deref(), Some("Сингулярность алмаза"));
+
+        let (_, ru_steel) = suggest_names(
+            "mekanism:ingot_steel",
+            Some("Слиток стали"),
+            Some("Слиток стали"),
+        );
+        assert_eq!(ru_steel.as_deref(), Some("Сингулярность стали"));
 
         let mut rgba = Vec::new();
         // 8 muted brown bowl pixels + 2 vivid dark red + 2 vivid bright red soup pixels
