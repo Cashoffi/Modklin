@@ -442,6 +442,125 @@ impl Layout {
         r.height = self.height as i32;
         r.grid_fallback = false;
     }
+    fn apply_grid(
+        &self,
+        r: &mut recipe_dump::Recipe,
+        inputs: &[crate::recipe_ir::RecipeSlotValue],
+    ) -> bool {
+        if inputs.is_empty() || inputs.iter().any(|i| i.grid_pos.is_none()) {
+            return false;
+        }
+        let r_inputs: Vec<_> = r.slots.iter().filter(|s| s.role == "input").collect();
+        if r_inputs.len() != inputs.len() {
+            return false;
+        }
+        let layout_inputs: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|s| s.role == "input" && s.kind == "item")
+            .collect();
+        let mut xs: Vec<_> = layout_inputs.iter().map(|s| s.x).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        let mut ys: Vec<_> = layout_inputs.iter().map(|s| s.y).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        if xs.is_empty() || ys.is_empty() || xs.len() * ys.len() != layout_inputs.len() {
+            return false;
+        }
+        let layout_outputs: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|s| s.role == "output" && s.kind == "item")
+            .collect();
+        let mut input_i = 0usize;
+        let mut output_i = 0usize;
+        let mut positions = Vec::with_capacity(r.slots.len());
+        for s in &r.slots {
+            if s.material() == recipe_dump::Material::Energy {
+                positions.push((s.x, s.y, s.width, s.height));
+            } else if s.role == "input" {
+                let Some((col, row)) = inputs.get(input_i).and_then(|v| v.grid_pos) else {
+                    return false;
+                };
+                input_i += 1;
+                if col >= xs.len() || row >= ys.len() {
+                    return false;
+                }
+                let Some(t) = layout_inputs
+                    .iter()
+                    .find(|t| t.x == xs[col] && t.y == ys[row])
+                else {
+                    return false;
+                };
+                positions.push((t.x, t.y, t.width, t.height));
+            } else if s.role == "output" {
+                let Some(t) = layout_outputs.get(output_i) else {
+                    return false;
+                };
+                output_i += 1;
+                positions.push((t.x, t.y, t.width, t.height));
+            } else {
+                return false;
+            }
+        }
+        for (s, pos) in r.slots.iter_mut().zip(positions) {
+            (s.x, s.y, s.width, s.height) = pos;
+        }
+        r.width = self.width;
+        r.height = self.height as i32;
+        r.grid_fallback = false;
+        true
+    }
+}
+fn is_fallback_slots(slots: &[recipe_dump::Slot], layout: &Layout) -> bool {
+    if layout.slots.is_empty() {
+        return false;
+    }
+    let out_of_bounds = slots.iter().any(|s| {
+        if s.material() == recipe_dump::Material::Energy {
+            return false;
+        }
+        let unpad = s.kind == "item" && s.width == 18 && s.height == 18 && (s.x == -1 || s.y == -1);
+        let (x, y, w, h) = if unpad {
+            (s.x.saturating_add(1), s.y.saturating_add(1), 16, 16)
+        } else {
+            (s.x, s.y, s.width, s.height)
+        };
+        x < 0
+            || y < 0
+            || (x as u32).saturating_add(w) > layout.width
+            || (y as u32).saturating_add(h) > layout.height
+    });
+    if out_of_bounds {
+        return true;
+    }
+    let layout_output_far = layout
+        .slots
+        .iter()
+        .find(|s| s.role == "output")
+        .is_some_and(|o| (o.x - 90).abs() > 8 || (o.y - 18).abs() > 8);
+    if !layout_output_far {
+        return false;
+    }
+    let mut saw_output = false;
+    let generic = slots.iter().all(|s| {
+        if s.material() == recipe_dump::Material::Energy {
+            return true;
+        }
+        if s.role == "output" {
+            saw_output = true;
+            s.x == 90 && s.y == 18 && s.width == 18 && s.height == 18
+        } else {
+            s.x >= 0
+                && s.y >= 0
+                && s.x % 18 == 0
+                && s.y % 18 == 0
+                && s.width == 18
+                && s.height == 18
+        }
+    });
+    saw_output && generic
 }
 impl Snapshot {
     pub fn icons_available(&self) -> bool {
@@ -899,8 +1018,16 @@ impl Snapshot {
                 if positioned && ir.recipe_type == "create:milling" {
                     layout.repair_milling(&mut r.slots);
                 }
-                r.grid_fallback = true;
-                layout.apply(r, positioned);
+                let applied = positioned
+                    && row["category_id"].is_null()
+                    && is_fallback_slots(&r.slots, layout)
+                    && layout.apply_grid(r, &ir.inputs);
+                if !applied {
+                    let use_positioned = positioned
+                        && !(row["category_id"].is_null() && is_fallback_slots(&r.slots, layout));
+                    r.grid_fallback = true;
+                    layout.apply(r, use_positioned);
+                }
             }
             if layout.is_none()
                 && positioned
@@ -1300,4 +1427,146 @@ fn optional_material_sections_and_compact_slots() {
             .entries
             .is_empty()
     );
+}
+
+#[test]
+fn maps_uncategorized_fallback_slots_to_jei_layouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let game = tmp.path();
+
+    let mut extreme_slots = Vec::new();
+    for row in 0..9 {
+        for col in 0..9 {
+            extreme_slots.push(json!({
+                "kind":"item","role":"input","index":row * 9 + col,
+                "x":1 + col * 18,"y":1 + row * 18,"width":18,"height":18
+            }));
+        }
+    }
+    extreme_slots.push(json!({
+        "kind":"item","role":"output","index":81,"x":167,"y":73,"width":18,"height":18
+    }));
+
+    let snap = Snapshot {
+        manifest: json!({
+            "bridge_schema_version": 1,
+            "mc_version": "1.21.1",
+            "loader": { "id": "neoforge" },
+            "mods": [],
+            "capabilities": {
+                "categories": { "status": "ok" },
+                "recipes": { "status": "ok" }
+            }
+        }),
+        sections: BTreeMap::from([
+            (
+                "categories",
+                json!([
+                    {
+                        "id": "avaritia:extreme_crafting",
+                        "title": "Extreme Crafting",
+                        "width": 189,
+                        "height": 163,
+                        "recipe_types": ["avaritia:extreme_shaped", "avaritia:extreme_shapeless"],
+                        "background_png": "backgrounds/extreme.png",
+                        "slots": extreme_slots
+                    },
+                    {
+                        "id": "avaritia:compressor",
+                        "title": "Neutronium Compressor",
+                        "width": 102,
+                        "height": 41,
+                        "recipe_types": ["avaritia:compressor"],
+                        "background_png": "backgrounds/compressor.png",
+                        "slots": [
+                            {"kind":"item","role":"input","index":0,"x":1,"y":5,"width":18,"height":18},
+                            {"kind":"item","role":"output","index":1,"x":79,"y":5,"width":18,"height":18}
+                        ]
+                    }
+                ]),
+            ),
+            (
+                "recipes",
+                json!([
+                    {
+                        "id": "avaritia:test_shaped",
+                        "source": "recipe_manager",
+                        "recipe_type": "avaritia:extreme_shaped",
+                        "station_type": "avaritia:extreme_crafting",
+                        "raw_json": {
+                            "type": "avaritia:extreme_shaped",
+                            "pattern": ["A       B", "         ", "         ", "         ", "         ", "         ", "         ", "         ", "    C    "],
+                            "key": {
+                                "A": {"item": "demo:a"},
+                                "B": {"item": "demo:b"},
+                                "C": {"item": "demo:c"}
+                            },
+                            "result": {"id": "demo:out"}
+                        },
+                        "slots": [
+                            {"kind":"item","role":"input","index":0,"x":0,"y":0,"width":18,"height":18,"entries":["demo:a"]},
+                            {"kind":"item","role":"input","index":1,"x":18,"y":0,"width":18,"height":18,"entries":["demo:b"]},
+                            {"kind":"item","role":"input","index":2,"x":36,"y":0,"width":18,"height":18,"entries":["demo:c"]},
+                            {"kind":"item","role":"output","index":0,"x":90,"y":18,"width":18,"height":18,"entries":["demo:out"]}
+                        ]
+                    },
+                    {
+                        "id": "avaritia:test_shapeless",
+                        "source": "recipe_manager",
+                        "recipe_type": "avaritia:extreme_shapeless",
+                        "station_type": "avaritia:extreme_crafting",
+                        "raw_json": {
+                            "type": "avaritia:extreme_shapeless",
+                            "ingredients": [{"item": "demo:a"}, {"item": "demo:b"}, {"item": "demo:c"}, {"item": "demo:d"}],
+                            "result": {"id": "demo:out2"}
+                        },
+                        "slots": [
+                            {"kind":"item","role":"input","index":0,"x":0,"y":0,"width":18,"height":18,"entries":["demo:a"]},
+                            {"kind":"item","role":"input","index":1,"x":18,"y":0,"width":18,"height":18,"entries":["demo:b"]},
+                            {"kind":"item","role":"input","index":2,"x":36,"y":0,"width":18,"height":18,"entries":["demo:c"]},
+                            {"kind":"item","role":"input","index":3,"x":0,"y":18,"width":18,"height":18,"entries":["demo:d"]},
+                            {"kind":"item","role":"output","index":0,"x":90,"y":18,"width":18,"height":18,"entries":["demo:out2"]}
+                        ]
+                    },
+                    {
+                        "id": "avaritia:gold_singularity",
+                        "source": "recipe_manager",
+                        "recipe_type": "avaritia:compressor",
+                        "station_type": "avaritia:compressor",
+                        "raw_json": {
+                            "type": "avaritia:compressor",
+                            "cost": 200,
+                            "ingredients": [{"tag": "c:storage_blocks/gold"}],
+                            "result": {"id": "avaritia:gold_singularity"}
+                        },
+                        "slots": [
+                            {"kind":"item","role":"input","index":0,"x":0,"y":0,"width":18,"height":18,"entries":["minecraft:gold_block"]},
+                            {"kind":"item","role":"output","index":0,"x":90,"y":18,"width":18,"height":18,"entries":["avaritia:gold_singularity"]}
+                        ]
+                    }
+                ]),
+            ),
+        ]),
+    };
+
+    let dump = snap.dump(game).unwrap();
+    let find = |id: &str| dump.categories.iter().find(|c| c.id == id).unwrap();
+
+    let shaped = &find("avaritia:extreme_shaped").recipes[0];
+    assert!(!shaped.grid_fallback);
+    assert_eq!((shaped.slots[0].x, shaped.slots[0].y), (1, 1));
+    assert_eq!((shaped.slots[1].x, shaped.slots[1].y), (145, 1));
+    assert_eq!((shaped.slots[2].x, shaped.slots[2].y), (73, 145));
+    assert_eq!((shaped.slots[3].x, shaped.slots[3].y), (167, 73));
+
+    let shapeless = &find("avaritia:extreme_shapeless").recipes[0];
+    assert!(!shapeless.grid_fallback);
+    assert_eq!((shapeless.slots[0].x, shapeless.slots[0].y), (1, 1));
+    assert_eq!((shapeless.slots[3].x, shapeless.slots[3].y), (55, 1));
+    assert_eq!((shapeless.slots[4].x, shapeless.slots[4].y), (167, 73));
+
+    let compressor = &find("avaritia:compressor").recipes[0];
+    assert!(!compressor.grid_fallback);
+    assert_eq!((compressor.slots[0].x, compressor.slots[0].y), (1, 5));
+    assert_eq!((compressor.slots[1].x, compressor.slots[1].y), (79, 5));
 }

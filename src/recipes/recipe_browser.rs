@@ -1,6 +1,6 @@
 use super::*;
 use crate::recipe_dump::{self, Dump, Material, Slot, Substance, Tags};
-use crate::recipe_patch::{Grid as MechanicalGrid, MECHANICAL};
+use crate::recipe_patch::{Grid as MechanicalGrid, MECHANICAL, is_large_shaped_grid};
 use std::sync::Arc;
 
 #[path = "occultism.rs"]
@@ -1186,6 +1186,7 @@ fn recipe_settings<'a>(
             "mode" => names[14],
             "source" | "sourcecost" => names[19],
             "exp" => names[20],
+            "cost" => names[21],
             "level" => t.enchantments[3],
             "summonnumber" => t.occultism[8],
             "spiritmaxage" => t.occultism[9],
@@ -1662,11 +1663,15 @@ impl RecipeView {
         let c = &d.categories[key.0];
         let r = &c.recipes[key.1];
         let mechanical = b.editing
-            && (c.id == MECHANICAL
-                || r.raw_json.as_ref().is_some_and(|v| v["type"] == MECHANICAL)
+            && (is_large_shaped_grid(&c.id)
+                || r.raw_json
+                    .as_ref()
+                    .and_then(|v| v["type"].as_str())
+                    .is_some_and(is_large_shaped_grid)
                 || b.original_json
                     .as_ref()
-                    .is_some_and(|v| v["type"] == MECHANICAL));
+                    .and_then(|v| v["type"].as_str())
+                    .is_some_and(is_large_shaped_grid));
         let (resolved_id, status) = display_status(r, registry, &self.my_recipes);
         let saved = (!b.editing && status == RecipeStatus::Modified)
             .then(|| replacement(&resolved_id, &self.my_recipes))
@@ -2291,15 +2296,15 @@ impl RecipeView {
                                 || (!is_crafting
                                     && !c.id.starts_with("immersiveengineering:")
                                     && (matches!(c.id.as_str(), MECHANICAL | "create:splashing")
-                                        || reference
+                                        || b.slots
                                             .iter()
                                             .filter(|s| s.material() != Material::Energy)
-                                            .map(bounds)
-                                            .ne(b
-                                                .slots
-                                                .iter()
-                                                .filter(|s| s.material() != Material::Energy)
-                                                .map(bounds)))));
+                                            .any(|s| {
+                                                !reference
+                                                    .iter()
+                                                    .filter(|r| r.material() != Material::Energy)
+                                                    .any(|r| bounds(r) == bounds(s))
+                                            }))));
                         let current_bounds: Vec<_> = b
                             .slots
                             .iter()
@@ -2332,6 +2337,26 @@ impl RecipeView {
                                     );
                                 }
                             }
+                        }
+                        if bg.is_some()
+                            && c.id == "avaritia:compressor"
+                            && let Some(cost) = active_json
+                                .as_ref()
+                                .or(r.raw_json.as_ref())
+                                .and_then(|v| v["cost"].as_u64())
+                        {
+                            let band = Rect::from_min_max(
+                                origin + vec2(0., 28.) * scale,
+                                origin + vec2(size.x, size.y) * scale,
+                            );
+                            ui.painter().rect_filled(band, 0., erase_color);
+                            ui.painter().text(
+                                band.center(),
+                                Align2::CENTER_CENTER,
+                                format!("{}: {cost}", t.recipe_parameters[21]),
+                                FontId::proportional((9.5 * scale).max(11.)),
+                                Color32::from_rgb(0x40, 0x40, 0x40),
+                            );
                         }
                         let paint_state_id = ui.id().with("recipe_grid_paint_mode");
                         let mut paint_mode = ui

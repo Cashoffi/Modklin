@@ -815,7 +815,7 @@ fn can_set_chance(raw: &Value, field: &crate::recipes::MachineSlot, before: &Slo
 // A structural edit needs a one-to-one mapping, including repeated drops
 // such as the guaranteed and probabilistic crushed copper in Create.
 pub fn output_array<'a>(raw: &'a Value, original: &[Slot]) -> Option<(&'static str, &'a Value)> {
-    if requires_raw(raw) || raw["type"] == MECHANICAL {
+    if requires_raw(raw) || is_large_shaped_grid(raw["type"].as_str().unwrap_or_default()) {
         return None;
     }
     let mut keys = ["results", "outputs", "result", "output"]
@@ -1263,6 +1263,7 @@ pub fn parameters(raw: &Value, modern: bool) -> Vec<Parameter> {
                             | "temperature"
                             | "pressure"
                     ))
+                || (value.is_u64() && ty == "avaritia:compressor" && name == "cost")
                 || (value.is_string()
                     && matches!(
                         name.as_str(),
@@ -1741,6 +1742,9 @@ fn fixed_station_projection_keeps_positions_and_catalysts() {
 }
 
 pub const MECHANICAL: &str = "create:mechanical_crafting";
+pub fn is_large_shaped_grid(ty: &str) -> bool {
+    matches!(ty, MECHANICAL | "avaritia:extreme_shaped")
+}
 #[derive(Clone, Copy)]
 pub struct Grid {
     pub width: usize,
@@ -1885,16 +1889,24 @@ impl Grid {
             .map(|row| row[left..=right].iter().collect())
             .collect();
         let mut raw = original.cloned().unwrap_or(json!({}));
-        raw["type"] = json!(MECHANICAL);
-        raw["accept_mirrored"] = json!(self.mirrored);
+        let current_ty = raw["type"].as_str().unwrap_or_default();
+        if !is_large_shaped_grid(current_ty) {
+            raw["type"] = json!(MECHANICAL);
+        }
+        if raw["type"] == MECHANICAL {
+            raw["accept_mirrored"] = json!(self.mirrored);
+        }
         raw["key"] = key;
         raw["pattern"] = json!(pattern);
         if !raw["result"].is_object() {
             raw["result"] = json!({});
         }
+        let had_count = raw["result"].get("count").is_some();
         raw["result"].as_object_mut()?.remove("item");
         raw["result"]["id"] = json!(result);
-        raw["result"]["count"] = json!(out.count);
+        if out.count != 1 || had_count || raw["type"] == MECHANICAL {
+            raw["result"]["count"] = json!(out.count);
+        }
         serde_json::to_string_pretty(&raw).ok()
     }
 }
@@ -1935,4 +1947,46 @@ fn mechanical_grid_export() {
     );
     grid.resize(&mut slots, 1, 1);
     assert!(grid.patch(None, &slots).is_none());
+}
+
+#[test]
+fn avaritia_extreme_grid_and_compressor_cost() {
+    let raw = json!({
+        "type": "avaritia:extreme_shaped",
+        "pattern": [
+            "NNNNNNNNN",
+            "NCXXCXXCN",
+            "NXCCXCCXN",
+            "NCXXCXXCN",
+            "NNNNNNNNN",
+            "         ",
+            "         ",
+            "         ",
+            "         "
+        ],
+        "key": {
+            "N": {"item": "avaritia:neutronium_ingot"},
+            "C": {"item": "avaritia:crystal_matrix_ingot"},
+            "X": {"item": "avaritia:infinity_catalyst"}
+        },
+        "result": {"id": "avaritia:infinity_ingot"}
+    });
+    let (grid, mut slots) = Grid::parse(&raw).unwrap();
+    assert_eq!((grid.width, grid.height), (9, 9));
+    slots.last_mut().unwrap().entries = vec!["minecraft:diamond".into()];
+    let patched: Value = serde_json::from_str(&grid.patch(Some(&raw), &slots).unwrap()).unwrap();
+    assert_eq!(patched["type"], "avaritia:extreme_shaped");
+    assert!(patched.get("accept_mirrored").is_none());
+    assert!(patched["result"].get("count").is_none());
+    assert_eq!(patched["result"]["id"], "minecraft:diamond");
+    assert_eq!(patched["pattern"].as_array().unwrap().len(), 5);
+
+    let comp = json!({
+        "type": "avaritia:compressor",
+        "cost": 200,
+        "ingredients": [{"tag": "c:storage_blocks/gold"}],
+        "result": {"id": "avaritia:gold_singularity"}
+    });
+    let params = parameters(&comp, true);
+    assert!(params.iter().any(|p| p.key == "cost" && p.value == 200));
 }
