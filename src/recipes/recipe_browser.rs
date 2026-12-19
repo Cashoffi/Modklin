@@ -210,6 +210,7 @@ struct Background {
     size: [usize; 2],
     alpha: Vec<u8>,
     empty_center: bool,
+    surface: Option<Color32>,
 }
 
 impl Background {
@@ -219,12 +220,14 @@ impl Background {
         let alpha: Vec<_> = image.pixels.iter().map(|pixel| pixel.a()).collect();
         let margin = size[1] / 10 * size[0];
         let empty_center = alpha[margin..alpha.len() - margin].iter().all(|&a| a <= 16);
+        let surface = sample_surface_color(&image.pixels, size[0], size[1]);
         let texture = ctx.load_texture(name, image, TextureOptions::NEAREST);
         Self {
             texture,
             size,
             alpha,
             empty_center,
+            surface,
         }
     }
 
@@ -258,6 +261,63 @@ impl Background {
         .count()
             < 2
     }
+}
+
+fn sample_surface_color(pixels: &[Color32], w: usize, h: usize) -> Option<Color32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut border = 0usize;
+    let mut opaque = 0usize;
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    let mut visit = |x: usize, y: usize| {
+        border += 1;
+        let p = pixels[y * w + x];
+        if p.a() > 16 {
+            opaque += 1;
+            *counts.entry([p.r(), p.g(), p.b()]).or_default() += 1;
+        }
+    };
+    for x in 0..w {
+        visit(x, 0);
+        if h > 1 {
+            visit(x, h - 1);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        visit(0, y);
+        if w > 1 {
+            visit(w - 1, y);
+        }
+    }
+    if opaque * 2 < border {
+        return None;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(_, count)| count)
+        .map(|([r, g, b], _)| Color32::from_rgb(r, g, b))
+}
+
+fn is_light_surface(color: Color32) -> bool {
+    (u32::from(color.r()) * 299 + u32::from(color.g()) * 587 + u32::from(color.b()) * 114) / 1000
+        >= 140
+}
+
+fn draw_light_jei_slot(ui: &Ui, rect: Rect, is_hovered: bool) {
+    let painter = ui.painter();
+    let fill = if is_hovered {
+        Color32::from_rgb(160, 160, 160)
+    } else {
+        Color32::from_rgb(0x8B, 0x8B, 0x8B)
+    };
+    painter.rect_filled(rect, CornerRadius::ZERO, fill);
+    draw_jei_bevel(
+        painter,
+        rect,
+        Color32::from_rgb(0x37, 0x37, 0x37),
+        Color32::WHITE,
+    );
 }
 
 struct TemplateDraft {
@@ -2240,13 +2300,35 @@ impl RecipeView {
                                                 .iter()
                                                 .filter(|s| s.material() != Material::Energy)
                                                 .map(bounds)))));
+                        let current_bounds: Vec<_> = b
+                            .slots
+                            .iter()
+                            .zip(&positions)
+                            .filter(|(s, _)| s.material() != Material::Energy)
+                            .map(|(s, &xy)| (xy.0, xy.1, s.width, s.height))
+                            .collect();
+                        let erase_color = bg
+                            .as_ref()
+                            .and_then(|image| image.surface)
+                            .unwrap_or(EMI_SURFACE);
+                        let unchanged_slot = |s: &Slot, xy: (i32, i32)| {
+                            !moved
+                                && reference.iter().any(|old| {
+                                    old.material() != Material::Energy
+                                        && bounds(old) == (xy.0, xy.1, s.width, s.height)
+                                })
+                        };
                         if dynamic {
                             for old in reference {
-                                if old.width == 18 && old.height == 18 && !needs_frame(old) {
+                                if old.width == 18
+                                    && old.height == 18
+                                    && !needs_frame(old)
+                                    && (moved || !current_bounds.contains(&bounds(old)))
+                                {
                                     ui.painter().rect_filled(
                                         rect_for(old, (old.x, old.y)),
                                         0.,
-                                        EMI_SURFACE,
+                                        erase_color,
                                     );
                                 }
                             }
@@ -2376,8 +2458,16 @@ impl RecipeView {
                                     Stroke::new(1.5_f32, color),
                                     StrokeKind::Inside,
                                 );
-                            } else if atlas.is_none() && (dynamic || needs_frame(s)) {
-                                draw_jei_slot(ui, rect, resp.hovered(), s.output())
+                            } else if atlas.is_none()
+                                && (needs_frame(s) || (dynamic && !unchanged_slot(s, positions[i])))
+                            {
+                                if let Some(surface) = bg.as_ref().and_then(|image| image.surface)
+                                    && is_light_surface(surface)
+                                {
+                                    draw_light_jei_slot(ui, rect, resp.hovered())
+                                } else {
+                                    draw_jei_slot(ui, rect, resp.hovered(), s.output())
+                                }
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
                             if assembly && let Some(Some(target)) = bindings.get(i) {
@@ -5142,5 +5232,25 @@ mod tests {
         assert_eq!((img.width, img.height), (354, 140));
         assert!(recipe_dump::background(game, "../backgrounds/test.png").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn samples_jei_surface_color() {
+        let light = vec![Color32::from_rgb(0xC6, 0xC6, 0xC6); 16];
+        let mut dark = vec![Color32::from_rgb(0x2B, 0x2E, 0x36); 16];
+        dark[5] = Color32::WHITE;
+        let transparent = vec![Color32::TRANSPARENT; 16];
+
+        assert_eq!(
+            sample_surface_color(&light, 4, 4),
+            Some(Color32::from_rgb(0xC6, 0xC6, 0xC6))
+        );
+        assert!(is_light_surface(Color32::from_rgb(0xC6, 0xC6, 0xC6)));
+        assert_eq!(
+            sample_surface_color(&dark, 4, 4),
+            Some(Color32::from_rgb(0x2B, 0x2E, 0x36))
+        );
+        assert!(!is_light_surface(Color32::from_rgb(0x2B, 0x2E, 0x36)));
+        assert_eq!(sample_surface_color(&transparent, 4, 4), None);
     }
 }
