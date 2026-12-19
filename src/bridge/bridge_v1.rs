@@ -16,6 +16,46 @@ const SECTIONS: [&str; 8] = [
 ];
 // Create Fabric's older JEI slots report visual tank fill. The raw pack
 // retains droplets, including in dumps whose slot counts are already fixed.
+/// Restores item input counts from `raw_json.ingredients` when a dumper fell back to `count: 1`
+/// for `SizedIngredient`-style entries (`{"ingredient": {"item"|"tag": ...}, "count": N}`).
+fn sync_sized_input_counts(
+    raw: &Value,
+    slots: &mut [recipe_dump::Slot],
+    item_tags: &recipe_dump::Tags,
+) {
+    let Some(ingredients) = raw["ingredients"].as_array() else {
+        return;
+    };
+    let mut input_slots = slots
+        .iter_mut()
+        .filter(|s| s.role == "input" && s.material() == recipe_dump::Material::Item);
+    for (slot, entry) in input_slots.by_ref().zip(ingredients) {
+        if slot.count != 1 {
+            continue;
+        }
+        let Some(count) = entry["count"].as_u64().filter(|&n| n > 1) else {
+            continue;
+        };
+        let inner = entry.get("ingredient").unwrap_or(entry);
+        let matches = inner["item"]
+            .as_str()
+            .is_some_and(|id| slot.entries.iter().any(|e| e == id))
+            || inner["id"]
+                .as_str()
+                .is_some_and(|id| slot.entries.iter().any(|e| e == id))
+            || inner["tag"].as_str().is_some_and(|tag| {
+                let tag_key = format!("#{}", tag.trim_start_matches('#'));
+                slot.entries.iter().any(|e| e == &tag_key)
+                    || recipe_dump::members(item_tags, &tag_key).is_some_and(|members| {
+                        !slot.entries.is_empty() && slot.entries.iter().all(|e| members.contains(e))
+                    })
+            });
+        if matches {
+            slot.count = count;
+        }
+    }
+}
+
 fn create_fluid_counts(raw: &Value, slots: &mut [recipe_dump::Slot]) {
     for (field, output) in [("ingredients", false), ("results", true)] {
         let Some(values) = raw[field].as_array() else {
@@ -909,6 +949,9 @@ impl Snapshot {
             {
                 create_fluid_counts(&row["raw_json"], &mut r.slots);
             }
+            if row["source"] == "recipe_manager" {
+                sync_sized_input_counts(&row["raw_json"], &mut r.slots, &item_tags);
+            }
             // JEI may show only the main result. Include hidden outcomes in the
             // denominator and leave the original weights in raw_json for export.
             let assembly_weight = (ir.recipe_type == "create:sequenced_assembly")
@@ -1569,4 +1612,34 @@ fn maps_uncategorized_fallback_slots_to_jei_layouts() {
     assert!(!compressor.grid_fallback);
     assert_eq!((compressor.slots[0].x, compressor.slots[0].y), (1, 5));
     assert_eq!((compressor.slots[1].x, compressor.slots[1].y), (79, 5));
+}
+
+#[test]
+fn restores_sized_ingredient_input_counts_from_raw_json() {
+    let raw = serde_json::json!({
+        "type": "demo:assembly",
+        "ingredients": [
+            {"ingredient": {"item": "demo:oxide"}, "count": 15},
+            {"ingredient": {"item": "demo:shield"}, "count": 1},
+            {"ingredient": {"tag": "c:plates/steel"}, "count": 2},
+            {"ingredient": {"item": "demo:other"}, "count": 9}
+        ]
+    });
+    let mut slots: Vec<recipe_dump::Slot> = serde_json::from_value(serde_json::json!([
+        {"kind":"item","role":"input","x":0,"y":0,"width":18,"height":18,"entries":["demo:oxide"],"count":1},
+        {"kind":"item","role":"input","x":18,"y":0,"width":18,"height":18,"entries":["demo:shield"],"count":1},
+        {"kind":"item","role":"input","x":36,"y":0,"width":18,"height":18,"entries":["demo:steel_plate"],"count":1},
+        {"kind":"item","role":"input","x":54,"y":0,"width":18,"height":18,"entries":["demo:unrelated"],"count":1},
+        {"kind":"item","role":"output","x":90,"y":0,"width":18,"height":18,"entries":["demo:capsule"],"count":1}
+    ]))
+    .unwrap();
+    let mut tags = recipe_dump::Tags::new();
+    tags.insert("#c:plates/steel".into(), vec!["demo:steel_plate".into()]);
+
+    sync_sized_input_counts(&raw, &mut slots, &tags);
+    assert_eq!(slots[0].count, 15);
+    assert_eq!(slots[1].count, 1);
+    assert_eq!(slots[2].count, 2);
+    assert_eq!(slots[3].count, 1);
+    assert_eq!(slots[4].count, 1);
 }
