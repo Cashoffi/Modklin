@@ -774,7 +774,7 @@ pub fn build(
     builder.local_data(game);
     let root = game.join(".modklin/dump");
     let bridge = if root.join("manifest.json").is_file() {
-        crate::bridge_v1::load(&root)
+        crate::bridge_v1::load_metadata(&root)
             .map_err(|e| builder.report.unreadable.push(e))
             .ok()
     } else {

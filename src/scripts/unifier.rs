@@ -139,14 +139,15 @@ impl Scan {
         let dir = game.join(".modklin/dump");
         let mut budget = 128 * 1024 * 1024;
         let (tags, recipes): (Tags, Vec<Recipe>) = if dir.join("manifest.json").is_file() {
-            let s = crate::bridge_v1::load(&dir)?;
-            (
-                s.tags("item").into_iter().collect(),
-                s.rows("recipes")
-                    .iter()
-                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                    .collect(),
-            )
+            let s = crate::bridge_v1::load_metadata(&dir)?;
+            let mut recipes = Vec::new();
+            crate::bridge_v1::for_each_recipe(&dir, &s.manifest, |v| {
+                if let Ok(r) = serde_json::from_value::<Recipe>(v) {
+                    recipes.push(r);
+                }
+                Ok(())
+            })?;
+            (s.tags("item").into_iter().collect(), recipes)
         } else {
             (
                 parse(&dir.join("tags.json"), &mut budget)?,

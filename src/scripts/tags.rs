@@ -294,7 +294,7 @@ pub fn load_for(root: &Path, p: VersionProfile) -> io::Result<Data> {
     let mut catalogs = BTreeMap::new();
     let mut budget = 32 * 1024 * 1024;
     let bridge = if dir.join("manifest.json").try_exists()? {
-        Some(crate::bridge_v1::load(&dir).map_err(io::Error::other)?)
+        Some(crate::bridge_v1::load_metadata(&dir).map_err(io::Error::other)?)
     } else {
         None
     };

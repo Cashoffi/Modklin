@@ -137,12 +137,16 @@ const MAX_NDJSON_LINES: usize = 1_000_000;
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JSON_NODES: usize = 40_000_000;
 
-fn read_ndjson_stream(
+fn visit_ndjson_stream<F>(
     root: &Path,
     name: &str,
     key: &str,
     left: &mut usize,
-) -> Result<Value, String> {
+    mut on_row: F,
+) -> Result<(), String>
+where
+    F: FnMut(Value) -> Result<(), String>,
+{
     use std::io::{BufRead, BufReader, Read};
     let p = checked(root, name).map_err(|e| e.to_string())?;
     let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{name}: {e}"))?;
@@ -155,7 +159,6 @@ fn read_ndjson_stream(
     let file = std::fs::File::open(&p).map_err(|e| format!("{name}: {e}"))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut buf = Vec::with_capacity(4096);
-    let mut rows = Vec::new();
     let mut total_read = 0u64;
     let mut line_no = 0usize;
     loop {
@@ -202,9 +205,62 @@ fn read_ndjson_stream(
             return Err(format!("{name}:{line_no}"));
         }
         count(&row, left)?;
-        rows.push(row);
+        on_row(row)?;
     }
+    Ok(())
+}
+
+fn read_ndjson_stream(
+    root: &Path,
+    name: &str,
+    key: &str,
+    left: &mut usize,
+) -> Result<Value, String> {
+    let mut rows = Vec::new();
+    visit_ndjson_stream(root, name, key, left, |row| {
+        rows.push(row);
+        Ok(())
+    })?;
     Ok(Value::Array(rows))
+}
+
+pub fn for_each_recipe<F>(root: &Path, manifest: &Value, mut on_row: F) -> Result<(), String>
+where
+    F: FnMut(Value) -> Result<(), String>,
+{
+    let c = &manifest["capabilities"]["recipes"];
+    match required(c, "status")? {
+        "ok" | "complete" | "partial" => {}
+        "not_requested" | "unavailable" | "error" => return Ok(()),
+        _ => return Err("recipes.status".into()),
+    }
+    let name = c["file"].as_str().unwrap_or("recipes.ndjson");
+    if name.ends_with(".tmp") || name.ends_with(".part") {
+        return Err(name.into());
+    }
+    let mut left = MAX_JSON_NODES;
+    if c["format"] == "ndjson" || name.ends_with(".ndjson") {
+        visit_ndjson_stream(root, name, "recipes", &mut left, on_row)
+    } else {
+        let mut budget = 128 * 1024 * 1024;
+        let b = bytes(root, name, &mut budget)?;
+        let mut v = parse(&b)?;
+        count(&v, &mut left)?;
+        for field in ["recipes", "entries", "values"] {
+            if v[field].is_array() {
+                v = v[field].take();
+                break;
+            }
+        }
+        if let Value::Array(arr) = v {
+            for row in arr {
+                if row.is_object() {
+                    on_row(row)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn bytes(root: &Path, name: &str, left: &mut u64) -> Result<Vec<u8>, String> {
@@ -236,6 +292,19 @@ fn count(v: &Value, left: &mut usize) -> Result<(), String> {
     Ok(())
 }
 pub fn load(root: &Path) -> Result<Snapshot, String> {
+    load_inner(root, false)
+}
+
+pub fn load_dump(root: &Path, game: &Path) -> Result<Dump, String> {
+    let snapshot = load_metadata(root)?;
+    snapshot.dump_streaming(game, Some(root))
+}
+
+pub fn load_metadata(root: &Path) -> Result<Snapshot, String> {
+    load_inner(root, true)
+}
+
+fn load_inner(root: &Path, skip_recipes: bool) -> Result<Snapshot, String> {
     if let Some(game) = root.parent().and_then(Path::parent) {
         checked(game, ".modklin/dump").map_err(|e| e.to_string())?;
     }
@@ -271,6 +340,9 @@ pub fn load(root: &Path) -> Result<Snapshot, String> {
     let mut budget = 128 * 1024 * 1024;
     let mut left = MAX_JSON_NODES;
     for key in SECTIONS.into_iter().chain(["fluids", "chemicals"]) {
+        if skip_recipes && key == "recipes" {
+            continue;
+        }
         let c = &m["capabilities"][key];
         let optional = matches!(key, "fluids" | "chemicals");
         if c.is_null()
@@ -824,6 +896,10 @@ impl Snapshot {
         catalog
     }
     pub fn dump(self, game: &Path) -> Result<Dump, String> {
+        self.dump_streaming(game, None)
+    }
+
+    fn dump_streaming(mut self, game: &Path, stream_root: Option<&Path>) -> Result<Dump, String> {
         let mut categories = BTreeMap::new();
         let mut notes = vec![];
         for key in SECTIONS.into_iter().chain(["fluids", "chemicals"]) {
@@ -837,6 +913,11 @@ impl Snapshot {
             }
         }
         let item_tags = self.tags("item");
+        let recipes_in_memory = if stream_root.is_none() {
+            self.sections.remove("recipes")
+        } else {
+            None
+        };
         let mut layouts = BTreeMap::new();
         let mut titles = BTreeMap::new();
         let key = |id: &str| {
@@ -892,12 +973,39 @@ impl Snapshot {
             self.manifest["capabilities"]["categories"]["status"].as_str(),
             Some("ok" | "partial")
         );
-        for row in self.rows("recipes") {
-            let Some(id) = row["id"].as_str() else {
+        let mut enchantments: BTreeMap<String, Value> = self
+            .rows("registries")
+            .iter()
+            .filter(|v| v["kind"] == "enchantment")
+            .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v.clone())))
+            .collect();
+        let manifest = &self.manifest;
+        let mut process_row = |mut row: Value| -> Result<(), String> {
+            if let Some(id) = row["raw_json"]["enchantment"].as_str() {
+                enchantments.entry(id.to_owned()).or_default();
+            }
+            for slot in row["slots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(row["outputs"].as_array().into_iter().flatten())
+            {
+                for stack in slot["variants"].as_array().into_iter().flatten() {
+                    for (id, _) in crate::enchantments::levels(&stack["components"]) {
+                        enchantments.entry(id).or_default();
+                    }
+                }
+            }
+            let Some(id) = row["id"].as_str().map(str::to_owned) else {
                 notes.push(row.to_string());
-                continue;
+                return Ok(());
             };
-            let mut raw = row["raw_json"].clone();
+            let is_synthetic_jei = row["source"] == "jei";
+            let mut raw = row
+                .as_object_mut()
+                .and_then(|o| o.remove("raw_json"))
+                .unwrap_or(Value::Null);
+            let has_raw_object = raw.is_object();
             if raw.is_object() && raw["type"].is_null() {
                 raw["type"] = row["recipe_type"].clone();
             }
@@ -911,7 +1019,7 @@ impl Snapshot {
                     }
                 }
             }
-            let mut ir = crate::recipe_ir::UniversalRecipe::parse(id.to_owned(), raw);
+            let mut ir = crate::recipe_ir::UniversalRecipe::parse(id, raw);
             let special = |ty: &str| {
                 ty == "minecraft:crafting_special"
                     || ty.starts_with("minecraft:crafting_special_")
@@ -987,24 +1095,24 @@ impl Snapshot {
                     positioned = true;
                     r.slots = slots
                 } else {
-                    notes.push(format!("{id}: slots"));
+                    notes.push(format!("{}: slots", r.id));
                 }
             }
-            if self.manifest["loader"]["id"] == "fabric"
-                && self.manifest["mc_version"] == "1.19.2"
+            if manifest["loader"]["id"] == "fabric"
+                && manifest["mc_version"] == "1.19.2"
                 && ir.recipe_type.starts_with("create:")
                 && row["source"] == "recipe_manager"
             {
-                create_fluid_counts(&row["raw_json"], &mut r.slots);
+                create_fluid_counts(&ir.raw_json, &mut r.slots);
             }
             if row["source"] == "recipe_manager" {
-                sync_sized_input_counts(&row["raw_json"], &mut r.slots, &item_tags);
+                sync_sized_input_counts(&ir.raw_json, &mut r.slots, &item_tags);
             }
             // JEI may show only the main result. Include hidden outcomes in the
             // denominator and leave the original weights in raw_json for export.
             let assembly_weight = (ir.recipe_type == "create:sequenced_assembly")
                 .then(|| ir.outputs.iter().map(|out| out.chance).sum::<f64>());
-            let rolls = secondary_rolls(&row["raw_json"], &r.slots);
+            let rolls = secondary_rolls(&ir.raw_json, &r.slots);
             for (i, slot) in r.slots.iter_mut().filter(|s| s.output()).enumerate() {
                 if !slot.extra.contains_key("variants")
                     && let Some(variants) = outputs
@@ -1078,8 +1186,8 @@ impl Snapshot {
                 .unwrap_or(54)
                 .max(if positioned { 54 } else { r.height })
                 .clamp(54, 4096);
-            if self.manifest["tag_system"] == "ore_dictionary" {
-                let raw = &row["raw_json"];
+            if manifest["tag_system"] == "ore_dictionary" {
+                let raw = &ir.raw_json;
                 // Empty cells are null in the ingredient array and absent from slots.
                 let mut inputs = raw["ingredients"]
                     .as_array()
@@ -1123,7 +1231,7 @@ impl Snapshot {
             if layout.is_none()
                 && positioned
                 && row["category_id"].is_null()
-                && let Some(named) = crate::recipes::vertical_inputs(&row["raw_json"])
+                && let Some(named) = crate::recipes::vertical_inputs(&ir.raw_json)
             {
                 // Only bind named inputs when the complete registry projection agrees.
                 let inputs = r
@@ -1192,7 +1300,11 @@ impl Snapshot {
                     slot.y = 18;
                 }
             }
-            r.raw_json = row["raw_json"].as_object().cloned().map(Value::Object);
+            r.raw_json = if is_synthetic_jei || !has_raw_object {
+                None
+            } else {
+                ir.raw_json.as_object().cloned().map(Value::Object)
+            };
             r.raw_json_error = ["raw_json_error", "encoding_error", "error"]
                 .iter()
                 .find_map(|k| row.get(k).filter(|v| !v.is_null()).map(Value::to_string));
@@ -1215,14 +1327,14 @@ impl Snapshot {
                 && row["id_origin"] != "synthetic"
                 && r.raw_json_error.is_none()
                 && r.raw_json.is_some()
-                && recipe_dump::exact_id(id)
+                && recipe_dump::exact_id(&r.id)
                 && !matches!(row["status"].as_str(), Some("partial" | "error"))
             {
                 Source::RecipeManager
             } else if row["source"] == "furnace"
                 && row["id_origin"] == "synthetic"
                 && ir.recipe_type == "minecraft:smelting"
-                && self.manifest["tag_system"] == "ore_dictionary"
+                && manifest["tag_system"] == "ore_dictionary"
                 && r.raw_json_error.is_none()
                 && !matches!(row["status"].as_str(), Some("partial" | "error"))
             {
@@ -1230,6 +1342,14 @@ impl Snapshot {
             } else {
                 Source::Unknown
             };
+            Ok(())
+        };
+        if let Some(root) = stream_root {
+            for_each_recipe(root, manifest, &mut process_row)?;
+        } else if let Some(Value::Array(rows)) = recipes_in_memory {
+            for row in rows {
+                process_row(row)?;
+            }
         }
         // A station item with the exact same ID is stronger evidence than a recipe output.
         for item in self.rows("names") {
@@ -1260,29 +1380,6 @@ impl Snapshot {
         let mods =
             serde_json::from_value(self.manifest["mods"].clone()).map_err(|e| e.to_string())?;
         let fluids = self.substances("fluids", "fluid");
-        let mut enchantments: BTreeMap<String, Value> = self
-            .rows("registries")
-            .iter()
-            .filter(|v| v["kind"] == "enchantment")
-            .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v.clone())))
-            .collect();
-        for row in self.rows("recipes") {
-            if let Some(id) = row["raw_json"]["enchantment"].as_str() {
-                enchantments.entry(id.to_owned()).or_default();
-            }
-            for slot in row["slots"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(row["outputs"].as_array().into_iter().flatten())
-            {
-                for stack in slot["variants"].as_array().into_iter().flatten() {
-                    for (id, _) in crate::enchantments::levels(&stack["components"]) {
-                        enchantments.entry(id).or_default();
-                    }
-                }
-            }
-        }
         Ok(Dump {
             enchantments,
             schema_version: 1,

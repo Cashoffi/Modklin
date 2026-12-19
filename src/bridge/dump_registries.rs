@@ -58,7 +58,7 @@ pub struct Registries {
 pub fn load(game: &Path) -> Result<Option<Registries>, String> {
     let root = game.join(".modklin/dump");
     if root.join("manifest.json").is_file() {
-        let s = crate::bridge_v1::load(&root)?;
+        let s = crate::bridge_v1::load_metadata(&root)?;
         let mut r = Registries {
             source: if s.manifest["side"] == "client" {
                 RegistrySource::ClientOnly

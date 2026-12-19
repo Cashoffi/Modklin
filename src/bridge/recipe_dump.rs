@@ -188,7 +188,7 @@ pub fn load(source: &Path) -> Result<Dump, String> {
             .try_exists()
             .map_err(|e| e.to_string())?
         {
-            return crate::bridge_v1::load(&root)?.dump(&game);
+            return crate::bridge_v1::load_dump(&root, &game);
         }
         match load_at(&game) {
             Ok(mut dump) => {
