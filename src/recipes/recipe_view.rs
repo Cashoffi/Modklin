@@ -3174,6 +3174,11 @@ impl RecipeView {
                     .browser
                     .category
                     .min(self.browser.pages.len().saturating_sub(1));
+                let active_ns = self
+                    .browser
+                    .pages
+                    .get(cur_idx)
+                    .map(|(ci, _)| category_namespace(&d.categories[*ci].id).to_owned());
                 let indices: Vec<usize> = if locked {
                     std::iter::once(cur_idx)
                         .chain((0..self.browser.pages.len()).filter(|&i| i != cur_idx))
@@ -3181,146 +3186,246 @@ impl RecipeView {
                 } else {
                     (0..self.browser.pages.len()).collect()
                 };
+                let render_row = |ui: &mut Ui,
+                                  idx: usize,
+                                  visible: &mut Vec<String>,
+                                  next_cat: &mut Option<usize>| {
+                    let Some((ci, recipes_in_cat)) = self.browser.pages.get(idx) else {
+                        return;
+                    };
+                    let c = &d.categories[*ci];
+                    let icon_id = browser::category_icon_id(c).to_string();
+                    visible.push(icon_id.clone());
+                    let active = self.browser.category == idx;
+                    let background = ui.painter().add(Shape::Noop);
+                    let row_frame =
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(20.), Sense::hover());
+                                    if let Some(Some(tex)) = self.textures.get(&icon_id) {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            rect,
+                                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                            if locked && !active {
+                                                Color32::from_white_alpha(110)
+                                            } else {
+                                                Color32::WHITE
+                                            },
+                                        );
+                                    }
+                                    let count_str = recipes_in_cat.len().to_string();
+                                    let label_w = (ui.available_width() - 48.).max(40.);
+                                    ui.allocate_ui(vec2(label_w, 18.), |ui| {
+                                        let text_color = if active {
+                                            ui.visuals().strong_text_color()
+                                        } else if locked {
+                                            ui.visuals().weak_text_color()
+                                        } else {
+                                            ui.visuals().text_color()
+                                        };
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(browser::category_title(c, t))
+                                                    .size(14.)
+                                                    .color(text_color),
+                                            )
+                                            .selectable(false)
+                                            .truncate(),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if locked && active {
+                                            let (lr, _) = ui.allocate_exact_size(
+                                                vec2(14., 14.),
+                                                Sense::hover(),
+                                            );
+                                            crate::design::paint_lock(
+                                                ui.painter(),
+                                                lr,
+                                                ui.visuals().weak_text_color(),
+                                            );
+                                        } else if !locked {
+                                            Frame::new()
+                                                .fill(if dark {
+                                                    Color32::from_rgb(38, 43, 54)
+                                                } else {
+                                                    Color32::from_gray(215)
+                                                })
+                                                .inner_margin(Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(count_str)
+                                                            .size(10.5)
+                                                            .color(ui.visuals().weak_text_color()),
+                                                    );
+                                                });
+                                        }
+                                    });
+                                });
+                                if browser::readonly(c) {
+                                    ui.small(t.recipe_readonly);
+                                }
+                            });
+                    let resp = row_frame.response.interact(if locked {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    });
+                    let r = row_frame.response.rect;
+                    let fill = if active {
+                        ui.visuals().selection.bg_fill
+                    } else if resp.hovered() && !locked {
+                        mc::EDGE
+                    } else {
+                        mc::GRAY
+                    };
+                    ui.painter().set(background, Shape::rect_filled(r, 0, fill));
+                    ui.painter().rect_stroke(
+                        r,
+                        0,
+                        Stroke::new(1_f32, if active { mc::GOLD } else { mc::BORDER_DARK }),
+                        StrokeKind::Inside,
+                    );
+                    let (hi, lo) = if resp.is_pointer_button_down_on() {
+                        (mc::BORDER_DARK, mc::EDGE)
+                    } else {
+                        (
+                            Color32::from_white_alpha(55),
+                            Color32::from_black_alpha(110),
+                        )
+                    };
+                    mc::bevel(ui.painter(), r.shrink(1.), hi, lo);
+                    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, !locked, &c.id));
+                    if resp
+                        .on_hover_text(format!("{}\n{}", browser::category_title(c, t), c.id))
+                        .clicked()
+                        && !locked
+                    {
+                        *next_cat = Some(idx);
+                    }
+                };
                 ScrollArea::vertical()
                     .id_salt("recipe_station_sidebar_scroll")
                     .auto_shrink([false, false])
                     .max_height(list_h)
                     .show(ui, |ui| {
+                        if locked {
+                            for idx in indices {
+                                render_row(ui, idx, visible, &mut next_cat);
+                            }
+                            return;
+                        }
+                        let mut groups: std::collections::BTreeMap<String, Vec<usize>> =
+                            std::collections::BTreeMap::new();
                         for idx in indices {
-                            let Some((ci, recipes_in_cat)) = self.browser.pages.get(idx) else {
+                            let Some((ci, _)) = self.browser.pages.get(idx) else {
                                 continue;
                             };
                             let c = &d.categories[*ci];
-                            if !sq.is_empty()
-                                && !browser::category_title(c, t).to_lowercase().contains(&sq)
-                                && !c.id.to_lowercase().contains(&sq)
-                            {
+                            if !matches_station_query(c, browser::category_title(c, t), &sq) {
                                 continue;
                             }
-                            let icon_id = browser::category_icon_id(c).to_string();
-                            visible.push(icon_id.clone());
-                            let active = self.browser.category == idx;
-                            let background = ui.painter().add(Shape::Noop);
-                            let row_frame = Frame::new()
-                                .inner_margin(Margin::symmetric(12, 7))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        let (rect, _) = ui
-                                            .allocate_exact_size(Vec2::splat(20.), Sense::hover());
-                                        if let Some(Some(tex)) = self.textures.get(&icon_id) {
-                                            ui.painter().image(
-                                                tex.id(),
-                                                rect,
-                                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                                                if locked && !active {
-                                                    Color32::from_white_alpha(110)
+                            groups
+                                .entry(category_namespace(&c.id).to_owned())
+                                .or_default()
+                                .push(idx);
+                        }
+                        let mut ordered: Vec<(String, Vec<usize>)> =
+                            Vec::with_capacity(groups.len());
+                        if let Some(mc_group) = groups.remove("minecraft") {
+                            ordered.push(("minecraft".into(), mc_group));
+                        }
+                        ordered.extend(groups);
+                        for (ns, cat_indices) in ordered {
+                            let header_id = ui.id().with(("station_mod_open", &ns));
+                            let stored = ui.ctx().data(|data| data.get_temp::<bool>(header_id));
+                            let default_open = active_ns.as_deref() == Some(ns.as_str());
+                            let is_open = !sq.is_empty() || stored.unwrap_or(default_open);
+                            let total_recipes: usize = cat_indices
+                                .iter()
+                                .filter_map(|&idx| {
+                                    self.browser.pages.get(idx).map(|(_, r)| r.len())
+                                })
+                                .sum();
+                            let bg_shape = ui.painter().add(Shape::Noop);
+                            let header =
+                                Frame::new()
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (chev, _) = ui.allocate_exact_size(
+                                                Vec2::splat(14.),
+                                                Sense::hover(),
+                                            );
+                                            crate::design::paint_chevron_down(
+                                                ui.painter(),
+                                                chev,
+                                                is_open,
+                                                if is_open {
+                                                    mc::GOLD
                                                 } else {
-                                                    Color32::WHITE
+                                                    ui.visuals().weak_text_color()
                                                 },
                                             );
-                                        }
-                                        let count_str = recipes_in_cat.len().to_string();
-                                        let label_w = (ui.available_width() - 48.).max(40.);
-                                        ui.allocate_ui(vec2(label_w, 18.), |ui| {
-                                            let text_color = if active {
-                                                ui.visuals().strong_text_color()
-                                            } else if locked {
-                                                ui.visuals().weak_text_color()
-                                            } else {
-                                                ui.visuals().text_color()
-                                            };
                                             ui.add(
                                                 Label::new(
-                                                    RichText::new(browser::category_title(c, t))
-                                                        .size(14.)
-                                                        .color(text_color),
+                                                    RichText::new(&ns).size(12.5).strong().color(
+                                                        if is_open {
+                                                            ui.visuals().strong_text_color()
+                                                        } else {
+                                                            ui.visuals().text_color()
+                                                        },
+                                                    ),
                                                 )
                                                 .selectable(false)
                                                 .truncate(),
                                             );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            cat_indices.len().to_string(),
+                                                        )
+                                                        .size(10.5)
+                                                        .color(ui.visuals().weak_text_color()),
+                                                    );
+                                                },
+                                            );
                                         });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if locked && active {
-                                                    let (lr, _) = ui.allocate_exact_size(
-                                                        vec2(14., 14.),
-                                                        Sense::hover(),
-                                                    );
-                                                    crate::design::paint_lock(
-                                                        ui.painter(),
-                                                        lr,
-                                                        ui.visuals().weak_text_color(),
-                                                    );
-                                                } else if !locked {
-                                                    Frame::new()
-                                                        .fill(if dark {
-                                                            Color32::from_rgb(38, 43, 54)
-                                                        } else {
-                                                            Color32::from_gray(215)
-                                                        })
-                                                        .inner_margin(Margin::symmetric(6, 1))
-                                                        .show(ui, |ui| {
-                                                            ui.label(
-                                                                RichText::new(count_str)
-                                                                    .size(10.5)
-                                                                    .color(
-                                                                        ui.visuals()
-                                                                            .weak_text_color(),
-                                                                    ),
-                                                            );
-                                                        });
-                                                }
-                                            },
-                                        );
                                     });
-                                    if browser::readonly(c) {
-                                        ui.small(t.recipe_readonly);
-                                    }
-                                });
-                            let resp = row_frame.response.interact(if locked {
-                                Sense::hover()
+                            let hresp = header
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_text(format!("@{ns} · {total_recipes}"));
+                            let hr = header.response.rect;
+                            let hfill = if hresp.hovered() {
+                                Color32::from_rgb(44, 49, 60)
                             } else {
-                                Sense::click()
-                            });
-                            let r = row_frame.response.rect;
-                            let fill = if active {
-                                ui.visuals().selection.bg_fill
-                            } else if resp.hovered() && !locked {
-                                mc::EDGE
-                            } else {
-                                mc::GRAY
+                                Color32::from_rgb(31, 35, 43)
                             };
-                            ui.painter().set(background, Shape::rect_filled(r, 0, fill));
+                            ui.painter().set(bg_shape, Shape::rect_filled(hr, 0, hfill));
                             ui.painter().rect_stroke(
-                                r,
+                                hr,
                                 0,
-                                Stroke::new(1_f32, if active { mc::GOLD } else { mc::BORDER_DARK }),
+                                Stroke::new(1_f32, mc::BORDER_DARK),
                                 StrokeKind::Inside,
                             );
-                            let (hi, lo) = if resp.is_pointer_button_down_on() {
-                                (mc::BORDER_DARK, mc::EDGE)
-                            } else {
-                                (
-                                    Color32::from_white_alpha(55),
-                                    Color32::from_black_alpha(110),
-                                )
-                            };
-                            mc::bevel(ui.painter(), r.shrink(1.), hi, lo);
-                            resp.widget_info(|| {
-                                WidgetInfo::labeled(WidgetType::Button, !locked, &c.id)
-                            });
-                            if resp
-                                .on_hover_text(format!(
-                                    "{}\n{}",
-                                    browser::category_title(c, t),
-                                    c.id
-                                ))
-                                .clicked()
-                                && !locked
-                            {
-                                next_cat = Some(idx);
+                            if hresp.clicked() && sq.is_empty() {
+                                ui.ctx()
+                                    .data_mut(|data| data.insert_temp(header_id, !is_open));
+                            }
+                            if is_open {
+                                for idx in cat_indices {
+                                    render_row(ui, idx, visible, &mut next_cat);
+                                }
+                                ui.add_space(3.);
                             }
                         }
                     });
@@ -6050,4 +6155,54 @@ fn deterministic_probability_controls() {
     }
     assert!(!supports_probability("minecraft:smithing_transform", true));
     assert!(supports_probability("example:machine", true));
+}
+
+fn category_namespace(id: &str) -> &str {
+    id.split_once(':').map(|(ns, _)| ns).unwrap_or("minecraft")
+}
+
+fn matches_station_query(c: &crate::recipe_dump::Category, title: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let ns = category_namespace(&c.id).to_lowercase();
+    let title_lc = title.to_lowercase();
+    let id_lc = c.id.to_lowercase();
+    q.split_whitespace().all(|token| {
+        if let Some(mod_filter) = token.strip_prefix('@') {
+            mod_filter.is_empty() || ns.contains(mod_filter)
+        } else {
+            title_lc.contains(token) || id_lc.contains(token)
+        }
+    })
+}
+
+#[test]
+fn matches_station_queries_with_at_mod_filter() {
+    let c = |id: &str| crate::recipe_dump::Category {
+        id: id.into(),
+        title: String::new(),
+        width: 100,
+        height: 50,
+        workstations: vec![],
+        icon_item: None,
+        background_png: None,
+        frame_slots: vec![],
+        recipes: vec![],
+    };
+    assert_eq!(category_namespace("create:crushing"), "create");
+    assert_eq!(category_namespace("crafting"), "minecraft");
+
+    let crushing = c("create:crushing");
+    assert!(matches_station_query(&crushing, "Дробление", ""));
+    assert!(matches_station_query(&crushing, "Дробление", "@create"));
+    assert!(matches_station_query(&crushing, "Дробление", "@cre дроб"));
+    assert!(matches_station_query(&crushing, "Дробление", "@"));
+    assert!(!matches_station_query(&crushing, "Дробление", "@mekanism"));
+    assert!(!matches_station_query(
+        &crushing,
+        "Дробление",
+        "@create пила"
+    ));
 }
