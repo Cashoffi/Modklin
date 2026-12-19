@@ -384,7 +384,8 @@ pub fn icon(
             .replace("<path>", path)
             .replace("<meta>", meta);
         let file = crate::worldgen_rules::checked(game, &format!(".modklin/dump/{name}")).ok()?;
-        png(&file, 256)
+        let icon = png(&file, 256)?;
+        (!is_missing_texture_icon(&icon)).then_some(icon)
     };
     if fluid {
         return load("fluid_pattern", "icons/fluids/<namespace>/<path>.png", "");
@@ -401,6 +402,27 @@ pub fn icon(
         return Some(icon);
     }
     load("item_pattern", "icons/items/<namespace>/<path>.png", "")
+}
+
+/// Detects a pure black-and-magenta Minecraft missing-texture checkerboard so
+/// callers can fall back to asset/mod-specific icon loaders instead of showing it.
+fn is_missing_texture_icon(icon: &crate::recipe_assets::Icon) -> bool {
+    let mut black = 0usize;
+    let mut magenta = 0usize;
+    for px in icon.rgba.chunks_exact(4) {
+        if px[3] < 200 {
+            continue;
+        }
+        let (r, g, b) = (px[0], px[1], px[2]);
+        if r <= 2 && g <= 2 && b <= 2 {
+            black += 1;
+        } else if r >= 100 && g <= 8 && b >= 100 && r.abs_diff(b) <= 16 {
+            magenta += 1;
+        } else {
+            return false;
+        }
+    }
+    black > 0 && magenta > 0
 }
 pub fn background(game: &Path, name: &str) -> Option<crate::recipe_assets::Icon> {
     let file = name.strip_prefix("backgrounds/").unwrap_or(name);
@@ -1211,5 +1233,28 @@ mod tests {
             shapeless.ingredients.iter().filter(|x| x.is_some()).count(),
             5
         );
+    }
+
+    #[test]
+    fn detects_missing_texture_checkerboard_icons() {
+        let checkerboard = crate::recipe_assets::Icon {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                0, 0, 0, 255, 245, 0, 245, 255, //
+                126, 0, 126, 255, 0, 0, 0, 255,
+            ],
+        };
+        assert!(is_missing_texture_icon(&checkerboard));
+
+        let real_icon = crate::recipe_assets::Icon {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                0, 0, 0, 255, 245, 0, 245, 255, //
+                10, 200, 30, 255, 0, 0, 0, 255,
+            ],
+        };
+        assert!(!is_missing_texture_icon(&real_icon));
     }
 }

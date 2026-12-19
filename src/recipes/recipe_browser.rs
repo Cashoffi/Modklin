@@ -1042,6 +1042,26 @@ pub(super) fn category_title<'a>(c: &'a recipe_dump::Category, t: &Text) -> &'a 
         _ => &c.title,
     }
 }
+pub(super) fn slot_icon_id<'a>(s: &'a recipe_dump::Slot, fallback: &'a str) -> &'a str {
+    if let Some(variants) = s.extra.get("variants").and_then(|v| v.as_array()) {
+        for v in variants {
+            if let Some(data) = v
+                .pointer("/components/minecraft:custom_data")
+                .and_then(|d| d.as_object())
+            {
+                for key in ["GunId", "AttachmentId", "AmmoId"] {
+                    if let Some(id) = data.get(key).and_then(|v| v.as_str())
+                        && crate::recipes::valid_id(id)
+                    {
+                        return id;
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
 pub(super) fn category_icon_id(c: &recipe_dump::Category) -> &str {
     c.icon_item
         .as_ref()
@@ -2624,7 +2644,11 @@ impl RecipeView {
                                 {
                                     nav = Some((icon.to_owned(), uses, kind));
                                 }
-                                let key = kind.key(icon);
+                                let key = if kind == recipe_dump::Material::Item {
+                                    kind.key(slot_icon_id(s, icon))
+                                } else {
+                                    kind.key(icon)
+                                };
                                 if let Some(catalog) = kind.catalog(&d) {
                                     let v = catalog.entries.get(icon);
                                     paint_substance(
@@ -5277,5 +5301,46 @@ mod tests {
         );
         assert!(!is_light_surface(Color32::from_rgb(0x2B, 0x2E, 0x36)));
         assert_eq!(sample_surface_color(&transparent, 4, 4), None);
+    }
+
+    #[test]
+    fn resolves_variant_custom_data_icon_id() {
+        let attachment: recipe_dump::Slot = serde_json::from_value(serde_json::json!({
+            "kind": "item",
+            "role": "output",
+            "x": 0,
+            "y": 0,
+            "width": 18,
+            "height": 18,
+            "entries": ["tacz:attachment"],
+            "variants": [{
+                "id": "tacz:attachment",
+                "components": {
+                    "minecraft:custom_data": {
+                        "AttachmentId": "tacz:scope_reap_ir"
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            slot_icon_id(&attachment, "tacz:attachment"),
+            "tacz:scope_reap_ir"
+        );
+
+        let plain: recipe_dump::Slot = serde_json::from_value(serde_json::json!({
+            "kind": "item",
+            "role": "input",
+            "x": 0,
+            "y": 0,
+            "width": 18,
+            "height": 18,
+            "entries": ["minecraft:iron_ingot"]
+        }))
+        .unwrap();
+        assert_eq!(
+            slot_icon_id(&plain, "minecraft:iron_ingot"),
+            "minecraft:iron_ingot"
+        );
     }
 }
