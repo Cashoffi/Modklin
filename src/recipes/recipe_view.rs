@@ -66,6 +66,7 @@ pub struct RecipeView {
 
     draft: Draft,
     held: Option<String>,
+    held_domain: Option<crate::recipe_patch::ResourceDomain>,
     manual: String,
     filename: String,
     textures: HashMap<String, Option<TextureHandle>>,
@@ -101,6 +102,7 @@ impl Default for RecipeView {
             ct: false,
             draft: Draft::default(),
             held: None,
+            held_domain: None,
             manual: String::new(),
             filename: "modklin-recipes.js".into(),
             textures: HashMap::new(),
@@ -965,7 +967,7 @@ impl RecipeView {
         height: f32,
     ) -> (bool, Vec<String>) {
         let mut height = height;
-        if self.browser.active && !self.browser.editing && self.browser.data.is_some() {
+        if self.browser.active && self.browser.data.is_some() {
             if let Some(visible) = self.resource_picker(ui, t, height) {
                 return (false, visible);
             }
@@ -3483,24 +3485,45 @@ impl RecipeView {
                     }
                     if let Some(id) = self.held.clone() {
                         let lookup = id.strip_prefix('#').unwrap_or(&id);
-                        if let Some(Some(texture)) = self.textures.get(lookup) {
+                        let domain = self.held_domain.unwrap_or_else(|| {
+                            crate::recipe_patch::ResourceDomain::from_material(self.browser.tab)
+                        });
+                        let tex_key = domain
+                            .to_material()
+                            .map_or_else(|| lookup.to_owned(), |m| m.key(lookup));
+                        if let Some(Some(texture)) = self
+                            .textures
+                            .get(&tex_key)
+                            .or_else(|| self.textures.get(lookup))
+                        {
                             ui.add(Image::new((texture.id(), vec2(20., 20.))));
                         }
-                        let title = registry
-                            .and_then(|reg| resource(reg, lookup))
-                            .map_or(id.as_str(), |entry| entry.display_name(t.russian));
+                        let substance_name = self.browser.data.as_deref().and_then(|d| {
+                            domain
+                                .to_material()
+                                .and_then(|m| m.catalog(d))
+                                .and_then(|c| c.entries.get(lookup))
+                                .map(|s| s.name(t.russian))
+                        });
+                        let title = substance_name
+                            .or_else(|| {
+                                registry
+                                    .and_then(|reg| resource(reg, lookup))
+                                    .map(|entry| entry.display_name(t.russian))
+                            })
+                            .unwrap_or(id.as_str());
                         let label_w = (ui.available_width() - 36.).max(40.);
                         ui.allocate_ui(vec2(label_w, 20.), |ui| {
                             ui.add(
                                 Label::new(
-                                    RichText::new(title)
+                                    RichText::new(format!("{title} [{}]", domain.label(t)))
                                         .size(12.5)
                                         .strong()
                                         .color(ui.visuals().strong_text_color()),
                                 )
                                 .truncate(),
                             )
-                            .on_hover_text(&id);
+                            .on_hover_text(format!("{id} ({})", domain.label(t)));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if crate::design::small_icon_button(
@@ -3512,6 +3535,7 @@ impl RecipeView {
                             .clicked()
                             {
                                 self.held = None;
+                                self.held_domain = None;
                             }
                         });
                     } else {
@@ -3528,9 +3552,14 @@ impl RecipeView {
             });
     }
 
+    pub(super) fn set_brush(&mut self, id: String, domain: crate::recipe_patch::ResourceDomain) {
+        self.held = Some(id);
+        self.held_domain = Some(domain);
+    }
+
     fn pick_brush_item(&mut self, id: String) {
         if !self.browser.picking_output {
-            self.held = Some(id);
+            self.set_brush(id, crate::recipe_patch::ResourceDomain::Item);
             return;
         }
         if !recipes::valid_id(&id) {

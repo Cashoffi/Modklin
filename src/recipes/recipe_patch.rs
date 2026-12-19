@@ -18,6 +18,357 @@ pub enum RecipePatch<'a> {
     },
 }
 pub type RecipePatchset<'a> = Vec<RecipePatch<'a>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceDomain {
+    Item,
+    Fluid,
+    Chemical,
+    Unknown,
+}
+
+impl ResourceDomain {
+    pub fn from_material(m: crate::recipe_dump::Material) -> Self {
+        match m {
+            crate::recipe_dump::Material::Item => Self::Item,
+            crate::recipe_dump::Material::Fluid => Self::Fluid,
+            crate::recipe_dump::Material::Chemical => Self::Chemical,
+            crate::recipe_dump::Material::Energy => Self::Unknown,
+        }
+    }
+
+    pub fn from_slot(s: &Slot) -> Self {
+        match s.kind.as_str() {
+            "item" | "tag" => Self::Item,
+            "fluid" | "fluid_tag" => Self::Fluid,
+            "chemical" | "chemical_tag" => Self::Chemical,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn to_material(self) -> Option<crate::recipe_dump::Material> {
+        match self {
+            Self::Item => Some(crate::recipe_dump::Material::Item),
+            Self::Fluid => Some(crate::recipe_dump::Material::Fluid),
+            Self::Chemical => Some(crate::recipe_dump::Material::Chemical),
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn label(self, t: &crate::locale::Text) -> &'static str {
+        match self {
+            Self::Item => t.resource_tabs[0],
+            Self::Fluid => t.resource_tabs[1],
+            Self::Chemical => t.resource_tabs[2],
+            Self::Unknown => "?",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotRole {
+    EditableInput,
+    EditableOutput,
+    Catalyst,
+    RenderOnly,
+    ReadOnly,
+}
+
+impl SlotRole {
+    pub fn is_editable(self) -> bool {
+        matches!(self, Self::EditableInput | Self::EditableOutput)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrushValue {
+    pub id: String,
+    pub domain: ResourceDomain,
+    pub is_tag: bool,
+}
+
+impl BrushValue {
+    pub fn new(id: String, domain: ResourceDomain) -> Self {
+        let is_tag = id.starts_with('#');
+        Self { id, domain, is_tag }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotTarget {
+    pub domain: ResourceDomain,
+    pub role: SlotRole,
+    pub json_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrushBlockReason {
+    RoleNotEditable(SlotRole),
+    UnknownDomain,
+    MissingJsonPath,
+    DomainMismatch {
+        expected: ResourceDomain,
+        actual: ResourceDomain,
+        is_tag: bool,
+    },
+    TagInOutput,
+}
+
+impl BrushBlockReason {
+    pub fn message(&self, t: &crate::locale::Text) -> String {
+        let g = t.recipe_brush_guard;
+        match self {
+            Self::RoleNotEditable(SlotRole::Catalyst) => g[4].to_owned(),
+            Self::RoleNotEditable(SlotRole::RenderOnly) => g[5].to_owned(),
+            Self::RoleNotEditable(_) => g[6].to_owned(),
+            Self::UnknownDomain => g[0].to_owned(),
+            Self::MissingJsonPath => g[1].to_owned(),
+            Self::DomainMismatch {
+                expected,
+                actual,
+                is_tag,
+            } => {
+                let tpl = if *is_tag { g[3] } else { g[2] };
+                tpl.replace("{expected}", expected.label(t))
+                    .replace("{actual}", actual.label(t))
+            }
+            Self::TagInOutput => g[7].to_owned(),
+        }
+    }
+}
+
+impl SlotTarget {
+    pub fn editability(&self) -> Result<(), BrushBlockReason> {
+        if !self.role.is_editable() {
+            return Err(BrushBlockReason::RoleNotEditable(self.role));
+        }
+        if self.domain == ResourceDomain::Unknown {
+            return Err(BrushBlockReason::UnknownDomain);
+        }
+        if self.json_path.is_none() {
+            return Err(BrushBlockReason::MissingJsonPath);
+        }
+        Ok(())
+    }
+
+    pub fn can_apply(&self, brush: &BrushValue) -> Result<(), BrushBlockReason> {
+        self.editability()?;
+        if brush.domain != self.domain || brush.domain == ResourceDomain::Unknown {
+            return Err(BrushBlockReason::DomainMismatch {
+                expected: self.domain,
+                actual: brush.domain,
+                is_tag: brush.is_tag,
+            });
+        }
+        if self.role == SlotRole::EditableOutput && brush.is_tag {
+            return Err(BrushBlockReason::TagInOutput);
+        }
+        Ok(())
+    }
+}
+
+fn match_slot_json_ptr(
+    before: &Slot,
+    pairs: &[&Slot],
+    index: usize,
+    fields: &[crate::recipes::MachineSlot],
+    tags: &Tags,
+) -> Option<String> {
+    let matches_slot = |s: &Slot, id: &str| matches_id(s, id, tags);
+    let field = fields
+        .get(index)
+        .filter(|f| matches_slot(before, &f.id))
+        .or_else(|| {
+            let mut ms = fields.iter().filter(|f| matches_slot(before, &f.id));
+            match (ms.next(), ms.next()) {
+                (Some(field), None)
+                    if pairs.iter().filter(|s| matches_slot(s, &field.id)).count() == 1 =>
+                {
+                    Some(field)
+                }
+                _ => fields.get(index),
+            }
+        })?;
+    if field.id.starts_with('#')
+        && !before.entries.contains(&field.id)
+        && fields
+            .iter()
+            .any(|other| other.id != field.id && matches_slot(before, &other.id))
+    {
+        return None;
+    }
+    let material_tag = (before.fluid()
+        || before.material() == crate::recipe_dump::Material::Chemical)
+        && field.id_key == "tag"
+        && field.count == Some(before.count)
+        && pairs
+            .iter()
+            .filter(|s| s.material() == before.material())
+            .count()
+            == 1
+        && fields
+            .iter()
+            .filter(|f| f.count == Some(before.count) && f.id_key == "tag")
+            .count()
+            == 1;
+    if !matches_slot(before, &field.id) && !material_tag {
+        return None;
+    }
+    Some(field.id_pointer.clone())
+}
+
+pub fn resolve_slot_targets(
+    raw: Option<&Value>,
+    original: &[Slot],
+    slots: &[Slot],
+    tags: &Tags,
+    creating: bool,
+    has_grid: bool,
+    bindings: &[Option<AssemblySlot>],
+    ritual: bool,
+    implicit: Option<usize>,
+) -> Vec<SlotTarget> {
+    let requires_raw_json = raw.is_some_and(requires_raw);
+    let template = raw.and_then(crate::recipes::parse_machine_template);
+    let craft_grid = raw.is_some_and(|j| {
+        (j["pattern"].is_array() && j["key"].is_object()) || craft_mode(j).is_some()
+    });
+    let mut ordinals = [0usize; 2];
+
+    let input_pairs: Vec<&Slot> = original
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| (Some(idx) != implicit).then_some(s))
+        .filter(|s| !ritual || !ritual_auxiliary(s))
+        .filter(|s| s.role == "input")
+        .collect();
+    let output_pairs: Vec<&Slot> = original
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| (Some(idx) != implicit).then_some(s))
+        .filter(|s| !ritual || !ritual_auxiliary(s))
+        .filter(|s| s.role == "output")
+        .collect();
+
+    slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let domain = ResourceDomain::from_slot(s);
+            let is_output = s.output();
+            let side = usize::from(is_output);
+            let ordinal = ordinals[side];
+            if s.role == "input" || is_output {
+                ordinals[side] += 1;
+            }
+            if has_grid {
+                let role = if is_output {
+                    SlotRole::EditableOutput
+                } else {
+                    SlotRole::EditableInput
+                };
+                let json_path = Some(if is_output {
+                    "/result".to_owned()
+                } else {
+                    format!("/pattern/{ordinal}")
+                });
+                return SlotTarget {
+                    domain: ResourceDomain::Item,
+                    role,
+                    json_path,
+                };
+            }
+            if let Some(Some(binding)) = bindings.get(i) {
+                let role = if is_output {
+                    SlotRole::EditableOutput
+                } else {
+                    SlotRole::EditableInput
+                };
+                let json_path = Some(match binding {
+                    AssemblySlot::Start => "/ingredient".to_owned(),
+                    AssemblySlot::Step(step, idx) => format!("/sequence/{step}/ingredients/{idx}"),
+                    AssemblySlot::Output(idx) => format!("/results/{idx}"),
+                });
+                return SlotTarget {
+                    domain,
+                    role,
+                    json_path,
+                };
+            }
+            let role = match s.role.as_str() {
+                "catalyst" => SlotRole::Catalyst,
+                "render_only" => SlotRole::RenderOnly,
+                "input" => SlotRole::EditableInput,
+                "output" => SlotRole::EditableOutput,
+                _ => SlotRole::ReadOnly,
+            };
+            if !role.is_editable() {
+                return SlotTarget {
+                    domain,
+                    role,
+                    json_path: None,
+                };
+            }
+            if !creating && (Some(i) == implicit || (implicit.is_some() && is_output)) {
+                return SlotTarget {
+                    domain,
+                    role: SlotRole::RenderOnly,
+                    json_path: None,
+                };
+            }
+            if ritual && ritual_auxiliary(s) {
+                return SlotTarget {
+                    domain,
+                    role: SlotRole::RenderOnly,
+                    json_path: None,
+                };
+            }
+            if requires_raw_json {
+                return SlotTarget {
+                    domain,
+                    role: SlotRole::ReadOnly,
+                    json_path: None,
+                };
+            }
+            let Some(raw) = raw else {
+                // Creating a new recipe without a raw template: draft builder owns paths.
+                let json_path = if domain != ResourceDomain::Unknown {
+                    Some(if is_output {
+                        format!("/results/{ordinal}")
+                    } else {
+                        format!("/ingredients/{ordinal}")
+                    })
+                } else {
+                    None
+                };
+                return SlotTarget {
+                    domain,
+                    role,
+                    json_path,
+                };
+            };
+            let json_path = if !is_output && craft_grid {
+                (domain == ResourceDomain::Item).then(|| format!("/grid/{ordinal}"))
+            } else if let Some(tpl) = template.as_ref() {
+                let before = original.get(i).unwrap_or(s);
+                let (pairs, fields) = if is_output {
+                    (output_pairs.as_slice(), tpl.results.as_slice())
+                } else {
+                    (input_pairs.as_slice(), tpl.ingredients.as_slice())
+                };
+                match_slot_json_ptr(before, pairs, ordinal, fields, tags)
+            } else {
+                let _ = raw;
+                None
+            };
+            SlotTarget {
+                domain,
+                role,
+                json_path,
+            }
+        })
+        .collect()
+}
 impl<'a> RecipePatch<'a> {
     pub fn from_draft(draft: &'a Draft) -> Self {
         let id = draft.id.trim();
@@ -2191,4 +2542,241 @@ fn parses_and_patches_mekanism_121_chemical_recipes() {
     assert_eq!(tpl.ingredients.len(), 3);
     assert_eq!(tpl.results.len(), 1);
     assert_eq!(tpl.results[0].id, "mekanism:hdpe_pellet");
+}
+
+#[test]
+fn brush_guard_blocks_incompatible_domains_and_tags() {
+    let fluid_target = SlotTarget {
+        domain: ResourceDomain::Fluid,
+        role: SlotRole::EditableInput,
+        json_path: Some("/fluid_input/fluid".into()),
+    };
+    let item_target = SlotTarget {
+        domain: ResourceDomain::Item,
+        role: SlotRole::EditableInput,
+        json_path: Some("/item_input/item".into()),
+    };
+    let chem_target = SlotTarget {
+        domain: ResourceDomain::Chemical,
+        role: SlotRole::EditableInput,
+        json_path: Some("/chemical_input/chemical".into()),
+    };
+
+    let item_brush = BrushValue::new("minecraft:iron_ingot".into(), ResourceDomain::Item);
+    let fluid_brush = BrushValue::new("minecraft:water".into(), ResourceDomain::Fluid);
+    let chem_brush = BrushValue::new("mekanism:oxygen".into(), ResourceDomain::Chemical);
+    let item_tag = BrushValue::new("#c:ingots/iron".into(), ResourceDomain::Item);
+    let fluid_tag = BrushValue::new("#c:water".into(), ResourceDomain::Fluid);
+    let chem_tag = BrushValue::new("#c:gases".into(), ResourceDomain::Chemical);
+
+    // Matching domains succeed
+    assert_eq!(item_target.can_apply(&item_brush), Ok(()));
+    assert_eq!(item_target.can_apply(&item_tag), Ok(()));
+    assert_eq!(fluid_target.can_apply(&fluid_brush), Ok(()));
+    assert_eq!(fluid_target.can_apply(&fluid_tag), Ok(()));
+    assert_eq!(chem_target.can_apply(&chem_brush), Ok(()));
+    assert_eq!(chem_target.can_apply(&chem_tag), Ok(()));
+
+    // Item in fluid / fluid in item
+    assert!(matches!(
+        fluid_target.can_apply(&item_brush),
+        Err(BrushBlockReason::DomainMismatch {
+            expected: ResourceDomain::Fluid,
+            actual: ResourceDomain::Item,
+            is_tag: false,
+        })
+    ));
+    assert!(matches!(
+        item_target.can_apply(&fluid_brush),
+        Err(BrushBlockReason::DomainMismatch {
+            expected: ResourceDomain::Item,
+            actual: ResourceDomain::Fluid,
+            is_tag: false,
+        })
+    ));
+
+    // Cross-domain tags are rejected
+    assert!(matches!(
+        fluid_target.can_apply(&item_tag),
+        Err(BrushBlockReason::DomainMismatch {
+            expected: ResourceDomain::Fluid,
+            actual: ResourceDomain::Item,
+            is_tag: true,
+        })
+    ));
+    assert!(matches!(
+        chem_target.can_apply(&fluid_tag),
+        Err(BrushBlockReason::DomainMismatch {
+            expected: ResourceDomain::Chemical,
+            actual: ResourceDomain::Fluid,
+            is_tag: true,
+        })
+    ));
+    assert!(matches!(
+        item_target.can_apply(&chem_tag),
+        Err(BrushBlockReason::DomainMismatch {
+            expected: ResourceDomain::Item,
+            actual: ResourceDomain::Chemical,
+            is_tag: true,
+        })
+    ));
+
+    // Tags cannot be written into output slots
+    let item_out = SlotTarget {
+        domain: ResourceDomain::Item,
+        role: SlotRole::EditableOutput,
+        json_path: Some("/result/id".into()),
+    };
+    assert_eq!(
+        item_out.can_apply(&item_tag),
+        Err(BrushBlockReason::TagInOutput)
+    );
+}
+
+#[test]
+fn brush_guard_blocks_unknown_domain_missing_path_and_readonly_roles() {
+    let item_brush = BrushValue::new("minecraft:diamond".into(), ResourceDomain::Item);
+    let fluid_brush = BrushValue::new("minecraft:water".into(), ResourceDomain::Fluid);
+
+    let unknown = SlotTarget {
+        domain: ResourceDomain::Unknown,
+        role: SlotRole::EditableInput,
+        json_path: Some("/input".into()),
+    };
+    assert_eq!(
+        unknown.can_apply(&item_brush),
+        Err(BrushBlockReason::UnknownDomain)
+    );
+
+    let no_path = SlotTarget {
+        domain: ResourceDomain::Fluid,
+        role: SlotRole::EditableInput,
+        json_path: None,
+    };
+    assert_eq!(
+        no_path.can_apply(&fluid_brush),
+        Err(BrushBlockReason::MissingJsonPath)
+    );
+
+    let catalyst = SlotTarget {
+        domain: ResourceDomain::Item,
+        role: SlotRole::Catalyst,
+        json_path: Some("/catalyst".into()),
+    };
+    assert_eq!(
+        catalyst.can_apply(&item_brush),
+        Err(BrushBlockReason::RoleNotEditable(SlotRole::Catalyst))
+    );
+
+    let render_only = SlotTarget {
+        domain: ResourceDomain::Item,
+        role: SlotRole::RenderOnly,
+        json_path: Some("/preview".into()),
+    };
+    assert_eq!(
+        render_only.can_apply(&item_brush),
+        Err(BrushBlockReason::RoleNotEditable(SlotRole::RenderOnly))
+    );
+
+    // Verify RU/EN messages are populated and localized
+    for reason in [
+        BrushBlockReason::UnknownDomain,
+        BrushBlockReason::MissingJsonPath,
+        BrushBlockReason::RoleNotEditable(SlotRole::Catalyst),
+        BrushBlockReason::RoleNotEditable(SlotRole::RenderOnly),
+        BrushBlockReason::RoleNotEditable(SlotRole::ReadOnly),
+        BrushBlockReason::TagInOutput,
+        BrushBlockReason::DomainMismatch {
+            expected: ResourceDomain::Fluid,
+            actual: ResourceDomain::Item,
+            is_tag: false,
+        },
+        BrushBlockReason::DomainMismatch {
+            expected: ResourceDomain::Chemical,
+            actual: ResourceDomain::Item,
+            is_tag: true,
+        },
+    ] {
+        let ru = reason.message(crate::locale::Language::Russian.text());
+        let en = reason.message(crate::locale::Language::English.text());
+        assert!(!ru.is_empty());
+        assert!(!en.is_empty());
+        assert_ne!(ru, en);
+    }
+}
+
+#[test]
+fn slot_click_auto_switches_palette_tab_even_without_json_path() {
+    use crate::recipe_dump::Material;
+
+    let raw = json!({
+        "type": "mekanism:reaction",
+        "chemical_input": {"amount": 10, "chemical": "mekanism:oxygen"},
+        "fluid_input": {"amount": 50, "fluid": "minecraft:water"},
+        "item_input": {"count": 1, "item": "mekanism:substrate"},
+        "item_output": {"count": 1, "id": "mekanism:hdpe_pellet"}
+    });
+    let slots: Vec<Slot> = serde_json::from_value(json!([
+        {"kind":"chemical","role":"input","x":0,"y":0,"width":18,"height":18,"entries":["mekanism:oxygen"],"count":10},
+        {"kind":"fluid","role":"input","x":20,"y":0,"width":18,"height":18,"entries":["minecraft:water"],"count":50},
+        {"kind":"item","role":"input","x":40,"y":0,"width":18,"height":18,"entries":["mekanism:substrate"],"count":1},
+        {"kind":"fluid","role":"input","x":60,"y":0,"width":18,"height":18,"entries":["demo:unmatched_fluid"],"count":100},
+        {"kind":"energy","role":"input","x":80,"y":0,"width":18,"height":18,"entries":[],"count":1000},
+        {"kind":"item","role":"catalyst","x":100,"y":0,"width":18,"height":18,"entries":["minecraft:stick"],"count":1}
+    ]))
+    .unwrap();
+
+    let targets = resolve_slot_targets(
+        Some(&raw),
+        &slots,
+        &slots,
+        &Tags::new(),
+        false,
+        false,
+        &[],
+        false,
+        None,
+    );
+    assert_eq!(targets.len(), 6);
+
+    assert_eq!(targets[0].domain, ResourceDomain::Chemical);
+    assert_eq!(targets[0].domain.to_material(), Some(Material::Chemical));
+    assert!(targets[0].json_path.is_some());
+
+    assert_eq!(targets[1].domain, ResourceDomain::Fluid);
+    assert_eq!(targets[1].domain.to_material(), Some(Material::Fluid));
+    assert!(targets[1].json_path.is_some());
+
+    assert_eq!(targets[2].domain, ResourceDomain::Item);
+    assert_eq!(targets[2].domain.to_material(), Some(Material::Item));
+    assert!(targets[2].json_path.is_some());
+
+    // Visual domain is known from JEI, JSON path is NOT confirmed -> still auto-switches tab,
+    // but brush write is blocked!
+    assert_eq!(targets[3].domain, ResourceDomain::Fluid);
+    assert_eq!(targets[3].domain.to_material(), Some(Material::Fluid));
+    assert_eq!(targets[3].json_path, None);
+    assert_eq!(
+        targets[3].can_apply(&BrushValue::new(
+            "minecraft:water".into(),
+            ResourceDomain::Fluid
+        )),
+        Err(BrushBlockReason::MissingJsonPath)
+    );
+
+    // Energy has Unknown domain -> does not switch tab, blocked
+    assert_eq!(targets[4].domain, ResourceDomain::Unknown);
+    assert_eq!(targets[4].domain.to_material(), None);
+
+    // Catalyst still switches to Item tab, but brush write is blocked by role
+    assert_eq!(targets[5].domain, ResourceDomain::Item);
+    assert_eq!(targets[5].domain.to_material(), Some(Material::Item));
+    assert_eq!(targets[5].role, SlotRole::Catalyst);
+    assert_eq!(
+        targets[5].can_apply(&BrushValue::new(
+            "minecraft:iron_ingot".into(),
+            ResourceDomain::Item
+        )),
+        Err(BrushBlockReason::RoleNotEditable(SlotRole::Catalyst))
+    );
 }

@@ -485,7 +485,7 @@ pub(super) struct Browser {
     creation: Option<Creation>,
     pub uses: Option<bool>,
     pub filter_kind: Material,
-    tab: Material,
+    pub(super) tab: Material,
     material_query: String,
     pub pick: Option<String>,
     pub pages: Vec<(usize, Vec<usize>)>,
@@ -1864,12 +1864,29 @@ impl RecipeView {
                 .desired_width(f32::INFINITY),
         );
         let q = self.browser.material_query.trim().to_lowercase();
-        let entries: Vec<_> = catalog
+        let editing = self.browser.editing;
+        let domain = crate::recipe_patch::ResourceDomain::from_material(kind);
+        let mut entries: Vec<(String, Option<&recipe_dump::Substance>)> = catalog
             .entries
             .iter()
             .filter(|(id, v)| v.matches(id, &q))
+            .map(|(id, v)| (id.clone(), Some(v)))
             .collect();
+        if editing || q.starts_with('#') {
+            let tag_q = q.strip_prefix('#').unwrap_or(&q);
+            for tag_id in catalog.tags.keys() {
+                if tag_id.contains(tag_q) {
+                    let prefixed = if tag_id.starts_with('#') {
+                        tag_id.clone()
+                    } else {
+                        format!("#{tag_id}")
+                    };
+                    entries.push((prefixed, None));
+                }
+            }
+        }
         let mut visible = vec![];
+        let mut picked_brush: Option<String> = None;
         let cols = (((ui.available_width() + 6.) / 50.).floor() as usize).max(1);
         let side = ((ui.available_width() + 6.) / cols as f32 - 6.)
             .floor()
@@ -1881,26 +1898,51 @@ impl RecipeView {
             .show_rows(ui, side, entries.len().div_ceil(cols), |ui, range| {
                 for row in range {
                     ui.horizontal(|ui| {
-                        for &(id, v) in entries.iter().skip(row * cols).take(cols) {
+                        for (id, v) in entries.iter().skip(row * cols).take(cols) {
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::splat(side), Sense::click());
                             resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, id));
-                            mc::mc_slot(
-                                ui.painter(),
-                                rect,
-                                resp.hovered(),
-                                self.browser.filter_kind == kind && self.browser.query == *id,
+                            let selected = if editing {
+                                self.held.as_deref() == Some(id.as_str())
+                                    && self.held_domain == Some(domain)
+                            } else {
+                                self.browser.filter_kind == kind && self.browser.query == *id
+                            };
+                            mc::mc_slot(ui.painter(), rect, resp.hovered(), selected);
+                            let lookup = id.strip_prefix('#').unwrap_or(id.as_str());
+                            let icon_id = v.map_or_else(
+                                || {
+                                    recipe_dump::members(&catalog.tags, id)
+                                        .and_then(|m| m.first())
+                                        .map_or(lookup, String::as_str)
+                                },
+                                |_| lookup,
                             );
-                            let key = kind.key(id);
+                            let icon_sub = v.or_else(|| catalog.entries.get(icon_id));
+                            let key = kind.key(icon_id);
                             paint_substance(
                                 ui,
                                 rect.shrink(5.),
                                 kind,
-                                Some(v),
+                                icon_sub,
                                 self.textures.get(&key).and_then(Option::as_ref),
                             );
+                            if id.starts_with('#') {
+                                ui.painter().text(
+                                    rect.right_top() + vec2(-3., 2.),
+                                    Align2::RIGHT_TOP,
+                                    "#",
+                                    FontId::monospace(10.),
+                                    mc::GOLD,
+                                );
+                            }
                             visible.push(key);
-                            if let Some(uses) = recipe_action(ui, &resp) {
+                            if editing {
+                                if resp.clicked() {
+                                    picked_brush = Some(id.clone());
+                                    ui.ctx().request_repaint();
+                                }
+                            } else if let Some(uses) = recipe_action(ui, &resp) {
                                 self.browser.filter_kind = kind;
                                 self.pending_context = Some(if uses {
                                     ContextAction::Uses(id.clone())
@@ -1908,11 +1950,23 @@ impl RecipeView {
                                     ContextAction::ShowRecipes(id.clone())
                                 });
                             }
-                            resp.on_hover_ui(|ui| substance_tip(ui, t, id, Some(v)));
+                            resp.on_hover_ui(|ui| {
+                                if let Some(sub) = *v {
+                                    substance_tip(ui, t, id, Some(sub));
+                                } else {
+                                    ui.strong(id);
+                                    if let Some(members) = recipe_dump::members(&catalog.tags, id) {
+                                        ui.label(members.join(", "));
+                                    }
+                                }
+                            });
                         }
                     });
                 }
             });
+        if let Some(id) = picked_brush {
+            self.set_brush(id, domain);
+        }
         Some(visible)
     }
     pub(super) fn dump_card(
@@ -2761,6 +2815,33 @@ impl RecipeView {
                         }
                         let mut changed = false;
                         let creating = b.creating();
+                        let slot_base = b
+                            .edit_base
+                            .as_deref()
+                            .unwrap_or(&r.slots);
+                        let slot_targets = crate::recipe_patch::resolve_slot_targets(
+                            b.original_json.as_ref().or(if creating {
+                                None
+                            } else {
+                                r.raw_json.as_ref()
+                            }),
+                            slot_base,
+                            &b.slots,
+                            &d.tags,
+                            creating,
+                            b.grid.is_some(),
+                            &bindings,
+                            c.id == "occultism:ritual",
+                            implicit,
+                        );
+                        let brush_val = self.held.as_ref().map(|id| {
+                            crate::recipe_patch::BrushValue::new(
+                                id.clone(),
+                                self.held_domain.unwrap_or_else(|| {
+                                    crate::recipe_patch::ResourceDomain::from_material(b.tab)
+                                }),
+                            )
+                        });
                         let mut remaining_outputs = b
                             .slots
                             .iter()
@@ -2860,44 +2941,54 @@ impl RecipeView {
                                 }
                             }
                             let slot_contains = pointer_pos.is_some_and(|p| rect.contains(p));
-                            if assembly && let Some(Some(target)) = bindings.get(i) {
+                            let target = &slot_targets[i];
+                            let slot_block = if b.editing {
+                                match &brush_val {
+                                    Some(brush) => target.can_apply(brush).err(),
+                                    None => target.editability().err(),
+                                }
+                            } else {
+                                None
+                            };
+                            if b.editing
+                                && (resp.clicked() || (middle_clicked && slot_contains))
+                                && let Some(mat) = target.domain.to_material()
+                            {
+                                b.tab = mat;
+                            }
+                            if assembly && let Some(Some(binding)) = bindings.get(i) {
                                 if resp.middle_clicked() {
                                     self.held = s.entries.first().cloned();
+                                    self.held_domain = Some(target.domain);
                                 }
                                 if resp.clicked()
-                                    && b.tab == Material::Item
-                                    && let Some(id) = self.held.as_deref()
+                                    && let Some(brush) = brush_val.as_ref()
+                                    && target.can_apply(brush).is_ok()
                                     && let Some(raw) = active_json.as_mut()
-                                    && crate::recipe_patch::edit_step(raw, target.edit(id))
-                                        .is_some()
+                                    && crate::recipe_patch::edit_step(
+                                        raw,
+                                        binding.edit(&brush.id),
+                                    )
+                                    .is_some()
                                 {
                                     assembly_changed = true;
                                 }
                             }
-                            if b.editing
-                                && !(c.id == "occultism:ritual"
-                                    && crate::recipe_patch::ritual_auxiliary(s))
-                                && (creating
-                                    || (Some(i) != implicit && !(implicit.is_some() && s.output())))
-                                && !assembly
-                                && !b
-                                    .original_json
-                                    .as_ref()
-                                    .is_some_and(crate::recipe_patch::requires_raw)
-                                && s.role != "catalyst"
-                            {
+                            if b.editing && !assembly {
                                 if (resp.middle_clicked() || (middle_clicked && slot_contains))
                                     && let Some(id) = s.entries.first()
                                 {
                                     self.held = Some(id.clone());
+                                    self.held_domain = Some(target.domain);
                                 }
                                 if resp.clicked()
                                     || (paint_mode == Some(true) && primary_down && slot_contains)
                                 {
                                     b.selected = Some(i);
-                                    if let Some(id) = self.held.as_ref()
-                                        && (!s.output() || !id.starts_with('#'))
+                                    if let Some(brush) = brush_val.as_ref()
+                                        && target.can_apply(brush).is_ok()
                                     {
+                                        let id = &brush.id;
                                         let kind = s.replacement_kind(id);
                                         if s.entries.first().map(String::as_str)
                                             != Some(id.as_str())
@@ -2909,39 +3000,69 @@ impl RecipeView {
                                         }
                                     }
                                 }
-                                if resp.secondary_clicked()
-                                    || (paint_mode == Some(false)
-                                        && secondary_down
-                                        && slot_contains)
+                                if target.role.is_editable()
+                                    && target.json_path.is_some()
+                                    && target.domain != crate::recipe_patch::ResourceDomain::Unknown
                                 {
-                                    b.selected = Some(i);
-                                    if !s.entries.is_empty()
-                                        && (!s.output() || !keep_output || remaining_outputs > 1)
+                                    if resp.secondary_clicked()
+                                        || (paint_mode == Some(false)
+                                            && secondary_down
+                                            && slot_contains)
                                     {
-                                        if s.output() {
-                                            remaining_outputs -= 1;
+                                        b.selected = Some(i);
+                                        if !s.entries.is_empty()
+                                            && (!s.output()
+                                                || !keep_output
+                                                || remaining_outputs > 1)
+                                        {
+                                            if s.output() {
+                                                remaining_outputs -= 1;
+                                            }
+                                            s.entries.clear();
+                                            changed = true;
                                         }
-                                        s.entries.clear();
+                                    }
+                                    if b.selected == Some(i)
+                                        && let Some(id) = b.pick.take()
+                                        && (!s.output() || !id.starts_with('#'))
+                                    {
+                                        s.kind = s.replacement_kind(&id).into();
+                                        s.entries = vec![id];
                                         changed = true;
                                     }
                                 }
-                                if b.selected == Some(i)
-                                    && let Some(id) = b.pick.take()
-                                    && (!s.output() || !id.starts_with('#'))
-                                {
-                                    s.kind = s.replacement_kind(&id).into();
-                                    s.entries = vec![id];
-                                    changed = true;
-                                }
                             }
-                            if resp.hovered()
+                            if b.editing
+                                && slot_block.is_some()
+                                && (resp.hovered()
+                                    || (paint_mode.is_some() && slot_contains)
+                                    || b.selected == Some(i))
+                            {
+                                let warn_color = match slot_block {
+                                    Some(crate::recipe_patch::BrushBlockReason::DomainMismatch {
+                                        ..
+                                    })
+                                    | Some(crate::recipe_patch::BrushBlockReason::TagInOutput) => {
+                                        Color32::from_rgb(220, 90, 90)
+                                    }
+                                    _ => Color32::from_rgb(225, 175, 70),
+                                };
+                                ui.painter()
+                                    .rect_filled(rect, 0., warn_color.gamma_multiply(0.28));
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    0.,
+                                    Stroke::new(2_f32, warn_color),
+                                    StrokeKind::Inside,
+                                );
+                            } else if resp.hovered()
                                 || (b.editing && paint_mode.is_some() && slot_contains)
                                 || b.selected == Some(i)
                             {
                                 ui.painter()
                                     .rect_filled(rect, 0., Color32::from_white_alpha(65));
                             }
-                            if b.selected == Some(i) {
+                            if b.selected == Some(i) && slot_block.is_none() {
                                 ui.painter().rect_stroke(
                                     rect,
                                     0.,
@@ -2955,7 +3076,11 @@ impl RecipeView {
                                 } else {
                                     t.recipe_ingredient
                                 };
-                                resp.clone().on_hover_text(role);
+                                let tip = slot_block.as_ref().map_or_else(
+                                    || role.to_owned(),
+                                    |reason| format!("{role}\n{}", reason.message(t)),
+                                );
+                                resp.clone().on_hover_text(tip);
                                 ui.painter().text(
                                     rect.center(),
                                     Align2::CENTER_CENTER,
@@ -3133,6 +3258,23 @@ impl RecipeView {
                                     )
                                 }
                                 resp.on_hover_ui(|ui| {
+                                    if let Some(reason) = &slot_block {
+                                        ui.colored_label(
+                                            match reason {
+                                                crate::recipe_patch::BrushBlockReason::DomainMismatch { .. }
+                                                | crate::recipe_patch::BrushBlockReason::TagInOutput => {
+                                                    Color32::from_rgb(235, 110, 110)
+                                                }
+                                                _ => Color32::from_rgb(235, 190, 90),
+                                            },
+                                            reason.message(t),
+                                        );
+                                        ui.separator();
+                                    } else if b.editing
+                                        && let Some(path) = &target.json_path
+                                    {
+                                        ui.weak(format!("{}: {path}", t.recipe_brush_guard[8]));
+                                    }
                                     if let Some(catalog) = kind.catalog(&d) {
                                         substance_tip(ui, t, icon, catalog.entries.get(icon));
                                         ui.strong(slot_summary(s, &display));
@@ -3555,7 +3697,13 @@ impl RecipeView {
             let known_fluids = original.iter().zip(&b.slots).all(|(a, b)| {
                 !a.fluid()
                     || a.entries == b.entries
-                    || b.entries.first().is_some_and(|id| d.fluids.contains(id))
+                    || b.entries.first().is_some_and(|id| {
+                        d.fluids.contains(id)
+                            || (b.kind == "fluid_tag"
+                                && id
+                                    .strip_prefix('#')
+                                    .is_some_and(|t| d.resources[0].tags.contains_key(t)))
+                    })
             });
             if known_fluids
                 && let Some(json) = crate::recipe_patch::patch_original(
