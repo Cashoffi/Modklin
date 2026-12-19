@@ -329,49 +329,114 @@ fn render_node(
                     l.recipe_short.into()
                 };
                 ui.menu_button(btn_label, |ui| {
-                    ui.set_min_width(300.);
-                    for (idx, r) in node.recipes.iter().enumerate() {
-                        let is_selected = node.selected_recipes.contains(&idx);
-                        let origin_label = match r.origin {
-                            RecipeOrigin::Custom => l.origin_custom,
-                            RecipeOrigin::Modified => l.origin_modified,
-                            RecipeOrigin::Dump => l.origin_dump,
-                        };
-                        ui.horizontal(|ui| {
-                            if let Some(st) = r.station_item.as_deref() {
-                                let (sr, _) =
-                                    ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
-                                res.item(ui.painter(), sr, st);
-                            } else {
-                                let (sr, _) =
-                                    ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
-                                design::paint_gear(ui.painter(), sr.shrink(2.), Color32::GRAY);
-                            }
-                            let mut checked = is_selected;
-                            if node.recipes.len() > 1
-                                && ui
-                                    .checkbox(&mut checked, "")
-                                    .on_hover_text(l.fork_hint)
-                                    .changed()
-                            {
-                                actions.push(TreeAction::ToggleFork(node.key.clone(), idx));
-                                ui.close();
-                            }
-                            let title = format!("{} · {}", r.station_id, origin_label);
-                            if ui.selectable_label(is_selected, title).clicked() {
-                                actions.push(TreeAction::SelectRecipe(node.key.clone(), idx));
-                                ui.close();
-                            }
-                            if r.gated {
-                                badge(
-                                    ui,
-                                    l.later_stage,
-                                    Color32::from_rgb(78, 52, 34),
-                                    Color32::from_rgb(255, 198, 128),
-                                );
+                    ui.set_min_width(400.);
+                    ScrollArea::vertical()
+                        .id_salt(("chain_recipes", &node.key))
+                        .max_height(320.)
+                        .show(ui, |ui| {
+                            for (idx, r) in node.recipes.iter().enumerate() {
+                                let is_selected = node.selected_recipes.contains(&idx);
+                                let origin_label = match r.origin {
+                                    RecipeOrigin::Custom => l.origin_custom,
+                                    RecipeOrigin::Modified => l.origin_modified,
+                                    RecipeOrigin::Dump => l.origin_dump,
+                                };
+                                let tooltip = {
+                                    let ins: Vec<String> = r
+                                        .inputs
+                                        .iter()
+                                        .map(|i| {
+                                            if i.count > 1 {
+                                                format!("{} ×{}", i.raw_id, i.count)
+                                            } else {
+                                                i.raw_id.clone()
+                                            }
+                                        })
+                                        .collect();
+                                    format!(
+                                        "{}\n{} → {} ×{}",
+                                        r.id,
+                                        ins.join(" + "),
+                                        r.output_item,
+                                        r.output_count
+                                    )
+                                };
+                                ui.horizontal(|ui| {
+                                    if let Some(st) = r.station_item.as_deref() {
+                                        let (sr, _) = ui
+                                            .allocate_exact_size(Vec2::splat(16.), Sense::hover());
+                                        res.item(ui.painter(), sr, st);
+                                    } else {
+                                        let (sr, _) = ui
+                                            .allocate_exact_size(Vec2::splat(16.), Sense::hover());
+                                        design::paint_gear(
+                                            ui.painter(),
+                                            sr.shrink(2.),
+                                            Color32::GRAY,
+                                        );
+                                    }
+                                    let mut checked = is_selected;
+                                    if node.recipes.len() > 1
+                                        && ui
+                                            .checkbox(&mut checked, "")
+                                            .on_hover_text(l.fork_hint)
+                                            .changed()
+                                    {
+                                        actions.push(TreeAction::ToggleFork(node.key.clone(), idx));
+                                        ui.close();
+                                    }
+                                    let title = format!("{} · {}", r.station_id, origin_label);
+                                    if ui
+                                        .selectable_label(is_selected, title)
+                                        .on_hover_text(&tooltip)
+                                        .clicked()
+                                    {
+                                        actions
+                                            .push(TreeAction::SelectRecipe(node.key.clone(), idx));
+                                        ui.close();
+                                    }
+                                    if r.gated {
+                                        badge(
+                                            ui,
+                                            l.later_stage,
+                                            Color32::from_rgb(78, 52, 34),
+                                            Color32::from_rgb(255, 198, 128),
+                                        );
+                                    }
+                                });
+                                // Compact inline ingredient -> output icon preview.
+                                ui.horizontal(|ui| {
+                                    ui.add_space(if node.recipes.len() > 1 { 42. } else { 22. });
+                                    let limit = 5usize;
+                                    for (pos, inp) in r.inputs.iter().take(limit).enumerate() {
+                                        if pos > 0 {
+                                            ui.weak("+");
+                                        }
+                                        let (ir, _) = ui
+                                            .allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                                        res.item(ui.painter(), ir, &inp.item_id);
+                                        if inp.count > 1 {
+                                            ui.small(format!("×{}", inp.count));
+                                        }
+                                    }
+                                    if r.inputs.len() > limit {
+                                        ui.weak(format!("+{}", r.inputs.len() - limit));
+                                    }
+                                    ui.weak("→");
+                                    let (or, _) =
+                                        ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
+                                    res.item(ui.painter(), or, &r.output_item);
+                                    if r.output_count > 1 {
+                                        ui.small(format!("×{}", r.output_count));
+                                    }
+                                })
+                                .response
+                                .on_hover_text(&tooltip);
+                                if idx + 1 < node.recipes.len() {
+                                    ui.separator();
+                                }
                             }
                         });
-                    }
                 });
             }
         });
