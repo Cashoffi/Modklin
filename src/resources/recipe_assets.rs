@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use zip::ZipArchive;
 
 const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
@@ -287,7 +287,7 @@ impl Source {
             source: self,
             opened: HashMap::new(),
         };
-        let mut tacz_icons: Option<HashMap<String, Icon>> = None;
+        let mut tacz_icons: Option<Arc<HashMap<String, Icon>>> = None;
         let cache = IconCache::for_source(self);
         for (id, source) in requests {
             let preferred = if source.starts_with("kubejs/") {
@@ -855,6 +855,71 @@ fn parse_tacz_slot_key(entry_path: &str) -> Option<String> {
     valid_id(&id).then_some(id)
 }
 
+fn parse_tacz_display_key(entry_path: &str) -> Option<String> {
+    let normalized = entry_path.replace('\\', "/");
+    let idx = normalized.rfind("assets/")?;
+    if idx > 0 && normalized.as_bytes()[idx - 1] != b'/' {
+        return None;
+    }
+    let after_assets = &normalized[idx + "assets/".len()..];
+    let mut parts = after_assets.split('/');
+    let ns = parts.next()?;
+    if parts.next()? != "display" {
+        return None;
+    }
+    let kind = parts.next()?;
+    if !matches!(kind, "guns" | "ammo" | "attachments") {
+        return None;
+    }
+    let file = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let name = file.strip_suffix("_display.json")?;
+    let id = format!("{ns}:{name}");
+    valid_id(&id).then_some(id)
+}
+
+/// Extracts `<ns>:<tex_name>` from `"slot": "<ns>:<type>/slot/<tex_name>"` inside
+/// a TaCZ display JSON (tolerating `//` comments that TaCZ ships in some files).
+fn parse_tacz_display_slot(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let Some((_, rest)) = code.split_once("\"slot\"") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some((value, _)) = rest.split_once('"') else {
+            continue;
+        };
+        let (ns, path) = value.split_once(':')?;
+        let name = path.rsplit('/').next()?;
+        let id = format!("{ns}:{name}");
+        return valid_id(&id).then_some(id);
+    }
+    None
+}
+
+fn insert_tacz_icon(icons: &mut HashMap<String, Icon>, id: String, icon: Icon, overwrite: bool) {
+    if let Some(stem) = id.strip_suffix("_slot")
+        && valid_id(stem)
+        && (overwrite || !icons.contains_key(stem))
+    {
+        icons.insert(stem.to_owned(), icon.clone());
+    }
+    if overwrite || !icons.contains_key(&id) {
+        icons.insert(id, icon);
+    }
+}
+
 fn read_bounded_bytes(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take(limit + 1).read_to_end(&mut bytes).ok()?;
@@ -864,6 +929,7 @@ fn read_bounded_bytes(reader: impl Read, limit: u64) -> Option<Vec<u8>> {
 fn scan_tacz_archive(
     path: &Path,
     icons: &mut HashMap<String, Icon>,
+    aliases: &mut HashMap<String, String>,
     total_bytes: &mut u64,
     overwrite: bool,
 ) {
@@ -884,6 +950,17 @@ fn scan_tacz_archive(
         if entry.is_dir() {
             continue;
         }
+        if let Some(display_id) = parse_tacz_display_key(entry.name()) {
+            if let Some(bytes) = read_bounded_bytes(entry, MAX_JSON) {
+                *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if let Some(slot_id) = parse_tacz_display_slot(&bytes)
+                    && (overwrite || !aliases.contains_key(&display_id))
+                {
+                    aliases.insert(display_id, slot_id);
+                }
+            }
+            continue;
+        }
         let Some(id) = parse_tacz_slot_key(entry.name()) else {
             continue;
         };
@@ -895,7 +972,7 @@ fn scan_tacz_archive(
         };
         *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         if let Some(icon) = decode_icon(bytes, true) {
-            icons.insert(id, icon);
+            insert_tacz_icon(icons, id, icon, overwrite);
         }
     }
 }
@@ -906,6 +983,7 @@ fn scan_tacz_dir(
     depth: usize,
     visited: &mut usize,
     icons: &mut HashMap<String, Icon>,
+    aliases: &mut HashMap<String, String>,
     total_bytes: &mut u64,
 ) {
     if depth > 12 || *visited >= MAX_CATALOG_FILES || *total_bytes >= MAX_CATALOG_BYTES {
@@ -928,7 +1006,7 @@ fn scan_tacz_dir(
             continue;
         }
         if meta.is_dir() {
-            scan_tacz_dir(root, &path, depth + 1, visited, icons, total_bytes);
+            scan_tacz_dir(root, &path, depth + 1, visited, icons, aliases, total_bytes);
             continue;
         }
         if !meta.is_file() {
@@ -940,6 +1018,17 @@ fn scan_tacz_dir(
         let Some(rel_str) = rel.to_str() else {
             continue;
         };
+        if let Some(display_id) = parse_tacz_display_key(rel_str) {
+            if let Ok(file) = File::open(&path)
+                && let Some(bytes) = read_bounded_bytes(file, MAX_JSON)
+            {
+                *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if let Some(slot_id) = parse_tacz_display_slot(&bytes) {
+                    aliases.insert(display_id, slot_id);
+                }
+            }
+            continue;
+        }
         let Some(id) = parse_tacz_slot_key(rel_str) else {
             continue;
         };
@@ -951,13 +1040,22 @@ fn scan_tacz_dir(
         };
         *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         if let Some(icon) = decode_icon(bytes, true) {
-            icons.insert(id, icon);
+            insert_tacz_icon(icons, id, icon, true);
         }
     }
 }
 
-fn load_tacz_slot_icons(game: &Path) -> HashMap<String, Icon> {
+fn load_tacz_slot_icons(game: &Path) -> Arc<HashMap<String, Icon>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<HashMap<String, Icon>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(game)
+    {
+        return Arc::clone(hit);
+    }
+
     let mut icons = HashMap::new();
+    let mut aliases = HashMap::new();
     let mut total_bytes = 0u64;
 
     let mods_dir = game.join("mods");
@@ -977,7 +1075,7 @@ fn load_tacz_slot_icons(game: &Path) -> HashMap<String, Icon> {
             if total_bytes >= MAX_CATALOG_BYTES {
                 break;
             }
-            scan_tacz_archive(&jar, &mut icons, &mut total_bytes, false);
+            scan_tacz_archive(&jar, &mut icons, &mut aliases, &mut total_bytes, false);
         }
     }
 
@@ -1002,14 +1100,32 @@ fn load_tacz_slot_icons(game: &Path) -> HashMap<String, Icon> {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
             {
-                scan_tacz_archive(&item, &mut icons, &mut total_bytes, true);
+                scan_tacz_archive(&item, &mut icons, &mut aliases, &mut total_bytes, true);
             } else if meta.is_dir() {
-                scan_tacz_dir(&item, &item, 0, &mut visited, &mut icons, &mut total_bytes);
+                scan_tacz_dir(
+                    &item,
+                    &item,
+                    0,
+                    &mut visited,
+                    &mut icons,
+                    &mut aliases,
+                    &mut total_bytes,
+                );
             }
         }
     }
 
-    icons
+    for (display_id, slot_id) in aliases {
+        if let Some(icon) = icons.get(&slot_id).cloned() {
+            icons.insert(display_id, icon);
+        }
+    }
+
+    let result = Arc::new(icons);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(game.to_path_buf(), Arc::clone(&result));
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1301,6 +1417,23 @@ mod tests {
             options,
         )?;
         jar.write_all(&encode_rect([100, 100, 100, 255]))?;
+        jar.start_file(
+            "assets/tacz/custom/tacz_default_gun/assets/tacz/textures/gun/slot/timeless50_slot.png",
+            options,
+        )?;
+        jar.write_all(&encode_rect([15, 180, 230, 255]))?;
+        jar.start_file(
+            "assets/tacz/custom/tacz_default_gun/assets/tacz/textures/gun/slot/hk416a5.png",
+            options,
+        )?;
+        jar.write_all(&encode_rect([90, 210, 120, 255]))?;
+        jar.start_file(
+            "assets/tacz/custom/tacz_default_gun/assets/tacz/display/guns/hk416d_display.json",
+            options,
+        )?;
+        jar.write_all(
+            "{\"slot\": \"tacz:gun/slot/hk416a5\", // aliased slot\n\"model\": \"x\"}".as_bytes(),
+        )?;
         jar.finish()?;
 
         let mut pack_zip = zip::ZipWriter::new(File::create(game.join("tacz/addon.zip"))?);
@@ -1325,6 +1458,8 @@ mod tests {
             ("tacz:9mm".into(), "mods/tacz.jar".into()),
             ("addon:scope_lpvo".into(), "mods/tacz.jar".into()),
             ("tacz:m4a1".into(), "mods/tacz.jar".into()),
+            ("tacz:timeless50".into(), "mods/tacz.jar".into()),
+            ("tacz:hk416d".into(), "mods/tacz.jar".into()),
         ]);
 
         let center_pixel = |icon: &Icon| -> [u8; 4] {
@@ -1346,6 +1481,14 @@ mod tests {
         assert_eq!(
             center_pixel(icons[3].1.as_ref().expect("unpacked override icon")),
             [250, 10, 150, 255]
+        );
+        assert_eq!(
+            center_pixel(icons[4].1.as_ref().expect("_slot suffix alias")),
+            [15, 180, 230, 255]
+        );
+        assert_eq!(
+            center_pixel(icons[5].1.as_ref().expect("display json slot alias")),
+            [90, 210, 120, 255]
         );
         Ok(())
     }
