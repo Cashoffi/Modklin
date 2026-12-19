@@ -108,6 +108,10 @@ mod recipe_dump;
 mod recipe_export;
 #[path = "recipes/recipe_ir.rs"]
 mod recipe_ir;
+#[path = "recipes/recipe_params.rs"]
+mod recipe_params;
+#[path = "recipes/recipe_params_view.rs"]
+mod recipe_params_view;
 #[path = "recipes/recipe_patch.rs"]
 mod recipe_patch;
 #[path = "recipes/recipe_view.rs"]

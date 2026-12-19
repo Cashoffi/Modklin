@@ -2233,7 +2233,7 @@ impl RecipeView {
                     ui.colored_label(ui.visuals().warn_fg_color, t.recipe_slot_mismatch);
                     return;
                 }
-                if this.browser.energy_invalid {
+                if this.browser.energy_invalid || this.browser.param_invalid {
                     return;
                 }
                 if this.browser.creating() && this.browser.pages.is_empty() {
@@ -4159,6 +4159,7 @@ impl RecipeView {
                     ui.add_space(8.);
                     if !this.browser.patch_failed
                         && !this.browser.energy_invalid
+                        && !this.browser.param_invalid
                         && let Some(next) = this.show_edit_script_and_actions(
                             ui,
                             t,

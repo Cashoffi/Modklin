@@ -373,6 +373,8 @@ pub(super) struct Browser {
     pub patch_failed: bool,
     energy_inputs: HashMap<String, String>,
     pub energy_invalid: bool,
+    param_inputs: std::collections::BTreeMap<String, String>,
+    pub param_invalid: bool,
     creation: Option<Creation>,
     pub uses: Option<bool>,
     pub filter_kind: Material,
@@ -549,6 +551,8 @@ impl Browser {
             .and_then(crate::recipe_patch::craft_mode);
         self.energy_inputs.clear();
         self.energy_invalid = false;
+        self.param_inputs.clear();
+        self.param_invalid = false;
         self.patch_failed = false;
         self.pick = None;
         self.selected = None;
@@ -562,6 +566,8 @@ impl Browser {
         self.craft_mode = None;
         self.energy_inputs.clear();
         self.energy_invalid = false;
+        self.param_inputs.clear();
+        self.param_invalid = false;
         self.patch_failed = false;
         if let Some(origin) = self.creation.take() {
             self.query = origin.query;
@@ -3041,6 +3047,18 @@ impl RecipeView {
                         }
                     }
                 }
+                if let Some(source) = source {
+                    crate::recipe_params_view::show(
+                        ui,
+                        t,
+                        &r.id,
+                        source,
+                        editable,
+                        &mut b.param_inputs,
+                        &mut b.param_invalid,
+                        &mut edited,
+                    );
+                }
                 if assembly && let Some(raw) = edited.as_ref().or(source) {
                     let first = &raw["results"][0];
                     self.draft.output = crate::recipe_patch::result_key(first)
@@ -3167,6 +3185,8 @@ impl RecipeView {
         b.grid = None;
         b.energy_inputs.clear();
         b.energy_invalid = false;
+        b.param_inputs.clear();
+        b.param_invalid = false;
         b.patch_failed = false;
         b.picking_output = false;
         b.bonus_slot = None;

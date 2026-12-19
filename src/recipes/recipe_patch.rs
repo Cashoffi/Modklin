@@ -1012,7 +1012,7 @@ fn energy_string(s: &str) -> Option<(&str, &str)> {
     Some((n, suffix))
 }
 
-fn energy_shape(key: &str) -> Option<(&'static str, Option<bool>, bool)> {
+pub(crate) fn energy_shape(key: &str) -> Option<(&'static str, Option<bool>, bool)> {
     let key = key.replace('_', "").to_ascii_lowercase();
     let tick = key.ends_with("pertick")
         || matches!(
@@ -1399,6 +1399,7 @@ pub fn with_draft_parameters<'a>(raw: &'a Value, draft: &str) -> std::borrow::Co
                 *dst = src.clone();
             }
         }
+        crate::recipe_params::carry_edits(base.to_mut(), raw, &current);
     }
     base
 }
