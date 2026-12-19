@@ -82,6 +82,9 @@ pub struct EffectiveRecipe {
     pub inputs: Vec<ChainInput>,
     pub gated: bool,
     pub stage_id: Option<String>,
+    /// True when this recipe is a trivial 1-ingredient reverse of a recipe producing that ingredient
+    /// (e.g. `9 × alloy → block` and `1 × block → 9 × alloy`, or `9 × crafting_table → compressed`).
+    pub unpacking: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -393,6 +396,7 @@ fn parse_custom_add(
             inputs,
             gated: false,
             stage_id: None,
+            unpacking: false,
         },
         replaces_id,
     ))
@@ -499,6 +503,7 @@ impl RecipeGraph {
                         inputs,
                         gated: false,
                         stage_id: None,
+                        unpacking: false,
                     };
                     if removes
                         .iter()
@@ -522,11 +527,33 @@ impl RecipeGraph {
                 .or_default()
                 .push(recipe);
         }
+        // Detect trivial reversible 1-ingredient compression/decompression cycles
+        // (e.g. ingot <-> block, nugget <-> ingot, crafting_table <-> compressed_crafting_table).
+        let single_input_pairs: HashSet<(String, String)> = by_output
+            .iter()
+            .flat_map(|(out, list)| {
+                list.iter()
+                    .filter(|r| r.inputs.len() == 1)
+                    .map(move |r| (out.clone(), r.inputs[0].item_id.clone()))
+            })
+            .collect();
+
         for list in by_output.values_mut() {
+            for r in list.iter_mut() {
+                if r.inputs.len() == 1 {
+                    let inp = &r.inputs[0];
+                    let has_reverse =
+                        single_input_pairs.contains(&(inp.item_id.clone(), r.output_item.clone()));
+                    let classic_unpack = (r.output_count == 9 && inp.count == 1)
+                        || (r.output_count == 1 && inp.count == 9);
+                    r.unpacking = has_reverse || classic_unpack;
+                }
+            }
             list.sort_by(|a, b| {
                 a.gated
                     .cmp(&b.gated)
                     .then_with(|| a.origin.cmp(&b.origin))
+                    .then_with(|| a.unpacking.cmp(&b.unpacking))
                     .then_with(|| recipe_rank(a).cmp(&recipe_rank(b)))
                     .then_with(|| a.inputs.len().cmp(&b.inputs.len()))
                     .then_with(|| a.id.cmp(&b.id))
@@ -750,6 +777,22 @@ fn collect_ancestor_items(root: &ChainNode, target_key: &str) -> HashSet<String>
     visited
 }
 
+fn pick_default_recipe(recipes: &[EffectiveRecipe], visited: &HashSet<String>) -> Vec<usize> {
+    if recipes.is_empty() {
+        return vec![];
+    }
+    let idx = recipes
+        .iter()
+        .position(|r| !r.unpacking && r.inputs.iter().all(|i| !visited.contains(&i.item_id)))
+        .or_else(|| {
+            recipes
+                .iter()
+                .position(|r| r.inputs.iter().all(|i| !visited.contains(&i.item_id)))
+        })
+        .unwrap_or(0);
+    vec![idx]
+}
+
 fn expand_children(
     node: &mut ChainNode,
     graph: &RecipeGraph,
@@ -792,7 +835,9 @@ fn expand_children(
             let selected_recipes = if station_recipes.is_empty() {
                 vec![]
             } else {
-                vec![0]
+                let mut st_visited = visited.clone();
+                st_visited.insert(station_item.to_owned());
+                pick_default_recipe(&station_recipes, &st_visited)
             };
             let mut st_node = ChainNode {
                 key: format!("{}/r{r_idx}/st", node.key),
@@ -831,7 +876,9 @@ fn expand_children(
             let selected_recipes = if child_recipes.is_empty() {
                 vec![]
             } else {
-                vec![0]
+                let mut child_visited = visited.clone();
+                child_visited.insert(inp.item_id.clone());
+                pick_default_recipe(&child_recipes, &child_visited)
             };
             let basic =
                 options.skip_basic_resources && is_basic_resource(&inp.item_id, &graph.tags);
@@ -1257,19 +1304,29 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Root (demo:a, depth 0) -> demo:b (depth 1, recipe 0 = b_from_a) -> demo:a (cycle!)
+        // Root (demo:a, depth 0) -> demo:b (depth 1) automatically avoids the cycle (picks b_from_c)
+        // and hits max_depth = 2 at demo:c.
         let b = &plan.root.children[0];
         assert_eq!(b.item_id, "demo:b");
-        assert!(b.children.iter().any(|c| c.item_id == "demo:a" && c.cycle));
-        // Switching demo:b to recipe 1 (b_from_c) hits max_depth = 2 at demo:c.
-        let mut plan = plan;
-        let b_key = plan.root.children[0].key.clone();
-        plan.select_recipe(&b_key, 1, &graph);
-        let b = &plan.root.children[0];
         assert!(
             b.children
                 .iter()
                 .any(|c| c.item_id == "demo:c" && c.truncated)
+        );
+        // Manually picking the cyclic recipe (b_from_a) still flags demo:a as a cycle.
+        let cyclic_idx = b
+            .recipes
+            .iter()
+            .position(|r| r.id == "demo:b_from_a")
+            .unwrap();
+        let b_key = b.key.clone();
+        let mut plan = plan;
+        plan.select_recipe(&b_key, cyclic_idx, &graph);
+        assert!(
+            plan.root.children[0]
+                .children
+                .iter()
+                .any(|c| c.item_id == "demo:a" && c.cycle)
         );
     }
 
@@ -1605,5 +1662,66 @@ mod tests {
         plan.select_recipe(&key, 0, &graph);
         assert!(!plan.root.children[0].basic);
         assert!(!plan.root.children[0].children.is_empty());
+    }
+
+    #[test]
+    fn avoids_unpacking_cycles_by_default() {
+        let dump = mk_dump(vec![
+            dump_recipe(
+                "create:andesite_alloy_from_block",
+                &[("create:andesite_alloy_block", 1)],
+                "create:andesite_alloy",
+                9,
+            ),
+            dump_recipe(
+                "create:andesite_alloy_block",
+                &[("create:andesite_alloy", 9)],
+                "create:andesite_alloy_block",
+                1,
+            ),
+            dump_recipe(
+                "create:andesite_alloy",
+                &[("minecraft:andesite", 1), ("minecraft:iron_nugget", 1)],
+                "create:andesite_alloy",
+                1,
+            ),
+            dump_recipe(
+                "avaritia:crafting_table_from_compressed",
+                &[("avaritia:compressed_crafting_table", 1)],
+                "minecraft:crafting_table",
+                9,
+            ),
+            dump_recipe(
+                "avaritia:compressed_crafting_table",
+                &[("minecraft:crafting_table", 9)],
+                "avaritia:compressed_crafting_table",
+                1,
+            ),
+            dump_recipe(
+                "minecraft:crafting_table",
+                &[("minecraft:oak_planks", 4)],
+                "minecraft:crafting_table",
+                1,
+            ),
+        ]);
+        let graph = RecipeGraph::build(Some(&dump), &[], &StageProject::default());
+
+        let alloy_list = graph.recipes_for("create:andesite_alloy");
+        assert_eq!(alloy_list[0].id, "create:andesite_alloy");
+        assert!(!alloy_list[0].unpacking);
+        assert!(
+            alloy_list
+                .iter()
+                .any(|r| r.id == "create:andesite_alloy_from_block" && r.unpacking)
+        );
+
+        let table_list = graph.recipes_for("minecraft:crafting_table");
+        assert_eq!(table_list[0].id, "minecraft:crafting_table");
+        assert!(!table_list[0].unpacking);
+        assert!(
+            table_list
+                .iter()
+                .any(|r| r.id == "avaritia:crafting_table_from_compressed" && r.unpacking)
+        );
     }
 }
