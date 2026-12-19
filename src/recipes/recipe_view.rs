@@ -2328,7 +2328,7 @@ impl RecipeView {
         if let Some(ctx_action) = self.pending_context.take() {
             let uses = matches!(ctx_action, ContextAction::Uses(_));
             let (ContextAction::Uses(id) | ContextAction::ShowRecipes(id)) = ctx_action;
-            self.browser.navigate(Some(&id), uses);
+            self.browser.begin_navigation(Some(&id), uses);
             self.browser.apply_status_filter(&self.my_recipes, registry);
             self.reset_scroll = true;
             ui.ctx().request_repaint();
@@ -4235,7 +4235,7 @@ impl RecipeView {
                         {
                             let q = this.browser.query.trim().to_owned();
                             if !q.is_empty() {
-                                this.browser.navigate(Some(&q), true);
+                                this.browser.begin_navigation(Some(&q), true);
                                 this.browser.apply_status_filter(&this.my_recipes, registry);
                             }
                         }
@@ -4246,7 +4246,7 @@ impl RecipeView {
                         {
                             let q = this.browser.query.trim().to_owned();
                             if !q.is_empty() {
-                                this.browser.navigate(Some(&q), false);
+                                this.browser.begin_navigation(Some(&q), false);
                                 this.browser.apply_status_filter(&this.my_recipes, registry);
                             }
                         }
@@ -4600,7 +4600,7 @@ impl RecipeView {
         if let Some(ctx_action) = self.pending_context.take() {
             let uses = matches!(ctx_action, ContextAction::Uses(_));
             let (ContextAction::Uses(id) | ContextAction::ShowRecipes(id)) = ctx_action;
-            self.browser.navigate(Some(&id), uses);
+            self.browser.begin_navigation(Some(&id), uses);
             self.browser.apply_status_filter(&self.my_recipes, registry);
             ui.ctx().request_repaint();
         }

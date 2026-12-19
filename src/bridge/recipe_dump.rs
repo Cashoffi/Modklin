@@ -36,11 +36,75 @@ pub enum Source {
     #[serde(other)]
     Unknown,
 }
+// Keep cold Bridge payloads compact. Only opened cards need a JSON tree.
+// Editing a cloned slot must never mutate the original dump.
+#[derive(Clone)]
+pub enum Deferred<T> {
+    Ready(T),
+    Packed(Box<[u8]>, std::sync::OnceLock<T>),
+}
+
+impl<T: Default> Default for Deferred<T> {
+    fn default() -> Self {
+        Self::Ready(T::default())
+    }
+}
+impl<T> From<T> for Deferred<T> {
+    fn from(value: T) -> Self {
+        Self::Ready(value)
+    }
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Deferred<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(d).map(Self::Ready)
+    }
+}
+impl<T: serde::Serialize + serde::de::DeserializeOwned> serde::Serialize for Deferred<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(s)
+    }
+}
+impl<T: serde::Serialize> Deferred<T> {
+    pub fn pack(&mut self) {
+        if let Self::Ready(value) = self
+            && let Ok(bytes) = serde_json::to_vec(value)
+        {
+            *self = Self::Packed(bytes.into_boxed_slice(), Default::default());
+        }
+    }
+}
+impl<T: serde::de::DeserializeOwned> std::ops::Deref for Deferred<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Ready(value) => value,
+            Self::Packed(bytes, cache) => {
+                cache.get_or_init(|| serde_json::from_slice(bytes).expect("internal Bridge JSON"))
+            }
+        }
+    }
+}
+impl<T: serde::de::DeserializeOwned> std::ops::DerefMut for Deferred<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        if let Self::Packed(bytes, cache) = self {
+            *self =
+                Self::Ready(cache.take().unwrap_or_else(|| {
+                    serde_json::from_slice(bytes).expect("internal Bridge JSON")
+                }));
+        }
+        let Self::Ready(value) = self else {
+            unreachable!()
+        };
+        value
+    }
+}
+
 #[derive(Deserialize)]
 pub struct Recipe {
     #[serde(default)]
     pub source: Source,
-    pub raw_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub raw_json: Deferred<Option<serde_json::Value>>,
     pub raw_json_error: Option<String>,
     pub id: String,
     pub category_id: String,
@@ -55,7 +119,7 @@ pub struct Recipe {
 #[derive(Deserialize, serde::Serialize, Clone)]
 pub struct Slot {
     #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    pub extra: Deferred<serde_json::Map<String, serde_json::Value>>,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -813,7 +877,7 @@ pub fn static_recipe(
     let height = slots.iter().map(|s| s.y + 18).max().unwrap_or(54);
     category.recipes.push(Recipe {
         source: Source::Legacy,
-        raw_json: None,
+        raw_json: Default::default(),
         raw_json_error: None,
         id: ir.id.clone(),
         category_id: category.id.clone(),

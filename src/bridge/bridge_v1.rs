@@ -137,16 +137,12 @@ const MAX_NDJSON_LINES: usize = 1_000_000;
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JSON_NODES: usize = 40_000_000;
 
-fn visit_ndjson_stream<F>(
+fn visit_lines(
     root: &Path,
     name: &str,
     key: &str,
-    mut left: Option<&mut usize>,
-    mut on_row: F,
-) -> Result<(), String>
-where
-    F: FnMut(Value) -> Result<(), String>,
-{
+    mut visit: impl FnMut(usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read};
     let p = checked(root, name).map_err(|e| e.to_string())?;
     let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{name}: {e}"))?;
@@ -188,31 +184,151 @@ where
         if line.is_empty() {
             continue;
         }
-        let row = match parse(line) {
-            Ok(v) => v,
-            Err(_) if key == "recipes" => continue,
-            Err(e) => return Err(format!("{name}:{line_no} {e}")),
-        };
-        if key == "recipes"
-            && (!row.is_object()
-                || row["status"] == "error"
-                || !row["encoding_error"].is_null()
-                || !row["error"].is_null())
-        {
-            continue;
-        }
-        if !row.is_object() {
-            return Err(format!("{name}:{line_no}"));
-        }
-        if let Some(budget) = left.as_deref_mut() {
-            count(&row, budget)?;
-        } else {
-            let mut row_nodes = 500_000;
-            count(&row, &mut row_nodes)?;
-        }
-        on_row(row)?;
+        visit(line_no, line)?;
     }
     Ok(())
+}
+
+fn parse_row(
+    line: &[u8],
+    name: &str,
+    line_no: usize,
+    key: &str,
+    left: Option<&mut usize>,
+) -> Result<Option<Value>, String> {
+    let row = match parse(line) {
+        Ok(v) => v,
+        Err(_) if key == "recipes" => return Ok(None),
+        Err(e) => return Err(format!("{name}:{line_no} {e}")),
+    };
+    if key == "recipes"
+        && (!row.is_object()
+            || row["status"] == "error"
+            || !row["encoding_error"].is_null()
+            || !row["error"].is_null())
+    {
+        return Ok(None);
+    }
+    if !row.is_object() {
+        return Err(format!("{name}:{line_no}"));
+    }
+    if let Some(budget) = left {
+        count(&row, budget)?;
+    } else {
+        let mut row_nodes = 500_000;
+        count(&row, &mut row_nodes)?;
+    }
+    Ok(Some(row))
+}
+
+fn visit_ndjson_stream<F>(
+    root: &Path,
+    name: &str,
+    key: &str,
+    mut left: Option<&mut usize>,
+    mut on_row: F,
+) -> Result<(), String>
+where
+    F: FnMut(Value) -> Result<(), String>,
+{
+    visit_lines(root, name, key, |line_no, line| {
+        if let Some(row) = parse_row(line, name, line_no, key, left.as_deref_mut())? {
+            on_row(row)?;
+        }
+        Ok(())
+    })
+}
+
+#[derive(Default)]
+struct RecipeBatch {
+    categories: BTreeMap<String, recipe_dump::Category>,
+    enchantments: BTreeMap<String, Value>,
+    notes: Vec<String>,
+}
+
+impl RecipeBatch {
+    fn append(&mut self, other: Self) {
+        for (id, mut category) in other.categories {
+            if let Some(current) = self.categories.get_mut(&id) {
+                current.recipes.append(&mut category.recipes);
+            } else {
+                self.categories.insert(id, category);
+            }
+        }
+        for (id, value) in other.enchantments {
+            self.enchantments.entry(id).or_insert(value);
+        }
+        self.notes.extend(other.notes);
+    }
+
+    fn load_parallel(
+        &mut self,
+        root: &Path,
+        name: &str,
+        process: impl Fn(&mut Self, Value) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
+        use std::sync::mpsc::sync_channel;
+        // Only one batch per worker in flight. Merge in file order, regardless
+        // of completion order, so category templates and recipe pages are stable.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .saturating_sub(2)
+            .clamp(1, 6);
+        std::thread::scope(|scope| {
+            let mut queue = std::collections::VecDeque::new();
+            for _ in 0..workers {
+                let (send, jobs) = sync_channel::<Vec<u8>>(1);
+                let (done, results) = sync_channel(1);
+                let process = &process;
+                scope.spawn(move || {
+                    for bytes in jobs {
+                        let mut batch = Self::default();
+                        let result = bytes
+                            .split(|&b| b == b'\n')
+                            .filter(|l| !l.is_empty())
+                            .try_for_each(|line| {
+                                if let Some(row) = parse_row(line, name, 0, "recipes", None)? {
+                                    process(&mut batch, row)?;
+                                }
+                                Ok::<_, String>(())
+                            });
+                        if done.send(result.map(|_| batch)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                queue.push_back((send, results, false));
+            }
+            let stopped = || "Bridge: recipe worker stopped".to_owned();
+            let mut submit = |bytes| {
+                let (send, results, busy) = queue.pop_front().unwrap();
+                if busy {
+                    self.append(results.recv().map_err(|_| stopped())??);
+                }
+                send.send(bytes).map_err(|_| stopped())?;
+                queue.push_back((send, results, true));
+                Ok::<_, String>(())
+            };
+            let mut buf = Vec::new();
+            visit_lines(root, name, "recipes", |_, line| {
+                buf.extend_from_slice(line);
+                buf.push(b'\n');
+                if buf.len() >= 512 * 1024 {
+                    submit(std::mem::take(&mut buf))?;
+                }
+                Ok(())
+            })?;
+            if !buf.is_empty() {
+                submit(buf)?;
+            }
+            for (_, results, busy) in queue {
+                if busy {
+                    self.append(results.recv().map_err(|_| stopped())??);
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 fn read_ndjson_stream(
@@ -229,22 +345,31 @@ fn read_ndjson_stream(
     Ok(Value::Array(rows))
 }
 
-pub fn for_each_recipe<F>(root: &Path, manifest: &Value, mut on_row: F) -> Result<(), String>
-where
-    F: FnMut(Value) -> Result<(), String>,
-{
+fn recipe_file(manifest: &Value) -> Result<Option<(&str, bool)>, String> {
     let c = &manifest["capabilities"]["recipes"];
     match required(c, "status")? {
         "ok" | "complete" | "partial" => {}
-        "not_requested" | "unavailable" | "error" => return Ok(()),
+        "not_requested" | "unavailable" | "error" => return Ok(None),
         _ => return Err("recipes.status".into()),
     }
     let name = c["file"].as_str().unwrap_or("recipes.ndjson");
     if name.ends_with(".tmp") || name.ends_with(".part") {
         return Err(name.into());
     }
+    Ok(Some((
+        name,
+        c["format"] == "ndjson" || name.ends_with(".ndjson"),
+    )))
+}
+pub fn for_each_recipe<F>(root: &Path, manifest: &Value, mut on_row: F) -> Result<(), String>
+where
+    F: FnMut(Value) -> Result<(), String>,
+{
+    let Some((name, ndjson)) = recipe_file(manifest)? else {
+        return Ok(());
+    };
     let mut left = MAX_JSON_NODES;
-    if c["format"] == "ndjson" || name.ends_with(".ndjson") {
+    if ndjson {
         visit_ndjson_stream(root, name, "recipes", None, on_row)
     } else {
         let mut budget = 128 * 1024 * 1024;
@@ -297,19 +422,23 @@ fn count(v: &Value, left: &mut usize) -> Result<(), String> {
     Ok(())
 }
 pub fn load(root: &Path) -> Result<Snapshot, String> {
-    load_inner(root, false)
+    load_inner(root, &[])
 }
 
 pub fn load_dump(root: &Path, game: &Path) -> Result<Dump, String> {
-    let snapshot = load_metadata(root)?;
+    let snapshot = load_catalog_metadata(root)?;
     snapshot.dump_streaming(game, Some(root))
 }
 
 pub fn load_metadata(root: &Path) -> Result<Snapshot, String> {
-    load_inner(root, true)
+    load_inner(root, &["recipes"])
 }
 
-fn load_inner(root: &Path, skip_recipes: bool) -> Result<Snapshot, String> {
+pub fn load_catalog_metadata(root: &Path) -> Result<Snapshot, String> {
+    load_inner(root, &["recipes", "loot_tables"])
+}
+
+fn load_inner(root: &Path, skip: &[&str]) -> Result<Snapshot, String> {
     if let Some(game) = root.parent().and_then(Path::parent) {
         checked(game, ".modklin/dump").map_err(|e| e.to_string())?;
     }
@@ -345,7 +474,7 @@ fn load_inner(root: &Path, skip_recipes: bool) -> Result<Snapshot, String> {
     let mut budget = 128 * 1024 * 1024;
     let mut left = MAX_JSON_NODES;
     for key in SECTIONS.into_iter().chain(["fluids", "chemicals"]) {
-        if skip_recipes && key == "recipes" {
+        if skip.contains(&key) {
             continue;
         }
         let c = &m["capabilities"][key];
@@ -436,8 +565,7 @@ fn secondary_rolls<'a>(
     (primary > 0 && primary + rolls.len() == count).then_some((primary, rolls))
 }
 
-fn parse_slots(value: &Value) -> serde_json::Result<Vec<recipe_dump::Slot>> {
-    let mut rows = value.clone();
+fn parse_slots(mut rows: Value) -> serde_json::Result<Vec<recipe_dump::Slot>> {
     let mut next = [0, 0];
     for slot in rows.as_array_mut().into_iter().flatten() {
         if !slot.is_object() {
@@ -905,7 +1033,6 @@ impl Snapshot {
     }
 
     fn dump_streaming(mut self, game: &Path, stream_root: Option<&Path>) -> Result<Dump, String> {
-        let mut categories = BTreeMap::new();
         let mut notes = vec![];
         for key in SECTIONS.into_iter().chain(["fluids", "chemicals"]) {
             let c = &self.manifest["capabilities"][key];
@@ -918,6 +1045,12 @@ impl Snapshot {
             }
         }
         let item_tags = self.tags("item");
+        let fluids = self.substances("fluids", "fluid");
+        let chemicals = self.substances("chemicals", "chemical");
+        self.sections.remove("tags");
+        self.sections.remove("creative_tabs");
+        self.sections.remove("icons");
+        self.sections.remove("loot_tables");
         let recipes_in_memory = if stream_root.is_none() {
             self.sections.remove("recipes")
         } else {
@@ -969,7 +1102,7 @@ impl Snapshot {
             if !(1..=4096).contains(&layout.width) || !(1..=4096).contains(&layout.height) {
                 continue;
             }
-            let layout = std::rc::Rc::new(layout);
+            let layout = std::sync::Arc::new(layout);
             for ty in types {
                 layouts.entry(ty).or_insert((category, layout.clone()));
             }
@@ -978,14 +1111,19 @@ impl Snapshot {
             self.manifest["capabilities"]["categories"]["status"].as_str(),
             Some("ok" | "partial")
         );
-        let mut enchantments: BTreeMap<String, Value> = self
+        let enchantments: BTreeMap<String, Value> = self
             .rows("registries")
             .iter()
             .filter(|v| v["kind"] == "enchantment")
             .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v.clone())))
             .collect();
         let manifest = &self.manifest;
-        let mut process_row = |mut row: Value| -> Result<(), String> {
+        let process_row = |batch: &mut RecipeBatch, mut row: Value| -> Result<(), String> {
+            let RecipeBatch {
+                categories,
+                enchantments,
+                notes,
+            } = batch;
             if let Some(id) = row["raw_json"]["enchantment"].as_str() {
                 enchantments.entry(id.to_owned()).or_default();
             }
@@ -1050,6 +1188,8 @@ impl Snapshot {
             } else if special(&ir.recipe_type) || row["recipe_type"].as_str().is_some_and(special) {
                 ir.recipe_type = "minecraft:crafting_special".into();
             }
+            let explicit_empty = row["slots"].as_array().is_some_and(Vec::is_empty);
+            let viewer_slots = row.as_object_mut().and_then(|obj| obj.remove("slots"));
             let outputs = row["outputs"].as_array();
             if ir.outputs.is_empty() && outputs.is_some() {
                 ir.outputs = crate::recipe_ir::UniversalRecipe::parse(
@@ -1058,7 +1198,7 @@ impl Snapshot {
                 )
                 .outputs;
             }
-            recipe_dump::static_recipe(&mut categories, &ir);
+            recipe_dump::static_recipe(categories, &ir);
             let category = categories.get_mut(&ir.recipe_type).unwrap();
             let default_icon = match ir.recipe_type.as_str() {
                 "minecraft:smelting" => Some("minecraft:furnace"),
@@ -1107,8 +1247,10 @@ impl Snapshot {
             }
             let r = category.recipes.last_mut().unwrap();
             let mut positioned = false;
-            if row["slots"].is_array() && row["slots"].as_array().is_some_and(|a| !a.is_empty()) {
-                if let Ok(slots) = parse_slots(&row["slots"]) {
+            if let Some(slots @ Value::Array(_)) = viewer_slots
+                && !explicit_empty
+            {
+                if let Ok(slots) = parse_slots(slots) {
                     positioned = true;
                     r.slots = slots
                 } else {
@@ -1317,11 +1459,7 @@ impl Snapshot {
                     slot.y = 18;
                 }
             }
-            r.raw_json = if is_synthetic_jei || !has_raw_object {
-                None
-            } else {
-                ir.raw_json.as_object().cloned().map(Value::Object)
-            };
+            let keep_raw = !is_synthetic_jei && has_raw_object;
             r.raw_json_error = ["raw_json_error", "encoding_error", "error"]
                 .iter()
                 .find_map(|k| row.get(k).filter(|v| !v.is_null()).map(Value::to_string));
@@ -1334,7 +1472,7 @@ impl Snapshot {
             // Explicitly empty viewer slots take precedence over the generic raw_json grid.
             let view_only = filter_stations
                 && layout.is_none()
-                && (row["slots"].as_array().is_some_and(Vec::is_empty)
+                && (explicit_empty
                     || r.slots
                         .iter()
                         .all(|slot| slot.output() || slot.entries.is_empty()));
@@ -1343,7 +1481,7 @@ impl Snapshot {
                 && ir.recipe_type != "minecraft:crafting_special"
                 && row["id_origin"] != "synthetic"
                 && r.raw_json_error.is_none()
-                && r.raw_json.is_some()
+                && keep_raw
                 && recipe_dump::exact_id(&r.id)
                 && !matches!(row["status"].as_str(), Some("partial" | "error"))
             {
@@ -1359,15 +1497,38 @@ impl Snapshot {
             } else {
                 Source::Unknown
             };
+            if keep_raw {
+                r.raw_json = Some(ir.raw_json).into();
+                r.raw_json.pack();
+            }
+            for slot in &mut r.slots {
+                if !slot.extra.is_empty() {
+                    slot.extra.pack();
+                }
+            }
             Ok(())
         };
+        let mut batch = RecipeBatch {
+            notes,
+            enchantments,
+            ..Default::default()
+        };
         if let Some(root) = stream_root {
-            for_each_recipe(root, manifest, &mut process_row)?;
+            if let Some((name, true)) = recipe_file(manifest)? {
+                batch.load_parallel(root, name, process_row)?;
+            } else {
+                for_each_recipe(root, manifest, |row| process_row(&mut batch, row))?;
+            }
         } else if let Some(Value::Array(rows)) = recipes_in_memory {
             for row in rows {
-                process_row(row)?;
+                process_row(&mut batch, row)?;
             }
         }
+        let RecipeBatch {
+            mut categories,
+            enchantments,
+            notes,
+        } = batch;
         // A station item with the exact same ID is stronger evidence than a recipe output.
         for item in self.rows("names") {
             if item["kind"] == "item"
@@ -1396,7 +1557,6 @@ impl Snapshot {
         }
         let mods =
             serde_json::from_value(self.manifest["mods"].clone()).map_err(|e| e.to_string())?;
-        let fluids = self.substances("fluids", "fluid");
         Ok(Dump {
             enchantments,
             schema_version: 1,
@@ -1413,7 +1573,7 @@ impl Snapshot {
                 .filter_map(|v| v["id"].as_str().map(str::to_owned))
                 .chain(fluids.entries.keys().cloned())
                 .collect(),
-            resources: [fluids, self.substances("chemicals", "chemical")],
+            resources: [fluids, chemicals],
         })
     }
 }
@@ -1836,4 +1996,50 @@ fn streams_ndjson_with_bom_check_and_error_skipping() {
             .unwrap_err()
             .contains("BOM")
     );
+}
+
+#[test]
+fn parallel_batches_preserve_file_order_and_lazy_payloads() {
+    use std::io::Write;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join(".modklin/dump");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut m = json!({"bridge_schema_version":1,"dump_id":"d","mc_version":"1.21.1","loader":{"id":"neoforge","version":"21"},"side":"integrated_server","tag_system":"registry_tags","mods":[]});
+    for key in SECTIONS {
+        m["capabilities"][key] = json!({"status":"complete"});
+        std::fs::write(root.join(format!("{key}.json")), "[]").unwrap();
+    }
+    std::fs::write(root.join("manifest.json"), m.to_string()).unwrap();
+    let mut f =
+        std::io::BufWriter::new(std::fs::File::create(root.join("recipes.ndjson")).unwrap());
+    // Force more batches than workers without allocating thousands of recipes.
+    let padding = "x".repeat(270 * 1024);
+    for i in 0..17 {
+        let row = json!({"id":format!("demo:r{i}"),"source":"recipe_manager",
+        "raw_json":{"type":"demo:mix","result":{"id":"demo:c","components":{"demo:x":i}}},
+        "slots":[{"role":"input","kind":"item","id":"demo:a","variants":[{"id":"demo:a"}]}]});
+        writeln!(f, "{{bad json").unwrap();
+        writeln!(f, "{{\"status\":\"error\"}}").unwrap();
+        let mut line = row.to_string();
+        line.pop();
+        writeln!(f, r#"{line},"padding":"{padding}"}}"#).unwrap();
+    }
+    drop(f);
+    let dump = recipe_dump::load(d.path()).unwrap();
+    assert_eq!(dump.categories.len(), 1);
+    let recipes = &dump.categories[0].recipes;
+    assert_eq!(recipes.len(), 17);
+    for (i, r) in recipes.iter().enumerate() {
+        assert_eq!(r.id, format!("demo:r{i}"));
+        assert!(
+            matches!(&r.raw_json,recipe_dump::Deferred::Packed(_,cache) if cache.get().is_none())
+        );
+        assert_eq!(
+            r.raw_json.as_ref().unwrap()["result"]["components"]["demo:x"],
+            i
+        );
+        let mut edited = r.slots[0].clone();
+        edited.extra.clear();
+        assert_eq!(r.slots[0].extra["variants"][0]["id"], "demo:a");
+    }
 }

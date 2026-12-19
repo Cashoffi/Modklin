@@ -1152,7 +1152,7 @@ mod tests {
             id: id.into(),
             category_id: "minecraft:crafting".into(),
             source: Source::RecipeManager,
-            raw_json: Some(json!({"type": "minecraft:crafting_shaped"})),
+            raw_json: Some(json!({"type": "minecraft:crafting_shaped"})).into(),
             raw_json_error: None,
             width: 116,
             height: 54,
@@ -1619,7 +1619,7 @@ mod tests {
             "minecraft:andesite",
             8,
         );
-        ars.raw_json = Some(json!({"type": "ars_nouveau:enchanting_apparatus"}));
+        ars.raw_json = Some(json!({"type": "ars_nouveau:enchanting_apparatus"})).into();
         let vanilla = dump_recipe(
             "minecraft:andesite",
             &[("minecraft:diorite", 1), ("minecraft:cobblestone", 1)],

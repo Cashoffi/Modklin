@@ -702,7 +702,11 @@ impl Browser {
                 .enumerate()
                 .filter(|(_, r)| self.show_readonly || actionable(r))
                 .filter(|(_, r)| {
-                    let (resolved, st) = display_status(r, registry, my_recipes);
+                    let (resolved, st) = if my_recipes.is_empty() {
+                        (String::new(), RecipeStatus::Normal)
+                    } else {
+                        display_status(r, registry, my_recipes)
+                    };
                     if st != RecipeStatus::Normal {
                         represented.insert(resolved.clone());
                     }
@@ -801,8 +805,10 @@ impl Browser {
         }
         self.restore_template();
     }
-    pub fn navigate(&mut self, item: Option<&str>, uses: bool) {
-        let Some(d) = &self.data else { return };
+    pub fn begin_navigation(&mut self, item: Option<&str>, uses: bool) {
+        if self.data.is_none() {
+            return;
+        }
         self.editing = false;
         self.grid = None;
         self.uses = item.map(|_| uses);
@@ -814,6 +820,10 @@ impl Browser {
         self.page = 0;
         self.current = None;
         self.pages.clear();
+    }
+    pub fn navigate(&mut self, item: Option<&str>, uses: bool) {
+        self.begin_navigation(item, uses);
+        let Some(d) = &self.data else { return };
         let q = self.query.trim().to_lowercase();
         for (i, c) in d.categories.iter().enumerate() {
             if !d.bridge_v1() && excluded(c) {
@@ -2072,7 +2082,7 @@ impl RecipeView {
                 }
                 let mut assembly_changed = false;
                 let bindings = if (assembly || !b.editing)
-                    && let (Some(template), Some(current)) = (&r.raw_json, &active_json)
+                    && let (Some(template), Some(current)) = (r.raw_json.as_ref(), &active_json)
                     && crate::recipe_patch::workpiece(template).is_some()
                 {
                     let creating = b.creating();
@@ -3022,7 +3032,7 @@ impl RecipeView {
                 ui.add_space(8.);
 
                 if !b.creating()
-                    && let Some(raw) = &r.raw_json
+                    && let Some(raw) = r.raw_json.as_ref()
                 {
                     if let Some(kind) = raw["type"].as_str()
                         && kind != c.id
@@ -3067,7 +3077,7 @@ impl RecipeView {
         self.browser.page = next_page;
         if let Some((id, uses, kind)) = nav {
             self.browser.filter_kind = kind;
-            self.browser.navigate(Some(&id), uses);
+            self.browser.begin_navigation(Some(&id), uses);
             self.browser.apply_status_filter(&self.my_recipes, registry);
             ui.ctx().request_repaint();
         }
