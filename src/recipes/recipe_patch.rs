@@ -1196,11 +1196,11 @@ impl Parameter {
         if value == self.value {
             return false;
         }
+        let name = self.key.replace('_', "").to_ascii_lowercase();
         let compatible = (self.value.is_boolean() && value.is_boolean())
             || (self.value.is_u64()
                 && value.as_u64().is_some_and(|v| {
-                    (v > 0 || !matches!(self.key.as_str(), "loops" | "duration"))
-                        && v <= i32::MAX as u64
+                    (v > 0 || !(name == "loops" || is_time_param(&name))) && v <= i32::MAX as u64
                 }))
             || (self.value.is_string() && value.is_string());
         if !compatible {
@@ -1212,6 +1212,20 @@ impl Parameter {
 }
 
 // Some viewers show a sample upgrade target before the actual pedestal ingredients.
+pub(crate) fn is_time_param(name: &str) -> bool {
+    matches!(
+        name,
+        "duration"
+            | "processingtime"
+            | "ticks"
+            | "cookingtime"
+            | "cooktime"
+            | "processtime"
+            | "crafttime"
+            | "time"
+    )
+}
+
 pub fn implicit_target(raw: &Value, slots: &[Slot]) -> Option<usize> {
     let items = raw["pedestalItems"].as_array()?;
     if raw.get("input").is_some()
@@ -1252,17 +1266,11 @@ pub fn parameters(raw: &Value, modern: bool) -> Vec<Parameter> {
                     || (name == "exp" && obj["inputs"].is_array())))
                 || (value.is_boolean() && energy_shape(key).is_none())
                 || (value.is_u64()
-                    && matches!(
-                        name.as_str(),
-                        "loops"
-                            | "duration"
-                            | "processingtime"
-                            | "ticks"
-                            | "tier"
-                            | "techlevel"
-                            | "temperature"
-                            | "pressure"
-                    ))
+                    && (is_time_param(&name)
+                        || matches!(
+                            name.as_str(),
+                            "loops" | "tier" | "techlevel" | "temperature" | "pressure"
+                        )))
                 || (value.is_u64() && ty == "avaritia:compressor" && name == "cost")
                 || (value.is_string()
                     && matches!(
@@ -1288,6 +1296,17 @@ pub fn parameters(raw: &Value, modern: bool) -> Vec<Parameter> {
         }
         if ty == "create:sequenced_assembly" && !map.contains_key("loops") {
             push("loops", json!(1));
+        }
+        if !map.contains_key("cookingtime")
+            && !map.contains_key("cooking_time")
+            && let Some(default_ticks) = match ty {
+                "minecraft:smelting" => Some(200),
+                "minecraft:blasting" | "minecraft:smoking" => Some(100),
+                "minecraft:campfire_cooking" => Some(600),
+                _ => None,
+            }
+        {
+            push("cookingtime", json!(default_ticks));
         }
     };
     visit(raw, String::new());
@@ -1989,4 +2008,50 @@ fn avaritia_extreme_grid_and_compressor_cost() {
     });
     let params = parameters(&comp, true);
     assert!(params.iter().any(|p| p.key == "cost" && p.value == 200));
+}
+
+#[test]
+fn detects_universal_time_parameters_and_vanilla_furnace_defaults() {
+    let smelting = json!({
+        "type": "minecraft:smelting",
+        "ingredient": {"item": "minecraft:sand"},
+        "result": {"id": "minecraft:glass"}
+    });
+    let mut patched = smelting.clone();
+    let params = parameters(&smelting, true);
+    let cook = params.iter().find(|p| p.key == "cookingtime").unwrap();
+    assert_eq!(cook.value, 200);
+    assert!(!cook.set(&mut patched, json!(0)));
+    assert!(cook.set(&mut patched, json!(40)));
+    assert_eq!(patched["cookingtime"], 40);
+
+    for (ty, expected) in [
+        ("minecraft:blasting", 100),
+        ("minecraft:smoking", 100),
+        ("minecraft:campfire_cooking", 600),
+    ] {
+        let raw = json!({"type": ty});
+        let p = parameters(&raw, true);
+        assert!(
+            p.iter()
+                .any(|x| x.key == "cookingtime" && x.value == expected)
+        );
+    }
+
+    for (key, value) in [
+        ("time", 200),
+        ("cookingtime", 120),
+        ("cook_time", 80),
+        ("process_time", 60),
+        ("craft_time", 100),
+        ("processingTime", 250),
+        ("duration", 40),
+    ] {
+        let raw = json!({"type": "demo:machine", key: value});
+        let p = parameters(&raw, true);
+        assert!(
+            p.iter().any(|x| x.key == key && x.value == value),
+            "missing time parameter {key}"
+        );
+    }
 }

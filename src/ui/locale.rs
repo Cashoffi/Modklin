@@ -2598,7 +2598,7 @@ pub struct Text {
     pub pentacle_editor: [&'static str; 6],
     pub occultism: [&'static str; 12],
     pub enchantments: [&'static str; 7],
-    pub recipe_parameters: [&'static str; 22],
+    pub recipe_parameters: [&'static str; 23],
     pub recipe_steps: [&'static str; 12],
     pub recipe_slot_mismatch: &'static str,
     pub recipe_json_rebuild: &'static str,
@@ -3186,6 +3186,7 @@ const ENGLISH: Text = Text {
         "Source cost",
         "Experience",
         "Count",
+        "s",
     ],
     recipe_steps: [
         "Workpiece",
@@ -4002,6 +4003,7 @@ const RUSSIAN: Text = Text {
         "Расход источника",
         "Опыт",
         "Количество",
+        "с",
     ],
     recipe_steps: [
         "Заготовка",

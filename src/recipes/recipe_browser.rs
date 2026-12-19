@@ -1183,6 +1183,12 @@ fn energy_label(amount: u64, unit: &str) -> String {
     }
     format!("{out} {unit}")
 }
+fn format_ticks_seconds(ticks: u64) -> String {
+    let secs = ticks as f64 / 20.0;
+    let text = format!("{secs:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 fn recipe_settings<'a>(
     mut icon: impl FnMut(&mut Ui, Rect, &str),
     held: Option<&'a str>,
@@ -1211,7 +1217,7 @@ fn recipe_settings<'a>(
             "summonnumber" => t.occultism[8],
             "spiritmaxage" => t.occultism[9],
             "consume" => names[13],
-            "duration" | "processingtime" | "ticks" => names[3],
+            _ if crate::recipe_patch::is_time_param(&name) => names[3],
             _ => field.key.as_str(),
         };
         let mut next = field.value.clone();
@@ -1229,7 +1235,7 @@ fn recipe_settings<'a>(
                             || name == "level"
                             || name == "loops"
                             || name == "summonnumber"
-                            || name == "duration"
+                            || crate::recipe_patch::is_time_param(&name)
                         {
                             1
                         } else {
@@ -1247,11 +1253,19 @@ fn recipe_settings<'a>(
                         {
                             n += 1;
                         }
+                        if crate::recipe_patch::is_time_param(&name) {
+                            let secs = format_ticks_seconds(n);
+                            ui.weak(format!("= {secs} {}", names[22]));
+                        }
                         if n != before {
                             next = json!(n - offset);
                         }
                     } else {
                         ui.monospace(n.to_string());
+                        if crate::recipe_patch::is_time_param(&name) {
+                            let secs = format_ticks_seconds(n);
+                            ui.weak(format!("= {secs} {}", names[22]));
+                        }
                     }
                 } else if let Some(mut flag) = next.as_bool() {
                     if ui
@@ -5342,5 +5356,14 @@ mod tests {
             slot_icon_id(&plain, "minecraft:iron_ingot"),
             "minecraft:iron_ingot"
         );
+    }
+
+    #[test]
+    fn formats_ticks_as_seconds() {
+        assert_eq!(format_ticks_seconds(200), "10");
+        assert_eq!(format_ticks_seconds(100), "5");
+        assert_eq!(format_ticks_seconds(10), "0.5");
+        assert_eq!(format_ticks_seconds(5), "0.25");
+        assert_eq!(format_ticks_seconds(1), "0.05");
     }
 }
