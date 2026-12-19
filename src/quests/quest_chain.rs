@@ -31,6 +31,7 @@ pub struct ChainOptions {
     pub max_depth: usize,
     pub reuse_existing: bool,
     pub include_stations: bool,
+    pub skip_basic_resources: bool,
     pub direction: ChainDirection,
 }
 
@@ -40,6 +41,7 @@ impl Default for ChainOptions {
             max_depth: 2,
             reuse_existing: true,
             include_stations: false,
+            skip_basic_resources: true,
             direction: ChainDirection::LeftToRight,
         }
     }
@@ -87,6 +89,93 @@ pub struct RecipeGraph {
     pub by_output: BTreeMap<String, Vec<EffectiveRecipe>>,
     pub station_items: HashMap<String, String>,
     pub tags: Tags,
+}
+
+fn recipe_rank(recipe: &EffectiveRecipe) -> u8 {
+    if matches!(
+        recipe.recipe_type.as_str(),
+        "minecraft:crafting_shaped" | "minecraft:crafting_shapeless" | "minecraft:crafting"
+    ) {
+        0
+    } else if namespace(&recipe.id) == namespace(&recipe.output_item) {
+        1
+    } else if recipe.recipe_type.starts_with("minecraft:") {
+        2
+    } else {
+        3
+    }
+}
+
+/// Items commonly obtained directly from worldgen/mining/chopping that usually
+/// should remain leaf nodes in quest chains unless the user explicitly expands them.
+pub fn is_basic_resource(item_id: &str, tags: &Tags) -> bool {
+    const BASIC_IDS: &[&str] = &[
+        "minecraft:stone",
+        "minecraft:cobblestone",
+        "minecraft:andesite",
+        "minecraft:diorite",
+        "minecraft:granite",
+        "minecraft:deepslate",
+        "minecraft:cobbled_deepslate",
+        "minecraft:tuff",
+        "minecraft:calcite",
+        "minecraft:basalt",
+        "minecraft:blackstone",
+        "minecraft:netherrack",
+        "minecraft:end_stone",
+        "minecraft:sand",
+        "minecraft:red_sand",
+        "minecraft:gravel",
+        "minecraft:dirt",
+        "minecraft:clay",
+        "minecraft:clay_ball",
+        "minecraft:obsidian",
+        "minecraft:sandstone",
+        "minecraft:red_sandstone",
+        "minecraft:ice",
+        "minecraft:snow",
+        "minecraft:snowball",
+        "minecraft:stick",
+        "minecraft:coal",
+        "minecraft:charcoal",
+        "minecraft:flint",
+        "minecraft:quartz",
+        "minecraft:amethyst_shard",
+        "minecraft:glowstone_dust",
+        "minecraft:redstone",
+        "minecraft:lapis_lazuli",
+        "minecraft:diamond",
+        "minecraft:emerald",
+        "minecraft:iron_ingot",
+        "minecraft:gold_ingot",
+        "minecraft:copper_ingot",
+        "minecraft:iron_nugget",
+        "minecraft:gold_nugget",
+    ];
+    if BASIC_IDS.contains(&item_id) {
+        return true;
+    }
+    const BASIC_TAGS: &[&str] = &[
+        "c:stones",
+        "forge:stones",
+        "c:cobblestones",
+        "forge:cobblestones",
+        "minecraft:logs",
+        "minecraft:planks",
+        "minecraft:sand",
+        "c:sands",
+        "forge:sand",
+        "c:gravels",
+        "forge:gravel",
+        "minecraft:dirt",
+        "c:raw_materials",
+        "forge:raw_materials",
+        "c:ores",
+        "forge:ores",
+    ];
+    BASIC_TAGS
+        .iter()
+        .any(|tag| recipe_dump::members(tags, tag).is_some_and(|m| m.iter().any(|x| x == item_id)))
 }
 
 fn namespace(id: &str) -> &str {
@@ -438,6 +527,8 @@ impl RecipeGraph {
                 a.gated
                     .cmp(&b.gated)
                     .then_with(|| a.origin.cmp(&b.origin))
+                    .then_with(|| recipe_rank(a).cmp(&recipe_rank(b)))
+                    .then_with(|| a.inputs.len().cmp(&b.inputs.len()))
                     .then_with(|| a.id.cmp(&b.id))
             });
         }
@@ -471,6 +562,7 @@ pub struct ChainNode {
     pub children: Vec<ChainNode>,
     pub cycle: bool,
     pub truncated: bool,
+    pub basic: bool,
 }
 
 impl ChainNode {
@@ -579,6 +671,7 @@ impl ChainPlan {
             children: Vec::new(),
             cycle: false,
             truncated: false,
+            basic: false,
         };
         expand_children(&mut root, graph, &existing_by_item, &options, &visited);
         Self {
@@ -600,6 +693,8 @@ impl ChainPlan {
         }
         node.selected_recipes = vec![recipe_idx];
         node.fork_mode = false;
+        // User explicitly picked a recipe for this node, so expand it even if it is a basic resource.
+        node.basic = false;
         let mut visited = path_visited;
         visited.insert(node.item_id.clone());
         expand_children(node, graph, &self.existing_by_item, &self.options, &visited);
@@ -667,7 +762,7 @@ fn expand_children(
     if node.recipes.is_empty() || node.selected_recipes.is_empty() {
         return;
     }
-    if node.existing_quest_id.is_some() {
+    if node.existing_quest_id.is_some() || node.basic {
         return;
     }
     let max_depth = options.clamped_depth();
@@ -715,6 +810,7 @@ fn expand_children(
                 children: Vec::new(),
                 cycle,
                 truncated: false,
+                basic: false,
             };
             if !cycle && st_node.existing_quest_id.is_none() {
                 let mut next_visited = visited.clone();
@@ -737,6 +833,8 @@ fn expand_children(
             } else {
                 vec![0]
             };
+            let basic =
+                options.skip_basic_resources && is_basic_resource(&inp.item_id, &graph.tags);
             let mut child = ChainNode {
                 key: format!("{}/r{r_idx}/{i}", node.key),
                 item_id: inp.item_id.clone(),
@@ -753,8 +851,9 @@ fn expand_children(
                 children: Vec::new(),
                 cycle,
                 truncated: false,
+                basic,
             };
-            if !cycle && child.existing_quest_id.is_none() {
+            if !cycle && !basic && child.existing_quest_id.is_none() {
                 let mut next_visited = visited.clone();
                 next_visited.insert(inp.item_id.clone());
                 expand_children(&mut child, graph, existing, options, &next_visited);
@@ -1450,5 +1549,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stops_at_basic_resources_and_prefers_vanilla_crafting() {
+        let mut ars = dump_recipe(
+            "ars_nouveau:andesite_from_essence",
+            &[
+                ("minecraft:granite", 8),
+                ("ars_nouveau:manipulation_essence", 1),
+            ],
+            "minecraft:andesite",
+            8,
+        );
+        ars.raw_json = Some(json!({"type": "ars_nouveau:enchanting_apparatus"}));
+        let vanilla = dump_recipe(
+            "minecraft:andesite",
+            &[("minecraft:diorite", 1), ("minecraft:cobblestone", 1)],
+            "minecraft:andesite",
+            2,
+        );
+        let wheel = dump_recipe(
+            "create:crushing_wheel",
+            &[("minecraft:andesite", 1)],
+            "create:crushing_wheel",
+            1,
+        );
+        let dump = mk_dump(vec![ars, vanilla, wheel]);
+        let graph = RecipeGraph::build(Some(&dump), &[], &StageProject::default());
+
+        // Vanilla crafting must rank above cross-mod Ars Nouveau alchemy.
+        assert_eq!(
+            graph.recipes_for("minecraft:andesite")[0].id,
+            "minecraft:andesite"
+        );
+
+        let (chapter, root_id) = root_chapter("create:crushing_wheel");
+        let mut plan = ChainPlan::build(
+            root_id,
+            "create:crushing_wheel".into(),
+            &chapter,
+            &graph,
+            ChainOptions {
+                max_depth: 3,
+                skip_basic_resources: true,
+                ..Default::default()
+            },
+        );
+        let andesite = &plan.root.children[0];
+        assert!(andesite.basic);
+        assert!(andesite.children.is_empty());
+
+        // Manually picking a recipe expands even a basic resource.
+        let key = andesite.key.clone();
+        plan.select_recipe(&key, 0, &graph);
+        assert!(!plan.root.children[0].basic);
+        assert!(!plan.root.children[0].children.is_empty());
     }
 }

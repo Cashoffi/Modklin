@@ -54,87 +54,125 @@ impl ChainModal {
             .frame(frame)
             .default_pos(area.center() - size * 0.5)
             .default_size(size)
-            .min_size(vec2(460., 340.).min(max))
+            .min_size(vec2(480., 340.).min(max))
             .max_size(max)
             .constrain_to(area)
             .show(ui.ctx(), |ui| {
-                // Header / root item summary
-                ui.horizontal(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
-                    res.item(ui.painter(), icon_rect, &self.plan.root_item_id);
-                    ui.strong(&self.plan.root_item_id);
-                    if self.loading {
-                        ui.spinner();
-                        ui.weak(l.loading);
-                    }
-                });
-                ui.add_space(4.);
+                // Keep header and footer pinned while letting the middle tree scroll & resize cleanly.
+                let mut actions: Vec<TreeAction> = Vec::new();
+                ui.vertical(|ui| {
+                    // Header / root item summary
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+                        res.item(ui.painter(), icon_rect, &self.plan.root_item_id);
+                        ui.strong(&self.plan.root_item_id);
+                        if self.loading {
+                            ui.spinner();
+                            ui.weak(l.loading);
+                        }
+                    });
+                    ui.add_space(4.);
 
-                // Controls bar
-                let mut opts = self.plan.options.clone();
-                let mut changed = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(l.depth);
-                    for d in quest_chain::MIN_DEPTH..=quest_chain::MAX_DEPTH {
-                        let sel = opts.max_depth == d;
-                        if ui.add(mc_button(&d.to_string()).selected(sel)).clicked() && !sel {
-                            opts.max_depth = d;
+                    // Controls bar
+                    let mut opts = self.plan.options.clone();
+                    let mut changed = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(l.depth);
+                        for d in quest_chain::MIN_DEPTH..=quest_chain::MAX_DEPTH {
+                            let sel = opts.max_depth == d;
+                            if ui.add(mc_button(&d.to_string()).selected(sel)).clicked() && !sel {
+                                opts.max_depth = d;
+                                changed = true;
+                            }
+                        }
+                        ui.separator();
+                        ui.label(l.direction);
+                        for (dir, label) in [
+                            (ChainDirection::LeftToRight, l.left_to_right),
+                            (ChainDirection::BottomToTop, l.bottom_to_top),
+                        ] {
+                            if ui
+                                .add(mc_button(label).selected(opts.direction == dir))
+                                .clicked()
+                                && opts.direction != dir
+                            {
+                                opts.direction = dir;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(&mut opts.reuse_existing, l.reuse_existing)
+                            .changed()
+                        {
                             changed = true;
                         }
-                    }
-                    ui.separator();
-                    ui.label(l.direction);
-                    for (dir, label) in [
-                        (ChainDirection::LeftToRight, l.left_to_right),
-                        (ChainDirection::BottomToTop, l.bottom_to_top),
-                    ] {
                         if ui
-                            .add(mc_button(label).selected(opts.direction == dir))
-                            .clicked()
-                            && opts.direction != dir
+                            .checkbox(&mut opts.include_stations, l.include_stations)
+                            .changed()
                         {
-                            opts.direction = dir;
+                            changed = true;
                         }
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .checkbox(&mut opts.reuse_existing, l.reuse_existing)
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .checkbox(&mut opts.include_stations, l.include_stations)
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                if changed {
-                    self.rebuild(chapter, opts);
-                } else {
-                    self.plan.options = opts;
-                }
-
-                ui.separator();
-
-                // Tree preview
-                let mut actions: Vec<TreeAction> = Vec::new();
-                let footer_h = 44.;
-                let scroll_h = (ui.available_height() - footer_h).max(120.);
-                ScrollArea::vertical()
-                    .id_salt("quest_chain_tree")
-                    .max_height(scroll_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.plan.root.recipes.is_empty() && !self.loading {
-                            ui.add_space(16.);
-                            ui.weak(l.no_recipes);
-                            return;
+                        if ui
+                            .checkbox(&mut opts.skip_basic_resources, l.skip_basic)
+                            .changed()
+                        {
+                            changed = true;
                         }
-                        render_node(ui, &self.plan.root, 0, res, l, &mut actions);
                     });
+                    if changed {
+                        self.rebuild(chapter, opts);
+                    } else {
+                        self.plan.options = opts;
+                    }
+
+                    ui.separator();
+
+                    // Reserve space for the bottom separator + action buttons.
+                    let footer_reserve = 52.;
+                    let scroll_h = (ui.available_height() - footer_reserve).max(96.);
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), scroll_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ScrollArea::both()
+                                .id_salt("quest_chain_tree")
+                                .max_height(scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if self.plan.root.recipes.is_empty() && !self.loading {
+                                        ui.add_space(16.);
+                                        ui.weak(l.no_recipes);
+                                        return;
+                                    }
+                                    render_node(ui, &self.plan.root, 0, res, l, &mut actions);
+                                });
+                        },
+                    );
+
+                    ui.separator();
+                    let new_count = self.plan.root.count_enabled_new();
+                    let reused_count = self.plan.root.count_reused();
+                    ui.horizontal(|ui| {
+                        ui.weak(format!(
+                            "{}: {new_count} · {}: {reused_count}",
+                            l.new_quests, l.reused_quests
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let can_apply = !self.loading && (new_count > 0 || reused_count > 0);
+                            if ui
+                                .add_enabled(can_apply, mc_button(l.apply).emerald())
+                                .clicked()
+                            {
+                                apply = true;
+                            }
+                            if ui.add(mc_button(l.cancel)).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
 
                 for action in actions {
                     match action {
@@ -147,28 +185,6 @@ impl ChainModal {
                         }
                     }
                 }
-
-                ui.separator();
-                let new_count = self.plan.root.count_enabled_new();
-                let reused_count = self.plan.root.count_reused();
-                ui.horizontal(|ui| {
-                    ui.weak(format!(
-                        "{}: {new_count} · {}: {reused_count}",
-                        l.new_quests, l.reused_quests
-                    ));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_apply = !self.loading && (new_count > 0 || reused_count > 0);
-                        if ui
-                            .add_enabled(can_apply, mc_button(l.apply).emerald())
-                            .clicked()
-                        {
-                            apply = true;
-                        }
-                        if ui.add(mc_button(l.cancel)).clicked() {
-                            close = true;
-                        }
-                    });
-                });
             });
 
         if ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -270,6 +286,13 @@ fn render_node(
             }
             if node.cycle {
                 badge(ui, l.cycle, Color32::from_rgb(76, 40, 44), RED);
+            } else if node.basic {
+                badge(
+                    ui,
+                    l.basic,
+                    Color32::from_rgb(48, 56, 66),
+                    Color32::from_rgb(176, 198, 218),
+                );
             } else if node.truncated {
                 badge(
                     ui,

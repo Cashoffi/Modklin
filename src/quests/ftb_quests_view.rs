@@ -1032,12 +1032,13 @@ impl QuestView {
                 self.chain = None;
             }
         }
-        if let Some((ch_key, _)) = self.chain_undo.as_ref()
+        if self.chain.is_none()
+            && let Some((ch_key, _)) = self.chain_undo.as_ref()
             && ch_key == &e.chapter
         {
             let chain_l = t.quest_chain();
             Area::new(Id::new("ftb_quest_chain_undo"))
-                .anchor(Align2::CENTER_BOTTOM, vec2(0., -14.))
+                .anchor(Align2::CENTER_BOTTOM, vec2(0., -52.))
                 .show(ui.ctx(), |ui| {
                     Frame::new()
                         .fill(CARD)
