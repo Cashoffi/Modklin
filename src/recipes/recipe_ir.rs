@@ -126,6 +126,9 @@ pub fn normalize(s: &str) -> String {
     }
 }
 fn ingredient(v: &Value, fluid: bool) -> Ingredient {
+    if !fluid && let Some(key) = crate::recipes::ingredient_wrapper(v) {
+        return ingredient(&v[key], false);
+    }
     if let Some(a) = v.as_array() {
         let mut xs: Vec<_> = a.iter().map(|x| ingredient(x, fluid)).collect();
         xs.sort();

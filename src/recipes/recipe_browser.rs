@@ -5102,6 +5102,65 @@ mod tests {
     }
 
     #[test]
+    fn typed_table_ingredients_keep_transfer_rules() {
+        use serde_json::json;
+        let wrapper =
+            json!({"type":"demo:transfer","base":{"item":"demo:cell","custom":7},"preserve":true});
+        let mut shaped = json!({"type":"demo:assemble","key":{"T":wrapper,"A":{"item":"demo:wire"}},"pattern":[" T ","AAA"],"result":{"id":"demo:upgrade"}});
+        let shapeless = json!({"type":"demo:paint","ingredients":[{"type":"demo:transfer","base":{"tag":"demo:cells"},"preserve":true},{"item":"demo:paint"}],"result":{"id":"demo:colored"}});
+        for (ty, raw) in [
+            ("minecraft:crafting_shaped", &shaped),
+            ("minecraft:crafting_shapeless", &shapeless),
+        ] {
+            let data = Arc::new(bridge_catalog(
+                json!([{"id":"demo:upgrade","source":"recipe_manager","id_origin":"registry","station_type":"minecraft:crafting","recipe_type":raw["type"],"raw_json":raw}]),
+                json!([{"id":"minecraft:crafting","recipe_types":[raw["type"]]}]),
+            ));
+            let mut browser = Browser {
+                data: Some(data.clone()),
+                ..Default::default()
+            };
+            browser.filter(None);
+            assert_eq!(browser.target(None).as_deref(), Some("demo:upgrade"));
+            let c = &data.categories[0];
+            assert_eq!(c.id, ty);
+            let r = &c.recipes[0];
+            let mut before = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
+            let i = before
+                .iter()
+                .position(|s| s.entries == ["demo:cell"] || s.entries == ["#demo:cells"])
+                .unwrap();
+            let tags = Tags::from([(
+                "demo:cells".into(),
+                vec!["demo:cell".into(), "demo:other".into()],
+            )]);
+            if raw["ingredients"].is_array() {
+                before[i].entries = tags["demo:cells"].clone();
+            }
+            let mut after = before.clone();
+            after[i].entries = vec!["demo:new".into()];
+            let patch =
+                crate::recipe_patch::patch_original(raw, &before, &after, None, &tags).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&patch).unwrap();
+            let target = if raw["ingredients"].is_array() {
+                &v["ingredients"][0]
+            } else {
+                let key = v["pattern"][0].as_str().unwrap().trim();
+                assert_eq!(v["key"][key]["base"]["custom"], 7);
+                &v["key"][key]
+            };
+            assert_eq!(target["type"], "demo:transfer");
+            assert_eq!(target["preserve"], true);
+            assert_eq!(target["base"]["item"], "demo:new");
+            assert!(target["base"].get("tag").is_none());
+            assert_eq!(v["type"], raw["type"]);
+            assert_eq!(r.raw_json.as_ref(), Some(raw));
+        }
+        shaped["key"]["T"]["ingredient"] = json!({"item":"demo:other"});
+        assert!(!crate::recipe_patch::custom_shaped(&shaped));
+    }
+
+    #[test]
     fn bridge_special_and_jei_visibility() {
         use serde_json::json;
         let mut rows = vec![];

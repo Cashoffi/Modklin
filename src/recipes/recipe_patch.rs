@@ -387,6 +387,13 @@ impl<'a> RecipePatch<'a> {
         }
     }
 }
+fn table_ingredient(v: &Value) -> bool {
+    if v.get("base").is_some() || v.get("ingredient").is_some() {
+        return crate::recipes::ingredient_wrapper(v).is_some();
+    }
+    v.is_string() || (v["item"].is_string() ^ v["tag"].is_string())
+}
+
 // A custom grid keeps its serializer. Never offer vanilla mode conversion for it.
 pub fn custom_shaped(raw: &Value) -> bool {
     let grid = if raw["pattern"].is_object() && raw.get("key").is_none() {
@@ -417,9 +424,7 @@ pub fn custom_shaped(raw: &Value) -> bool {
                             return true;
                         }
                         used.insert(ch);
-                        keys.get(&ch.to_string()).is_some_and(|v| {
-                            v.is_string() || (v["item"].is_string() ^ v["tag"].is_string())
-                        })
+                        keys.get(&ch.to_string()).is_some_and(table_ingredient)
                     })
             })
         })
@@ -440,9 +445,7 @@ pub fn custom_shapeless(raw: &Value) -> bool {
     {
         return false;
     }
-    ingredients
-        .iter()
-        .all(|v| v.is_string() || (v["item"].is_string() ^ v["tag"].is_string()))
+    ingredients.iter().all(table_ingredient)
 }
 
 pub fn craft_mode(raw: &Value) -> Option<Kind> {
@@ -566,7 +569,9 @@ fn patch_grid(
             old.next()?
         };
         // Outside a normalized grid we can only use row order if the IDs agree.
-        if compact {
+        let wrapper = crate::recipes::ingredient_wrapper(&value);
+        if compact || wrapper.is_some() {
+            let value = wrapper.map_or(&value, |key| &value[key]);
             let tag = value["tag"].as_str().map(|t| format!("#{t}"));
             let id = value
                 .as_str()
@@ -576,6 +581,11 @@ fn patch_grid(
             if !matches_id(a, id, tags) {
                 return None;
             }
+        }
+        // Removing the predicate or changing its cardinality could lose
+        // transfer semantics. Only substitute the resource.
+        if wrapper.is_some() && (b.entries.is_empty() || a.count != b.count) {
+            return None;
         }
         let Some(id) = b.entries.first() else {
             continue;
@@ -589,7 +599,12 @@ fn patch_grid(
             } else if value["type"] == "neoforge:components" && value["items"].is_string() {
                 value["items"] = json!(id);
             } else {
-                let obj = value.as_object_mut()?;
+                let leaf = if let Some(key) = wrapper {
+                    &mut value[key]
+                } else {
+                    &mut value
+                };
+                let obj = leaf.as_object_mut()?;
                 if !a.entries.is_empty() && !obj.contains_key("item") && !obj.contains_key("tag") {
                     return None;
                 }

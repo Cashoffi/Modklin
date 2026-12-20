@@ -191,6 +191,45 @@ fn is_result_key(key: &str) -> bool {
     )
 }
 
+// A typed predicate can wrap one item or tag. Keep the outer object
+// intact and bind only the unambiguous resource inside it.
+pub(crate) fn ingredient_wrapper(v: &Value) -> Option<&'static str> {
+    let obj = v.as_object()?;
+    if !v["type"].is_string()
+        || [
+            "item",
+            "items",
+            "tag",
+            "id",
+            "fluid",
+            "chemical",
+            "ingredients",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+    {
+        return None;
+    }
+    let key = match (obj.contains_key("base"), obj.contains_key("ingredient")) {
+        (true, false) => "base",
+        (false, true) => "ingredient",
+        _ => return None,
+    };
+    let inner = v[key].as_object()?;
+    let field = match (inner.contains_key("item"), inner.contains_key("tag")) {
+        (true, false) => "item",
+        (false, true) => "tag",
+        _ => return None,
+    };
+    if ["id", "items", "ingredient", "base", "fluid", "chemical"]
+        .iter()
+        .any(|k| inner.contains_key(*k))
+    {
+        return None;
+    }
+    inner[field].as_str().filter(|id| valid_id(id)).map(|_| key)
+}
+
 fn extract_machine_slot(
     node: &Value,
     entry_ptr: &str,
@@ -280,8 +319,11 @@ fn extract_machine_slot(
                         format!("{entry_ptr}/item/id"),
                         id.clone(),
                     )
-                } else if let Some(Value::Object(inner)) = map.get("ingredient") {
-                    let inner_ptr = format!("{entry_ptr}/ingredient");
+                } else if let Some(key) = ingredient_wrapper(node)
+                    .or_else(|| map.contains_key("ingredient").then_some("ingredient"))
+                    && let Some(Value::Object(inner)) = map.get(key)
+                {
+                    let inner_ptr = format!("{entry_ptr}/{key}");
                     if let Some(Value::String(tag)) = inner.get("tag") {
                         let display = if tag.starts_with('#') {
                             tag.clone()
