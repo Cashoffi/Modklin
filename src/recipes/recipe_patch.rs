@@ -394,6 +394,19 @@ fn table_ingredient(v: &Value) -> bool {
     v.is_string() || (v["item"].is_string() ^ v["tag"].is_string())
 }
 
+fn table_result(result: &Value) -> bool {
+    if result.get("tag").is_some() {
+        return result["tag"].as_str().is_some_and(crate::recipes::valid_id)
+            && ["id", "item", "fluid", "chemical", "entries", "items"]
+                .iter()
+                .all(|k| result.get(*k).is_none())
+            && result
+                .get("count")
+                .is_none_or(|n| n.as_u64().is_some_and(|v| v > 0));
+    }
+    result.is_string() || result["id"].is_string() || result["item"].is_string()
+}
+
 // A custom grid keeps its serializer. Never offer vanilla mode conversion for it.
 pub fn custom_shaped(raw: &Value) -> bool {
     let grid = if raw["pattern"].is_object() && raw.get("key").is_none() {
@@ -404,8 +417,7 @@ pub fn custom_shaped(raw: &Value) -> bool {
     let (Some(rows), Some(keys)) = (grid["pattern"].as_array(), grid["key"].as_object()) else {
         return false;
     };
-    let result = &raw["result"];
-    if !(result.is_string() || result["id"].is_string() || result["item"].is_string())
+    if !table_result(&raw["result"])
         || !(1..=3).contains(&rows.len())
         || keys.is_empty()
         || raw.get("ingredients").is_some()
@@ -435,8 +447,7 @@ pub fn custom_shapeless(raw: &Value) -> bool {
     let Some(ingredients) = raw["ingredients"].as_array() else {
         return false;
     };
-    let result = &raw["result"];
-    if !(result.is_string() || result["id"].is_string() || result["item"].is_string())
+    if !table_result(&raw["result"])
         || ingredients.is_empty()
         || ingredients.len() > 9
         || raw.get("pattern").is_some()
@@ -2003,6 +2014,10 @@ pub fn patch_original(
                 let id = after.entries.first()?;
                 if ((before.fluid() || before.material() == crate::recipe_dump::Material::Chemical)
                     && id.starts_with('#') != (field.id_key == "tag"))
+                    || (output
+                        && field.id_pointer == "/result/tag"
+                        && (after.entries.len() != 1
+                            || !id.strip_prefix('#').is_some_and(crate::recipes::valid_id)))
                     || (field.id_key == "id" && id.starts_with('#'))
                     || !set_machine_slot_id(&mut json, field, id)
                 {

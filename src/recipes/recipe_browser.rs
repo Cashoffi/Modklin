@@ -3488,6 +3488,17 @@ impl RecipeView {
                 } else {
                     active_json.as_ref().or(r.raw_json.as_ref())
                 };
+                if recipe_dump::is_crafting_category(&c.id)
+                    && let Some(result) = source.map(|raw| &raw["result"])
+                    && let Some(tag) = result["tag"].as_str()
+                    && recipe_dump::members(&d.tags, &format!("#{tag}")).is_none_or(Vec::is_empty)
+                {
+                    let count = result["count"].as_u64().unwrap_or(1);
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("{} · #{tag} × {count}", t.recipe_missing_result_tag),
+                    );
+                }
                 let fields = source
                     .map(|raw| crate::recipe_patch::energy_fields(raw, &b.slots))
                     .unwrap_or_default();
@@ -5099,6 +5110,74 @@ mod tests {
                 assert_eq!(edited[k], raw[k]);
             }
         }
+    }
+
+    #[test]
+    fn table_tag_result_keeps_serializer_and_unresolved_output() {
+        use serde_json::json;
+        let mut raw = json!({"type":"demo:convert","neoforge:conditions":[{"type":"demo:enabled"}],"pattern":["AAA","A A","AAA"],"key":{"A":{"item":"demo:dust"}},"result":{"tag":"c:ingots/test","count":2}});
+        for resolved in [false, true] {
+            let mut slots:Vec<_>=(0..9).filter(|i|*i!=4).map(|i|json!({"kind":"item","role":"input","x":i%3*18,"y":i/3*18,"width":18,"height":18,"entries":["demo:dust"]})).collect();
+            let mut tags = Tags::new();
+            if resolved {
+                slots.push(json!({"kind":"item","role":"output","x":94,"y":18,"width":18,"height":18,"entries":["demo:ingot"],"count":2}));
+                tags.insert("c:ingots/test".into(), vec!["demo:ingot".into()]);
+            }
+            let data = Arc::new(bridge_catalog(
+                json!([{"id":"demo:grid","source":"recipe_manager","id_origin":"registry","station_type":"minecraft:crafting","recipe_type":raw["type"],"raw_json":raw,"slots":slots,"outputs":[]}]),
+                json!([{"id":"minecraft:crafting","recipe_types":[raw["type"]]}]),
+            ));
+            let mut browser = Browser {
+                data: Some(data.clone()),
+                ..Default::default()
+            };
+            browser.filter(None);
+            assert_eq!(browser.target(None).as_deref(), Some("demo:grid"));
+            if !resolved {
+                let mut view = RecipeView::default();
+                view.browser = browser;
+                for lang in [Language::Russian, Language::English] {
+                    let t = lang.text();
+                    let output = Context::default().run(RawInput::default(), |ctx| {
+                        CentralPanel::default()
+                            .show(ctx, |ui| view.dump_card(ui, t, None, &mut Vec::new()));
+                    });
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                        Shape::Text(x) if x.galley.text().contains(t.recipe_missing_result_tag)
+                            && x.galley.text().contains("#c:ingots/test × 2"))));
+                }
+            }
+            let c = &data.categories[0];
+            assert_eq!(c.id, "minecraft:crafting_shaped");
+            let before = recipe_dump::normalize_crafting_slots(&c.id, c.recipes[0].slots.clone());
+            assert_eq!(before.len(), 10);
+            assert!(before[4].entries.is_empty());
+            assert_eq!(
+                before[9].entries,
+                [if resolved {
+                    "demo:ingot"
+                } else {
+                    "#c:ingots/test"
+                }]
+            );
+            assert_eq!(before[9].count, 2);
+            let mut after = before.clone();
+            after[9].count = 5;
+            let patch =
+                crate::recipe_patch::patch_original(&raw, &before, &after, None, &tags).unwrap();
+            let mut expected = raw.clone();
+            expected["result"]["count"] = json!(5);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&patch).unwrap(),
+                expected
+            );
+            after[9].entries = vec!["demo:other".into()];
+            assert!(
+                crate::recipe_patch::patch_original(&raw, &before, &after, None, &tags).is_none()
+            );
+        }
+        raw["result"]["id"] = json!("demo:ambiguous");
+        assert!(!crate::recipe_patch::custom_shaped(&raw));
     }
 
     #[test]

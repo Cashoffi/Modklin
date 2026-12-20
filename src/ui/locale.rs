@@ -2593,6 +2593,7 @@ pub struct Text {
     pub recipe_dump_error: &'static str,
     pub recipe_static: &'static str,
     pub recipe_edit_exact: &'static str,
+    pub recipe_missing_result_tag: &'static str,
     pub recipe_source_type: &'static str,
     pub recipe_source_effect: &'static str,
     pub pentacle_editor: [&'static str; 6],
@@ -3136,6 +3137,7 @@ const ENGLISH: Text = Text {
     recipe_dump_error: "Could not load the recipe dump",
     recipe_static: "Static parser",
     recipe_edit_exact: "Edit recipe",
+    recipe_missing_result_tag: "No items in the dump for this output tag",
     recipe_source_type: "Source recipe type ·",
     recipe_source_effect: "Editing or deleting affects the original recipe in every category.",
     pentacle_editor: [
@@ -4018,6 +4020,7 @@ const RUSSIAN: Text = Text {
     recipe_dump_error: "Не удалось загрузить дамп рецептов",
     recipe_static: "Статический парсер",
     recipe_edit_exact: "Редактировать рецепт",
+    recipe_missing_result_tag: "В дампе нет предметов для тега результата",
     recipe_source_type: "Тип исходного рецепта ·",
     recipe_source_effect: "Правка или удаление затронет исходный рецепт во всех категориях.",
     pentacle_editor: [

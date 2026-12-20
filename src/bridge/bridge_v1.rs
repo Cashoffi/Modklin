@@ -2027,6 +2027,21 @@ impl Snapshot {
                     if row["category_id"].is_string() {
                         merge_tank_alternatives(&mut slots);
                     }
+                    // The registry can have a tag result even when no stack resolves.
+                    // Keep the symbolic output without guessing a concrete item.
+                    if table
+                        && row["source"] == "recipe_manager"
+                        && matches!(
+                            ir.recipe_type.as_str(),
+                            "minecraft:crafting_shaped" | "minecraft:crafting_shapeless"
+                        )
+                        && ir.raw_json["result"]["tag"].is_string()
+                        && ir.outputs.len() == 1
+                        && !slots.iter().any(|s| s.output())
+                        && let Some(result) = r.slots.iter().find(|s| s.output())
+                    {
+                        slots.push(result.clone());
+                    }
                     // Some registry projections include inputs and fluid tanks
                     // but leave item results only in outputs and raw_json.
                     if row["source"] == "recipe_manager"
