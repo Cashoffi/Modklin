@@ -2737,6 +2737,18 @@ impl RecipeView {
                                 visible,
                             );
                         }
+                        // A missing JEI image still gets a compact machine panel.
+                        // Keep the original coordinates for editing and hit testing.
+                        let generic_machine=bg.is_none()&&sprites.is_none()&&!occult&&!apparatus&&b.grid.is_none()
+                            && !c.id.starts_with("minecraft:") && b.slots.iter().any(Slot::output)
+                            && b.slots.iter().any(|s|s.role=="input")
+                            && b.slots.iter().all(|s|s.width==18&&s.height==18);
+                        if generic_machine{
+                            let bounds=b.slots.iter().zip(&positions).fold(Rect::NOTHING,|bounds,(s,&xy)|bounds.union(rect_for(s,xy)));
+                            let panel=bounds.expand(5.*scale).intersect(area.expand(6.));
+                            ui.painter().rect_filled(panel,0.,Color32::from_gray(198));
+                            draw_jei_bevel(ui.painter(),panel,Color32::WHITE,Color32::from_gray(85));
+                        }
                         if !apparatus
                             && !occult
                             && sprites.is_none()
@@ -3002,8 +3014,7 @@ impl RecipeView {
                             } else if atlas.is_none()
                                 && (needs_frame(s) || (dynamic && !unchanged_slot(s, positions[i])))
                             {
-                                if let Some(surface) = bg.as_ref().and_then(|image| image.surface)
-                                    && is_light_surface(surface)
+                                if generic_machine || bg.as_ref().and_then(|image|image.surface).is_some_and(is_light_surface)
                                 {
                                     draw_light_jei_slot(ui, rect, resp.hovered())
                                 } else {

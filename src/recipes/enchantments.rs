@@ -209,7 +209,55 @@ pub fn ars(raw: &Value, output: bool) -> Option<(String, u64)> {
     ))
 }
 
+// A stack ID identifies the container. Amounts belong to its components.
+// Keep the original integers: not every energy component is measured in FE.
+fn storage_lines(t: &Text, components: &Value) -> Vec<String> {
+    let mut lines = vec![];
+    for (key, value) in components.as_object().into_iter().flatten().take(64) {
+        let path = key.rsplit(':').next().unwrap_or(key);
+        if path == "container_tier"
+            && let Some(n) = value.as_u64()
+        {
+            lines.push(format!("{} · {n}", t.recipe_parameters[0]));
+        }
+        for n in value["energy_containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(8)
+            .filter_map(Value::as_u64)
+        {
+            lines.push(format!("{} · {n}", t.energy_editor[0]));
+        }
+        for (field, kind) in [("fluid_tanks", 1), ("chemical_tanks", 2)] {
+            let single = std::slice::from_ref(value);
+            let tanks = if let Some(a) = value[field].as_array() {
+                a.as_slice()
+            } else if kind == 1 && (path.contains("fluid") || path.ends_with("tank")) {
+                single
+            } else {
+                continue;
+            };
+            for tank in tanks.iter().take(8) {
+                if let (Some(id), Some(n)) = (tank["id"].as_str(), tank["amount"].as_u64())
+                    && id.len() <= 160
+                {
+                    lines.push(format!("{} · {id} · {n} mB", t.resource_tabs[kind]));
+                }
+            }
+        }
+        if lines.len() >= 8 {
+            break;
+        }
+    }
+    lines.truncate(8);
+    lines
+}
+
 fn details(ui: &mut Ui, t: &Text, c: &Value) {
+    for line in storage_lines(t, c) {
+        ui.label(line);
+    }
     let text = |line: &Value| -> Option<String> {
         if let Some(s) = line.as_str() {
             if let Ok(parsed) = serde_json::from_str::<Value>(s) {
@@ -653,6 +701,27 @@ mod tests {
                 });
             });
             assert!(edit.is_none());
+        }
+    }
+}
+
+#[test]
+fn storage_components_ru_en() {
+    let c = json!({"demo:energy":{"energy_containers":[0,9223372036854775807u64]},"demo:gas":{"chemical_tanks":[{"id":"demo:air","amount":64000}]},"demo:fluid_content":{"id":"demo:liquid","amount":1500},"demo:container_tier":2});
+    for lang in [
+        crate::locale::Language::Russian,
+        crate::locale::Language::English,
+    ] {
+        let lines = storage_lines(lang.text(), &c).join(" ");
+        for text in [
+            "9223372036854775807",
+            "demo:air",
+            "64000 mB",
+            "demo:liquid",
+            "1500 mB",
+            lang.text().recipe_parameters[0],
+        ] {
+            assert!(lines.contains(text));
         }
     }
 }
