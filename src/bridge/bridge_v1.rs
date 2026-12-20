@@ -241,6 +241,7 @@ where
 
 #[derive(Default)]
 struct RecipeBatch {
+    component_candidates: std::collections::BTreeSet<String>,
     categories: BTreeMap<String, recipe_dump::Category>,
     enchantments: BTreeMap<String, Value>,
     notes: Vec<String>,
@@ -258,6 +259,7 @@ impl RecipeBatch {
         for (id, value) in other.enchantments {
             self.enchantments.entry(id).or_insert(value);
         }
+        self.component_candidates.extend(other.component_candidates);
         self.notes.extend(other.notes);
     }
 }
@@ -681,6 +683,224 @@ struct Layout {
     #[serde(default)]
     slots: Vec<recipe_dump::Slot>,
 }
+// A category frame may contain peripheral slots and holes. Infer a grid
+// only when all four corners identify exactly one contiguous rectangle.
+fn nested_grid_frame(layout: &Layout, rows: &[Value]) -> Option<Layout> {
+    let w = rows.first()?.as_str()?.chars().count();
+    let h = rows.len();
+    if !(2..=16).contains(&w)
+        || !(2..=16).contains(&h)
+        || rows
+            .iter()
+            .any(|r| r.as_str().is_none_or(|s| s.chars().count() != w))
+    {
+        return None;
+    }
+    let cells: std::collections::BTreeSet<_> = layout
+        .slots
+        .iter()
+        .filter(|s| {
+            s.role == "input"
+                && s.kind == "item"
+                && s.width > 0
+                && s.height > 0
+                && s.width <= layout.width
+                && s.height <= layout.height
+                && s.x >= 0
+                && s.y >= 0
+                && s.x <= layout.width as i32
+                && s.y <= layout.height as i32
+        })
+        .map(|s| (s.x, s.y, s.width as i32, s.height as i32))
+        .collect();
+    let mut origins = cells.iter().copied().filter(|&(x, y, dx, dy)| {
+        let right = x + (w as i32 - 1) * dx;
+        let bottom = y + (h as i32 - 1) * dy;
+        right + dx <= layout.width as i32
+            && bottom + dy <= layout.height as i32
+            && [(right, y), (x, bottom), (right, bottom)]
+                .iter()
+                .all(|&(a, b)| cells.contains(&(a, b, dx, dy)))
+    });
+    let (x, y, dx, dy) = origins.next()?;
+    if origins.next().is_some() {
+        return None;
+    }
+    let mut slots: Vec<_> = layout
+        .slots
+        .iter()
+        .filter(|s| s.output())
+        .cloned()
+        .collect();
+    for row in 0..h as i32 {
+        for col in 0..w as i32 {
+            slots.push(recipe_dump::Slot {
+                x: x + col * dx,
+                y: y + row * dy,
+                width: dx as u32,
+                height: dy as u32,
+                kind: "item".into(),
+                role: "input".into(),
+                entries: vec![],
+                count: 1,
+                chance: 1.,
+                extra: Default::default(),
+            });
+        }
+    }
+    Some(Layout {
+        width: layout.width,
+        height: layout.height,
+        background_png: None,
+        slots,
+    })
+}
+
+// Join serializer parameters to a unique viewer result after parallel batches merge.
+// Never infer a registry identity from a viewer card.
+fn match_component_layouts(
+    categories: &mut BTreeMap<String, recipe_dump::Category>,
+    candidates: &std::collections::BTreeSet<String>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let mut requests = BTreeMap::new();
+    for (ty, c) in categories.iter() {
+        if c.background_png.is_some() {
+            continue;
+        }
+        for (index, r) in c.recipes.iter().enumerate() {
+            if r.source != Source::RecipeManager
+                || r.layout_match.is_some()
+                || !candidates.contains(&r.id)
+                || r.slots.len() != 1
+                || r.slots[0].role != "input"
+            {
+                continue;
+            }
+            let Some(raw) = r.raw_json.as_ref() else {
+                continue;
+            };
+            let (Some(spell), Some(item), Some(count), Some((ns, _))) = (
+                raw["enchantment"].as_str(),
+                raw["input"]["item"].as_str(),
+                raw["input"]["count"].as_u64(),
+                ty.split_once(':'),
+            ) else {
+                continue;
+            };
+            let level = raw.get("level").map_or(Some(1), Value::as_u64);
+            if let Some(level) = level {
+                requests
+                    .entry((
+                        ns.to_owned(),
+                        spell.to_owned(),
+                        level,
+                        item.to_owned(),
+                        count,
+                    ))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some((ty.clone(), index)));
+            }
+        }
+    }
+    if requests.is_empty() {
+        return;
+    }
+    let namespaces: std::collections::BTreeSet<_> = requests.keys().map(|k| k.0.as_str()).collect();
+    let mut matches = BTreeMap::new();
+    for (ty, c) in categories.iter() {
+        let Some((ns, _)) = ty.split_once(':') else {
+            continue;
+        };
+        if !namespaces.contains(ns) || c.background_png.is_none() {
+            continue;
+        }
+        for (index, card) in c.recipes.iter().enumerate() {
+            if card.grid_fallback || !card.id.starts_with("modklin_bridge:jei/") {
+                continue;
+            }
+            let mut outputs = card.slots.iter().filter(|s| s.output());
+            let Some(out) = outputs.next() else { continue };
+            if outputs.next().is_some() {
+                continue;
+            }
+            let Some(variants) = out.extra.get("variants").and_then(Value::as_array) else {
+                continue;
+            };
+            let [stack] = variants.as_slice() else {
+                continue;
+            };
+            let levels = crate::enchantments::levels(&stack["components"]);
+            let [(spell, level)] = levels.as_slice() else {
+                continue;
+            };
+            for mat in card
+                .slots
+                .iter()
+                .filter(|s| s.role == "input" && s.kind == "item")
+            {
+                let [item] = mat.entries.as_slice() else {
+                    continue;
+                };
+                if let Some(Some(target)) =
+                    requests.get(&(ns.into(), spell.clone(), *level, item.clone(), mat.count))
+                {
+                    matches
+                        .entry(target.clone())
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some((ty.clone(), index)));
+                }
+            }
+        }
+    }
+    let mut stations = BTreeMap::new();
+    for ((ty, _), (station, _)) in matches.iter().filter_map(|(k, v)| Some((k, v.as_ref()?))) {
+        stations
+            .entry(ty.clone())
+            .and_modify(|v| {
+                if *v != Some(station) {
+                    *v = None
+                }
+            })
+            .or_insert(Some(station));
+    }
+    for ((ty, i), candidate) in &matches {
+        let Some((station, j)) = candidate else {
+            continue;
+        };
+        if stations[ty].is_none() {
+            continue;
+        }
+        let mut rm = categories.remove(ty).unwrap();
+        let jei = &categories[station];
+        let card = &jei.recipes[*j];
+        if rm.background_png.is_none() {
+            for other in &mut rm.recipes {
+                other.grid_fallback = true;
+            }
+        }
+        let r = &mut rm.recipes[*i];
+        r.slots = card.slots.clone();
+        r.width = card.width;
+        r.height = card.height;
+        r.grid_fallback = false;
+        r.layout_match = Some("component".into());
+        r.station_type = Some(station.clone());
+        if rm.background_png.is_none() {
+            rm.background_png = jei.background_png.clone();
+            rm.width = jei.width;
+            rm.height = jei.height;
+            rm.frame_slots = jei.frame_slots.clone();
+            rm.workstations = jei.workstations.clone();
+            rm.icon_item = jei.icon_item.clone();
+            rm.title = jei.title.clone();
+        }
+        categories.insert(ty.clone(), rm);
+    }
+}
+
 impl Layout {
     // Some stations omit tanks from the JEI slot list. Only fill the
     // missing rectangles for known background dimensions.
@@ -1233,6 +1453,7 @@ impl Snapshot {
         let manifest = &self.manifest;
         let process_row = |batch: &mut RecipeBatch, mut row: Value| -> Result<(), String> {
             let RecipeBatch {
+                component_candidates,
                 categories,
                 enchantments,
                 notes,
@@ -1302,7 +1523,7 @@ impl Snapshot {
                 ir.recipe_type = "minecraft:crafting_special".into();
             }
             let explicit_empty = row["slots"].as_array().is_some_and(Vec::is_empty);
-            let viewer_slots = row.as_object_mut().and_then(|obj| obj.remove("slots"));
+            let mut viewer_slots = row.as_object_mut().and_then(|obj| obj.remove("slots"));
             let outputs = row["outputs"].as_array();
             if ir.outputs.is_empty() && outputs.is_some() {
                 ir.outputs = crate::recipe_ir::UniversalRecipe::parse(
@@ -1310,6 +1531,48 @@ impl Snapshot {
                     json!({"outputs":row["outputs"]}),
                 )
                 .outputs;
+            }
+            let mut nested = None;
+            if row["source"] == "recipe_manager"
+                && ir.inputs.is_empty()
+                && let Some(grid) = ir.raw_json.as_object().and_then(|obj| {
+                    let mut grids = obj
+                        .values()
+                        .filter(|v| v["key"].is_object() && v["pattern"].is_array());
+                    let first = grids.next()?;
+                    grids.next().is_none().then_some(first)
+                })
+                && let Some(rows) = grid["pattern"].as_array()
+                && rows.len() <= 16
+                && rows
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| s.chars().count() <= 16))
+                && viewer_slots
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .is_none_or(|slots| {
+                        slots.iter().all(|s| {
+                            s["role"] == "output"
+                                || s["entries"]
+                                    .as_array()
+                                    .is_some_and(|a| a.iter().all(|v| v == "" || v == "#"))
+                        })
+                    })
+            {
+                let parsed = crate::recipe_ir::UniversalRecipe::parse(
+                    String::new(),
+                    json!({"key":grid["key"],"pattern":rows}),
+                );
+                if !parsed.inputs.is_empty()
+                    && parsed.inputs.iter().all(|i| {
+                        i.grid_pos.is_some()
+                            && !matches!(i.value, crate::recipe_ir::Ingredient::Unknown(_))
+                    })
+                {
+                    ir.inputs = parsed.inputs;
+                    viewer_slots = None;
+                    nested = Some(rows);
+                }
             }
             recipe_dump::static_recipe(categories, &ir);
             let category = categories.get_mut(&ir.recipe_type).unwrap();
@@ -1530,7 +1793,15 @@ impl Snapshot {
                     }
                 }
             }
-            if let Some((_, layout)) = layout
+            if let Some(rows) = nested {
+                r.grid_fallback = true;
+                if let Some((_, frame)) = layout
+                    && frame.background_png.is_some()
+                    && let Some(grid) = nested_grid_frame(frame, rows)
+                {
+                    grid.apply_grid(r, &ir.inputs);
+                }
+            } else if let Some((_, layout)) = layout
                 && layout.background_png.is_some()
                 && (positioned || !r.grid_fallback)
             {
@@ -1661,6 +1932,12 @@ impl Snapshot {
                 Source::Unknown
             };
             if keep_raw {
+                if ir.raw_json["enchantment"].is_string()
+                    && ir.raw_json["input"]["item"].is_string()
+                    && r.slots.len() == 1
+                {
+                    component_candidates.insert(r.id.clone());
+                }
                 r.raw_json = Some(ir.raw_json).into();
                 r.raw_json.pack();
             }
@@ -1688,10 +1965,12 @@ impl Snapshot {
             }
         }
         let RecipeBatch {
+            component_candidates,
             mut categories,
             enchantments,
             notes,
         } = batch;
+        match_component_layouts(&mut categories, &component_candidates);
         // A station item with the exact same ID is stronger evidence than a recipe output.
         for item in self.rows("names") {
             if item["kind"] == "item"
@@ -2356,4 +2635,91 @@ fn fallback_fluid_output_aligns_to_tank_layout_and_keeps_layout_match() {
     assert_eq!(legacy.layout_match, None);
     assert_eq!(legacy.station_type, None);
     assert!(legacy.slots.is_empty());
+}
+
+#[test]
+fn nested_grid_uses_unique_frame_and_preserves_spaces() {
+    let mut frame = json!({"id":"example:press","recipe_types":["example:press"],"width":160,"height":120,"background_png":"press.png","slots":[]});
+    for (x, y, role) in [
+        (7, 9, "input"),
+        (47, 9, "input"),
+        (7, 49, "input"),
+        (47, 49, "input"),
+        (110, 80, "input"),
+        (100, 30, "output"),
+    ] {
+        frame["slots"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"x":x,"y":y,"width":20,"height":20,"role":role,"kind":"item"}));
+    }
+    let raw = json!({"type":"example:press","grid":{"pattern":["AA ","   ","  B"],"key":{"A":{"ingredient":{"item":"example:ore"}},"B":{"tag":"example:metals"}}},"outputs":[{"id":"example:plate","count":2}]});
+    let recipes = json!([{"id":"example:plate","source":"recipe_manager","recipe_type":"example:press","raw_json":raw,"slots":[]}]);
+    let dump = Snapshot {
+        manifest: json!({"mods":[]}),
+        sections: [("recipes", recipes), ("categories", json!([frame]))].into(),
+    }
+    .dump(Path::new("."))
+    .unwrap();
+    let r = &dump.categories[0].recipes[0];
+    assert_eq!(r.raw_json.as_ref().unwrap(), &raw);
+    assert_eq!(
+        r.slots
+            .iter()
+            .map(|s| (s.x, s.y, s.entries[0].as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (7, 9, "example:ore"),
+            (27, 9, "example:ore"),
+            (47, 49, "#example:metals"),
+            (100, 30, "example:plate")
+        ]
+    );
+    assert_eq!(r.slots[3].count, 2);
+    let mut layout: Layout = serde_json::from_value(frame).unwrap();
+    layout.slots.extend(
+        layout.slots[..4]
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s.x += 70;
+                s
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert!(nested_grid_frame(&layout, raw["grid"]["pattern"].as_array().unwrap()).is_none());
+}
+
+#[test]
+fn component_match_requires_unique_level_material_and_namespace() {
+    let raw = json!({"type":"sample:infuse","input":{"item":"sample:dust","count":12},"enchantment":"example:spell"});
+    let registry = json!({"id":"sample:spell","source":"recipe_manager","recipe_type":"sample:infuse","raw_json":raw,"slots":[{"kind":"item","role":"input","entries":["sample:dust"],"count":12}]});
+    let card = |id: &str, level: u64, count: u64| json!({"id":format!("modklin_bridge:jei/{id}"),"source":"jei","recipe_type":"sample:desk","category_id":"sample:desk","slots":[{"x":5,"y":5,"role":"input","kind":"item","entries":["sample:dust"],"count":count},{"x":50,"y":5,"role":"output","kind":"item","entries":["sample:scroll"]}],"outputs":[{"id":"sample:scroll","variants":[{"id":"sample:scroll","components":{"minecraft:stored_enchantments":{"levels":{"example:spell":level}}}}]}]});
+    for duplicate in [false, true] {
+        let recipes = json!([
+            card("other", 2, 12),
+            registry,
+            card("base", 1, 12),
+            card("extra", 1, if duplicate { 12 } else { 13 })
+        ]);
+        let categories = json!([{"id":"sample:desk","recipe_types":["sample:desk"],"background_png":"desk.png","width":85,"height":35,"slots":[]}]);
+        let dump = Snapshot {
+            manifest: json!({"mods":[]}),
+            sections: [("recipes", recipes), ("categories", categories)].into(),
+        }
+        .dump(Path::new("."))
+        .unwrap();
+        let r = dump
+            .categories
+            .iter()
+            .flat_map(|c| &c.recipes)
+            .find(|r| r.id == "sample:spell")
+            .unwrap();
+        assert_eq!(r.raw_json.as_ref().unwrap(), &raw);
+        assert_eq!(
+            r.layout_match.as_deref(),
+            (!duplicate).then_some("component")
+        );
+        assert_eq!(r.slots.len(), if duplicate { 1 } else { 2 });
+    }
 }
