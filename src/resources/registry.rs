@@ -84,6 +84,17 @@ struct Builder {
 
 const PENTACLE_DIR: &str = "data/occultism/modonomicon/multiblocks/";
 
+fn multiblock_id(path: &str) -> Option<String> {
+    if path.len() > 256 {
+        return None;
+    }
+    let (namespace, tail) = path.strip_prefix("data/")?.split_once('/')?;
+    let name = tail
+        .strip_prefix("modonomicon/multiblocks/")?
+        .strip_suffix(".json")?;
+    (valid_component(namespace) && valid_path(name)).then(|| format!("{namespace}:{name}"))
+}
+
 fn pentacle(bytes: &[u8]) -> Option<serde_json::Value> {
     let data = serde_json::from_slice(bytes).ok()?;
     pentacle_grid(&data)?;
@@ -207,10 +218,13 @@ impl Builder {
         let modern: HashSet<_> = archive.file_names().filter_map(modern_namespace).collect();
         let mut namespaces = HashSet::new();
         for resource in archive.file_names() {
-            if self.report.limited && self.ids.len() >= MAX_IDS {
-                break;
+            // The ID budget must not hide later archives' asset namespaces,
+            // translations or multiblock definitions.
+            if self.ids.len() < MAX_IDS {
+                self.add(resource, &source, &modern);
+            } else {
+                self.report.limited = true;
             }
-            self.add(resource, &source, &modern);
             if let Some((namespace, _)) = resource
                 .strip_prefix("assets/")
                 .and_then(|path| path.split_once('/'))
@@ -220,38 +234,18 @@ impl Builder {
                 namespaces.insert(namespace.to_owned());
             }
         }
-        // The illustration uses just the visible layer, not the foundation.
-        if namespaces.contains("occultism") {
-            let paths: Vec<_> = archive
-                .file_names()
-                .filter(|p| {
-                    p.starts_with("data/occultism/modonomicon/multiblocks/")
-                        && p.ends_with(".json")
-                        && p.len() < 256
-                })
-                .take(64)
-                .map(str::to_owned)
-                .collect();
-            for path in paths {
-                if self.report.pentacles.get_mut().unwrap().len() >= 64 {
-                    break;
-                }
-                let Some(id) = path
-                    .rsplit('/')
-                    .next()
-                    .and_then(|s| s.strip_suffix(".json"))
-                else {
-                    continue;
-                };
-                if let Ok(Some(bytes)) = crate::jar::read_entry(&mut archive, &path, 32768)
-                    && let Some(pattern) = pentacle(&bytes)
-                {
-                    self.report
-                        .pentacles
-                        .get_mut()
-                        .unwrap()
-                        .insert(format!("occultism:{id}"), pattern);
-                }
+        // A data-only pack can define layouts for any namespace.
+        let remaining = 64usize.saturating_sub(self.report.pentacles.get_mut().unwrap().len());
+        let paths: Vec<_> = archive
+            .file_names()
+            .filter_map(|path| Some((multiblock_id(path)?, path.to_owned())))
+            .take(remaining)
+            .collect();
+        for (id, path) in paths {
+            if let Ok(Some(bytes)) = crate::jar::read_entry(&mut archive, &path, 32768)
+                && let Some(pattern) = pentacle(&bytes)
+            {
+                self.report.pentacles.get_mut().unwrap().insert(id, pattern);
             }
         }
         let assets = Arc::make_mut(&mut self.report.asset_sources);
@@ -358,10 +352,7 @@ impl Builder {
             .collect();
         for resource in &files {
             self.add(resource, &Arc::from(format!("kubejs/{resource}")), &modern);
-            if let Some(name) = resource
-                .strip_prefix(PENTACLE_DIR)
-                .and_then(|s| s.strip_suffix(".json"))
-                && valid_component(name)
+            if let Some(id) = multiblock_id(resource)
                 && self.report.pentacles.get_mut().unwrap().len() < 128
                 && let Ok(file) = File::open(kubejs.join(resource))
             {
@@ -371,11 +362,7 @@ impl Builder {
                     && bytes.len() <= 32768
                     && let Some(data) = pentacle(&bytes)
                 {
-                    self.report
-                        .pentacles
-                        .get_mut()
-                        .unwrap()
-                        .insert(format!("occultism:{name}"), data);
+                    self.report.pentacles.get_mut().unwrap().insert(id, data);
                 }
             }
             for language in ["en_us", "ru_ru"] {
@@ -725,10 +712,6 @@ pub fn build(
         builder.languages.prism_russian(prism, version);
     }
     for path in mods {
-        if builder.ids.len() >= MAX_IDS {
-            builder.report.limited = true;
-            break;
-        }
         match open_mod(game, path) {
             Ok(archive) => builder.archive(archive, Arc::from(path.as_str())),
             Err(_) => builder.report.unreadable.push(path.clone()),
@@ -960,4 +943,26 @@ fn jei_order_with_legacy_tail() {
             .collect::<Vec<_>>(),
         ["z:first", "a:second", "minecraft:stone", "a:later"]
     );
+}
+
+#[test]
+fn data_only_multiblocks_keep_namespace_and_path() -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    std::fs::create_dir(root.join("mods"))?;
+    let mut zip = zip::ZipWriter::new(File::create(root.join("mods/example.jar"))?);
+    let path = "data/example/modonomicon/multiblocks/ritual/alpha.json";
+    zip.start_file(path, zip::write::SimpleFileOptions::default())?;
+    zip.write_all(br#"{"type":"modonomicon:dense","pattern":[["A"]],"mapping":{"A":{"display":"demo:chalk"}}}"#)?;
+    zip.finish()?;
+    let r = build(root, None, None, &["mods/example.jar".into()]);
+    assert!(
+        r.pentacles
+            .read()
+            .unwrap()
+            .contains_key("example:ritual/alpha")
+    );
+    assert!(multiblock_id("data/demo/modonomicon/multiblocks/../bad.json").is_none());
+    Ok(())
 }
