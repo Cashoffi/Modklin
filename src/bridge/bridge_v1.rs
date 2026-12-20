@@ -1084,9 +1084,10 @@ fn restore_missing_input(
     parsed: &[recipe_dump::Slot],
     slots: &mut Vec<recipe_dump::Slot>,
 ) -> bool {
-    let ingredient = &raw["ingredient"];
+    let ingredient = raw.get("ingredient").unwrap_or(&raw["input"]);
     let Some(id) = ingredient["item"]
         .as_str()
+        .or_else(|| ingredient["items"].as_str())
         .map(str::to_owned)
         .or_else(|| ingredient["tag"].as_str().map(|tag| format!("#{tag}")))
     else {
@@ -1121,6 +1122,243 @@ fn restore_missing_input(
         slots.push(second);
     }
     true
+}
+
+// Some adapters append registry fallback inputs after the positioned JEI
+// slots. A concrete ID may already be one alternative of an expanded tag.
+fn trim_duplicate_inputs(slots: &mut Vec<recipe_dump::Slot>, frame: &Layout, expected: usize) {
+    let inside = |s: &recipe_dump::Slot| {
+        s.x >= 0
+            && s.y >= 0
+            && s.x.saturating_add_unsigned(s.width) <= frame.width as i32
+            && s.y.saturating_add_unsigned(s.height) <= frame.height as i32
+    };
+    let placed: Vec<_> = slots
+        .iter()
+        .filter(|s| s.role == "input" && inside(s))
+        .collect();
+    if expected == 0 || placed.len() != expected {
+        return;
+    }
+    let duplicate = |s: &recipe_dump::Slot| {
+        s.role == "input"
+            && s.kind == "item"
+            && !inside(s)
+            && s.entries.len() == 1
+            && placed.iter().any(|v| {
+                v.kind == s.kind && v.count == s.count && v.entries.contains(&s.entries[0])
+            })
+    };
+    if slots.iter().all(|s| inside(s) || duplicate(s)) {
+        slots.retain(inside);
+    }
+}
+
+fn agrees_with_card(raw: &Value, card: &recipe_dump::Recipe, tags: &recipe_dump::Tags) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    let mut matched = std::collections::BTreeSet::new();
+    for (key, v) in obj {
+        if !v.is_object() || key.contains("fluid") || key.starts_with("output") || key == "result" {
+            continue;
+        }
+        let id = v["item"]
+            .as_str()
+            .or_else(|| v["items"].as_str())
+            .or_else(|| v["id"].as_str());
+        let tag = v["tag"].as_str();
+        if id.is_none() && tag.is_none() {
+            continue;
+        }
+        let mut hits = card.slots.iter().enumerate().filter(|(_, slot)| {
+            slot.role == "input"
+                && slot.kind == "item"
+                && slot.count == v["count"].as_u64().unwrap_or(1)
+                && (id.is_some_and(|id| slot.entries.iter().any(|e| e == id))
+                    || tag.is_some_and(|t| {
+                        let tag = format!("#{}", t.trim_start_matches('#'));
+                        slot.entries == [tag.as_str()]
+                            || recipe_dump::members(tags, &tag).is_some_and(|members| {
+                                !slot.entries.is_empty()
+                                    && slot.entries.iter().all(|e| members.contains(e))
+                            })
+                    }))
+        });
+        let Some((index, _)) = hits.next() else {
+            return false;
+        };
+        if hits.next().is_some() || !matched.insert(index) {
+            return false;
+        }
+    }
+    !matched.is_empty()
+}
+
+// A viewer integration may use a different namespace, or split one serializer
+// into several stations by a type parameter. Join only one-to-one matches.
+fn join_station_cards(
+    categories: &mut BTreeMap<String, recipe_dump::Category>,
+    tags: &recipe_dump::Tags,
+) {
+    let viewers: Vec<_> = categories
+        .iter()
+        .filter(|(_, c)| {
+            c.background_png.is_some()
+                && c.recipes
+                    .iter()
+                    .any(|r| r.id.starts_with("modklin_bridge:jei/"))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut claims = BTreeMap::new();
+    for (ty, source) in categories
+        .iter()
+        .filter(|(_, c)| c.background_png.is_none())
+    {
+        let Some((namespace, path)) = ty.split_once(':') else {
+            continue;
+        };
+        let mut index = BTreeMap::new();
+        for station in &viewers {
+            let Some((viewer_ns, name)) = station.split_once(':') else {
+                continue;
+            };
+            let Some(prefix) = name.strip_suffix(path) else {
+                continue;
+            };
+            if prefix.is_empty()
+                && !viewer_ns.starts_with(namespace)
+                && !namespace.starts_with(viewer_ns)
+            {
+                continue;
+            }
+            for (j, card) in categories[station].recipes.iter().enumerate() {
+                if card.grid_fallback || !card.id.starts_with("modklin_bridge:jei/") {
+                    continue;
+                }
+                let mut outputs = card.slots.iter().filter(|s| s.output());
+                let Some(out) = outputs.next() else { continue };
+                if outputs.next().is_some() || out.entries.len() != 1 || out.kind != "item" {
+                    continue;
+                }
+                index
+                    .entry((&out.entries[0], out.count))
+                    .or_insert_with(Vec::new)
+                    .push((station, j, prefix, card));
+            }
+        }
+        if index.is_empty() {
+            continue;
+        }
+        for (i, r) in source.recipes.iter().enumerate() {
+            if r.source != Source::RecipeManager || r.layout_match.is_some() {
+                continue;
+            }
+            let mut outputs = r.slots.iter().filter(|s| s.output());
+            let Some(out) = outputs.next() else { continue };
+            if outputs.next().is_some() || out.entries.len() != 1 || out.kind != "item" {
+                continue;
+            }
+            let Some(candidates) = index.get(&(&out.entries[0], out.count)) else {
+                continue;
+            };
+            let Some(raw) = r.raw_json.as_ref() else {
+                continue;
+            };
+            let mut hits = candidates.iter().filter(|(_, _, prefix, card)| {
+                if !r
+                    .slots
+                    .iter()
+                    .filter(|s| s.role == "input" && s.kind == "item")
+                    .all(|s| {
+                        card.slots.iter().any(|v| {
+                            v.role == "input"
+                                && v.kind == s.kind
+                                && v.count == s.count
+                                && s.entries.iter().any(|id| {
+                                    v.entries.contains(id)
+                                        || recipe_dump::members(tags, id).is_some_and(|members| {
+                                            v.entries.iter().any(|e| members.contains(e))
+                                        })
+                                })
+                        })
+                    })
+                {
+                    return false;
+                }
+
+                (prefix.is_empty()
+                    || raw.as_object().is_some_and(|o| {
+                        o.iter().any(|(k, v)| {
+                            k != "type"
+                                && k.to_ascii_lowercase().ends_with("type")
+                                && v.as_str() == Some(*prefix)
+                        })
+                    }))
+                    && agrees_with_card(raw, card, tags)
+            });
+            if let Some((station, j, _, _)) = hits.next()
+                && hits.next().is_none()
+            {
+                claims
+                    .entry(((*station).clone(), *j))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some((ty.clone(), i)));
+            }
+        }
+    }
+    // Remove from the end so earlier source indices remain valid.
+    let mut transfers: Vec<_> = claims
+        .into_iter()
+        .filter_map(|(target, source)| Some((source?, target)))
+        .collect();
+    transfers.sort_unstable();
+    for ((ty, i), (station, j)) in transfers.into_iter().rev() {
+        let source = categories.get_mut(&ty).unwrap();
+        let mut registry = source.recipes.swap_remove(i);
+        if source.recipes.is_empty() {
+            categories.remove(&ty);
+        }
+        let card = &mut categories.get_mut(&station).unwrap().recipes[j];
+        let mut slots = std::mem::take(&mut card.slots);
+        if let Some(original) = registry.slots.iter().find(|s| s.output())
+            && let Some(output) = slots.iter_mut().find(|s| s.output())
+        {
+            output.chance = original.chance;
+            if let Some(variants) = original.extra.get("variants") {
+                output.extra.insert("variants".into(), variants.clone());
+            }
+        }
+        let mut extra_x = 0;
+        // Keep unrepresented tank amounts in a separate row below the JEI canvas.
+        for extra in registry
+            .slots
+            .iter()
+            .filter(|s| s.material() != recipe_dump::Material::Item)
+        {
+            if !slots
+                .iter()
+                .any(|v| v.kind == extra.kind && v.role == extra.role && v.entries == extra.entries)
+            {
+                let mut s = extra.clone();
+                s.x = extra_x;
+                extra_x += 18;
+                s.y = card.height;
+                s.width = 18;
+                s.height = 18;
+                slots.push(s);
+            }
+        }
+        registry.slots = slots;
+        registry.width = card.width;
+        registry.height = card.height;
+        registry.category_id = station.clone();
+        registry.station_type = Some(station);
+        registry.layout_match = Some("station_inputs".into());
+        registry.grid_fallback = false;
+        *card = registry;
+    }
 }
 
 fn is_fallback_slots(slots: &[recipe_dump::Slot], layout: &Layout) -> bool {
@@ -1640,6 +1878,26 @@ impl Snapshot {
                 && !explicit_empty
             {
                 if let Ok(mut slots) = parse_slots(slots) {
+                    if row["source"] == "recipe_manager"
+                        && row["category_id"].is_string()
+                        && let Some((_, frame)) = layout
+                        && let Some(ingredients) = ir.raw_json["ingredients"].as_array()
+                    {
+                        trim_duplicate_inputs(&mut slots, frame, ingredients.len());
+                    }
+                    if row["source"] == "recipe_manager"
+                        && row["category_id"].is_null()
+                        && ir.raw_json["input_item"].is_object()
+                        && !slots.iter().any(|s| s.role == "input" && s.kind == "item")
+                    {
+                        if let Some(input) = r
+                            .slots
+                            .iter()
+                            .find(|s| s.role == "input" && s.kind == "item")
+                        {
+                            slots.insert(0, input.clone());
+                        }
+                    }
                     let output_only = row["source"] == "recipe_manager"
                         && row["category_id"].is_null()
                         && slots
@@ -1862,6 +2120,27 @@ impl Snapshot {
                     }
                 }
             }
+            // A modifier or transformation may have no fixed output stack.
+            if layout.is_none()
+                && row["category_id"].is_null()
+                && row["source"] == "recipe_manager"
+                && !r.slots.is_empty()
+                && r.slots.len() <= 6
+                && r.slots.iter().enumerate().all(|(i, s)| {
+                    s.role == "input"
+                        && s.kind == "item"
+                        && s.y == 0
+                        && s.x == i as i32 * 18
+                        && s.width == 18
+                        && s.height == 18
+                })
+            {
+                let start = (r.width as i32 - r.slots.len() as i32 * 18) / 2;
+                for s in &mut r.slots {
+                    s.x += start;
+                    s.y = (r.height - 18) / 2;
+                }
+            }
             // Center simple registry rows on the fallback arrow, leaving viewer layouts intact.
             if layout.is_none()
                 && row["category_id"].is_null()
@@ -1971,6 +2250,7 @@ impl Snapshot {
             notes,
         } = batch;
         match_component_layouts(&mut categories, &component_candidates);
+        join_station_cards(&mut categories, &item_tags);
         // A station item with the exact same ID is stronger evidence than a recipe output.
         for item in self.rows("names") {
             if item["kind"] == "item"
@@ -2721,5 +3001,88 @@ fn component_match_requires_unique_level_material_and_namespace() {
             (!duplicate).then_some("component")
         );
         assert_eq!(r.slots.len(), if duplicate { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn station_aliases_preserve_registry_identity_and_extra_inputs() {
+    let mut rows = vec![];
+    let mut frames = vec![];
+    for (ty, station, prefix) in [
+        ("example:press", "examplecompat:press", ""),
+        ("other:forge", "minecraft:coldforge", "cold"),
+    ] {
+        let mut raw = json!({"type":ty,"input_item":{"item":"test:ingot"},"input_fluid":{"id":"test:water","amount":1500},"output_item":{"id":"test:plate"}});
+        if !prefix.is_empty() {
+            raw["modeType"] = json!(prefix);
+            raw["reagent"] = json!({"item":"test:tool"});
+        }
+        rows.push(json!({"id":format!("{ty}/plate"),"recipe_type":ty,"raw_json":raw,"source":"recipe_manager","slots":[{"kind":"fluid","role":"input","entries":["test:water"],"count":1500,"x":0,"y":72},{"kind":"item","role":"output","entries":["test:plate"],"x":90,"y":18}]}));
+        frames.push(
+            json!({"id":station,"width":120,"height":60,"background_png":"bg.png","slots":[]}),
+        );
+        rows.push(json!({"id":format!("modklin_bridge:jei/{prefix}plate"),"recipe_type":station,"category_id":station,"source":"jei","slots":[{"kind":"item","role":"input","entries":["test:ingot"],"x":8,"y":4},{"kind":"item","role":"input","entries":["test:tool"],"x":30,"y":4},{"kind":"item","role":"output","entries":["test:plate"],"x":90,"y":4}]}));
+    }
+    for duplicate in [false, true] {
+        if duplicate {
+            let mut copy = rows[1].clone();
+            copy["id"] = json!("modklin_bridge:jei/duplicate");
+            rows.push(copy);
+        }
+        let d = Snapshot {
+            manifest: json!({"mods":[]}),
+            sections: [("recipes", json!(rows)), ("categories", json!(frames))].into(),
+        }
+        .dump(Path::new("."))
+        .unwrap();
+        for i in [0, 2] {
+            let r = d
+                .categories
+                .iter()
+                .flat_map(|c| &c.recipes)
+                .find(|r| rows[i]["id"] == r.id)
+                .unwrap();
+            assert_eq!(r.raw_json.as_ref().unwrap(), &rows[i]["raw_json"]);
+            assert_eq!(r.source, Source::RecipeManager);
+            assert!(r.slots.iter().any(|s| s.entries == ["test:ingot"]));
+            if duplicate && i == 0 {
+                assert!(r.layout_match.is_none());
+                continue;
+            }
+            assert_eq!(r.category_id, rows[i + 1]["category_id"]);
+            assert_eq!(r.slots[3].count, 1500);
+            assert_eq!(r.slots[3].y, 60);
+        }
+    }
+}
+
+#[test]
+fn only_trim_outside_duplicates_when_all_inputs_are_present() {
+    let frame: Layout = serde_json::from_value(json!({"width":100,"height":60})).unwrap();
+    let mut slots=parse_slots(json!([{"role":"input","kind":"item","entries":["test:a","test:b"],"x":1,"y":1},{"role":"input","kind":"item","entries":["test:b"],"x":0,"y":180}])).unwrap();
+    trim_duplicate_inputs(&mut slots, &frame, 2);
+    assert_eq!(slots.len(), 2);
+    trim_duplicate_inputs(&mut slots, &frame, 1);
+    assert_eq!(slots.len(), 1);
+}
+
+#[test]
+fn recover_single_wrapped_inputs_before_source_classification() {
+    for input in [
+        json!({"tag":"test:metals"}),
+        json!({"items":"test:egg","components":{"test:key":3}}),
+    ] {
+        let raw = json!({"type":"demo:process","input":input,"aux":{"item":"test:tool"},"result":{"id":"demo:out"}});
+        let recipes = json!([{"id":"demo:r","recipe_type":"demo:process","raw_json":raw,"source":"recipe_manager","slots":[{"kind":"item","role":"output","entries":["demo:out"]}]}]);
+        let d = Snapshot {
+            manifest: json!({"mods":[],"capabilities":{"categories":{"status":"ok"}}}),
+            sections: [("recipes", recipes)].into(),
+        }
+        .dump(Path::new("."))
+        .unwrap();
+        let r = &d.categories[0].recipes[0];
+        assert_eq!(r.source, Source::RecipeManager);
+        assert_eq!(r.slots.len(), 2);
+        assert_eq!(r.raw_json.as_ref().unwrap(), &raw);
     }
 }

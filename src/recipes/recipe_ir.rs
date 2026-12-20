@@ -168,7 +168,7 @@ fn ingredient(v: &Value, fluid: bool) -> Ingredient {
         }
     }
     let Some(s) = v.as_str().or_else(|| {
-        ["fluid", "item", "id", "fluidTag", "tag"]
+        ["fluid", "item", "id", "items", "fluidTag", "tag"]
             .iter()
             .find_map(|k| v[*k].as_str())
     }) else {
