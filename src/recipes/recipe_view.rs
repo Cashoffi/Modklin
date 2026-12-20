@@ -3730,7 +3730,10 @@ impl RecipeView {
             ui.label(RichText::new("mB").size(12.).weak());
             for preset in [100_u64, 250, 500, 1000] {
                 if ui
-                    .selectable_label(count == preset, RichText::new(preset.to_string()).size(11.5))
+                    .selectable_label(
+                        count == preset,
+                        RichText::new(preset.to_string()).size(11.5),
+                    )
                     .clicked()
                     && count != preset
                 {

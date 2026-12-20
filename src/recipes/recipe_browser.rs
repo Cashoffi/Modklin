@@ -3615,6 +3615,16 @@ impl RecipeView {
                         &mut b.param_inputs,
                         &mut b.param_invalid,
                         &mut edited,
+                        &mut |ui,kind,id|{
+let (rect,_)=ui.allocate_exact_size(Vec2::splat(20.),eframe::egui::Sense::hover());
+if ui.is_rect_visible(rect){
+if let Some(catalog)=kind.catalog(&d){
+let key=kind.key(id);
+paint_substance(ui,rect,kind,catalog.entries.get(id),self.textures.get(&key).and_then(Option::as_ref));
+visible.push(key);
+}else{paint(ui,rect,id,&self.textures,visible)}
+}
+},
                     );
                 }
                 if assembly && let Some(raw) = edited.as_ref().or(source) {

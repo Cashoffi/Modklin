@@ -1,4 +1,5 @@
 use crate::locale::Text;
+use crate::recipe_dump::Material;
 use crate::recipe_params::{self, ParamKind, ParamNode, ParamTree, ReadOnlyReason};
 use crate::ui::mc_theme as mc;
 use eframe::egui::{Checkbox, CollapsingHeader, RichText, TextEdit, TextStyle, Ui};
@@ -47,6 +48,7 @@ pub fn show(
     inputs: &mut BTreeMap<String, String>,
     invalid: &mut bool,
     edited: &mut Option<Value>,
+    paint: &mut PaintIcon<'_>,
 ) {
     let tree: ParamTree = recipe_params::analyze(source);
     let show_all_id = ui.make_persistent_id((id_salt, "params_show_all"));
@@ -54,35 +56,15 @@ pub fn show(
         .ctx()
         .data_mut(|d| d.get_temp::<bool>(show_all_id).unwrap_or(false));
 
-    let extra_nodes: Vec<&ParamNode> = tree
+    if !tree
         .nodes
         .iter()
-        .filter(|n| !recipe_params::is_slot_managed_top_key(&n.key))
-        .collect();
-    if extra_nodes.is_empty() && !show_all {
+        .any(|n| !recipe_params::is_slot_managed_top_key(&n.key))
+    {
         return;
     }
-
-    // Auto-expand when there are nested/extra parameter objects such as requirements/max_requirements
-    // or any ambiguous fields the user should see immediately.
-    let has_prominent = extra_nodes.iter().any(|n| {
-        matches!(
-            n.kind,
-            ParamKind::MinMaxObject
-                | ParamKind::Range { .. }
-                | ParamKind::Object
-                | ParamKind::Array
-        ) && !matches!(n.kind, ParamKind::Conditions)
-            && !n.children.is_empty()
-    }) || tree.ambiguous_count > 0;
-
+    let has_prominent = tree.nodes.iter().any(form_field) || tree.ambiguous_count > 0;
     *invalid = false;
-    let visible_nodes: Vec<&ParamNode> = if show_all {
-        tree.nodes.iter().collect()
-    } else {
-        extra_nodes
-    };
-
     ui.push_id((id_salt, "recursive_params"), |ui| {
         CollapsingHeader::new(RichText::new(t.recipe_params[0]).strong())
             .id_salt((id_salt, "recursive_params_header"))
@@ -98,7 +80,10 @@ pub fn show(
                 });
                 let active = edited.as_ref().unwrap_or(source);
                 let active_snapshot = active.clone();
-                for node in visible_nodes {
+                for node in &tree.nodes {
+                    if !show_all && !form_field(node) {
+                        continue;
+                    }
                     render_node(
                         ui,
                         t,
@@ -109,6 +94,8 @@ pub fn show(
                         invalid,
                         edited,
                         source,
+                        show_all,
+                        paint,
                         0,
                     );
                 }
@@ -118,6 +105,56 @@ pub fn show(
             });
     });
 }
+
+fn form_field(n: &ParamNode) -> bool {
+    if recipe_params::is_slot_managed_top_key(&n.key) {
+        return false;
+    }
+    match n.kind {
+        ParamKind::Array | ParamKind::Conditions | ParamKind::Components | ParamKind::Null => false,
+        ParamKind::Object => {
+            !n.children.is_empty()
+                && n.children.iter().all(|c| {
+                    c.children.is_empty()
+                        && !matches!(
+                            c.kind,
+                            ParamKind::Object | ParamKind::Array | ParamKind::Null
+                        )
+                })
+        }
+        _ => true,
+    }
+}
+
+fn field_label(t: &Text, node: &ParamNode, advanced: bool) -> String {
+    if advanced {
+        return node.key.clone();
+    }
+    let keys = [
+        "duration",
+        "energy",
+        "count",
+        "chance",
+        "enchantment",
+        "cost_multiplier",
+        "only_night",
+        "may_chain",
+        "required_type",
+        "requirements",
+        "max_requirements",
+        "level",
+        "experience",
+    ];
+    if let Some(i) = keys.iter().position(|k| *k == node.key) {
+        return t.param_labels[i].into();
+    }
+    if node.key.contains(':') {
+        return node.key.clone();
+    }
+    node.key.replace('_', " ")
+}
+
+type PaintIcon<'a> = dyn FnMut(&mut Ui, Material, &str) + 'a;
 
 #[allow(clippy::too_many_arguments)]
 fn render_node(
@@ -130,11 +167,13 @@ fn render_node(
     invalid: &mut bool,
     edited: &mut Option<Value>,
     original: &Value,
+    advanced: bool,
+    paint: &mut PaintIcon<'_>,
     depth: usize,
 ) {
     let can_edit = editable && !node.read_only;
     if !node.children.is_empty() {
-        let mut header = node.key.clone();
+        let mut header = field_label(t, node, advanced);
         if let Some(badge) = kind_badge(t, &node.kind) {
             header.push_str(&format!(" ({badge})"));
         }
@@ -165,6 +204,8 @@ fn render_node(
                             invalid,
                             edited,
                             original,
+                            advanced,
+                            paint,
                             depth + 1,
                         );
                     }
@@ -179,7 +220,17 @@ fn render_node(
 
     ui.push_id(&node.pointer, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let label_resp = ui.strong(&node.key).on_hover_text(node.pointer.as_str());
+            if let Some(id) = val.as_str() {
+                match node.kind {
+                    ParamKind::ItemId => paint(ui, Material::Item, id),
+                    ParamKind::FluidId => paint(ui, Material::Fluid, id),
+                    ParamKind::ChemicalId => paint(ui, Material::Chemical, id),
+                    _ => {}
+                }
+            }
+            let label_resp = ui
+                .strong(field_label(t, node, advanced))
+                .on_hover_text(node.pointer.as_str());
             if let Some(badge) = kind_badge(t, &node.kind) {
                 ui.weak(format!("[{badge}]"));
             }
@@ -270,6 +321,39 @@ mod tests {
     use crate::locale::Language;
 
     #[test]
+    fn compact_form_paints_resources_and_hides_structural_fields() {
+        let raw = json!({"type":"sample:machine","fuel":{"item":"sample:coal"},"coolant":{"fluid":"sample:water"},"effects":["sample:beam"],"empty":[],"grid":{"pattern":["A"],"key":{"A":{"item":"sample:ore"}}}});
+        let tree = recipe_params::analyze(&raw);
+        assert!(
+            tree.nodes
+                .iter()
+                .filter(|n| form_field(n))
+                .all(|n| matches!(n.key.as_str(), "fuel" | "coolant"))
+        );
+        for lang in [Language::Russian, Language::English] {
+            let ctx = eframe::egui::Context::default();
+            let mut icons = vec![];
+            let _ = ctx.run(Default::default(), |ctx| {
+                eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                    show(
+                        ui,
+                        lang.text(),
+                        "sample",
+                        &raw,
+                        false,
+                        &mut BTreeMap::new(),
+                        &mut false,
+                        &mut None,
+                        &mut |_, kind, id| icons.push((kind, id.to_owned())),
+                    );
+                });
+            });
+            assert!(icons.contains(&(Material::Fluid, "sample:water".to_owned())));
+            assert!(icons.contains(&(Material::Item, "sample:coal".to_owned())));
+        }
+    }
+
+    #[test]
     fn renders_apotheosis_potion_charm_in_ru_and_en() {
         let raw = json!({
             "neoforge:conditions": [{ "type": "neoforge:mod_loaded", "modid": "apothic_enchanting" }],
@@ -294,6 +378,7 @@ mod tests {
                         &mut inputs,
                         &mut invalid,
                         &mut edited,
+                        &mut |_, _, _| {},
                     );
                 });
             });
@@ -313,6 +398,7 @@ mod tests {
                         &mut inputs,
                         &mut invalid,
                         &mut edited,
+                        &mut |_, _, _| {},
                     );
                 });
             });
@@ -337,8 +423,8 @@ mod tests {
             let joined = rendered_text.join(" | ");
             for expected in [
                 t.recipe_params[0],
-                "requirements",
-                "max_requirements",
+                t.param_labels[9],
+                t.param_labels[10],
                 "arcana",
                 "eterna",
                 "quanta",
