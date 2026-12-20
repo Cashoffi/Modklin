@@ -289,11 +289,27 @@ fn key(line: &str) -> Option<(&str, &str)> {
     let (k, v) = line.trim_start_matches('\u{feff}').trim().split_once('=')?;
     Some((k.trim(), v.trim()))
 }
+// QSettings stores root keys under [General]. Legacy files can be flat.
+fn section(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix('[')?
+        .strip_suffix(']')
+        .map(str::trim)
+}
+
 fn get<'a>(s: &'a str, k: &str) -> Option<&'a str> {
-    s.lines()
-        .filter_map(key)
-        .find(|(name, _)| *name == k)
-        .map(|p| p.1)
+    let mut root = true;
+    for line in s.trim_start_matches('\u{feff}').lines() {
+        if let Some(name) = section(line) {
+            root = name.eq_ignore_ascii_case("General");
+        } else if root
+            && let Some((name, value)) = key(line)
+            && name == k
+        {
+            return Some(value);
+        }
+    }
+    None
 }
 pub struct Config {
     path: PathBuf,
@@ -336,12 +352,25 @@ impl Config {
         };
         let mut out = if bom { "\u{feff}" } else { "" }.to_owned();
         let mut seen = BTreeSet::new();
+        let start = out.len();
+        let mut root = true;
+        let mut general = false;
+        let mut insert_at = start;
+        let mut has_sections = false;
         for line in self
             .raw
             .trim_start_matches('\u{feff}')
             .split_inclusive('\n')
         {
-            if let Some((name, _)) = key(line)
+            if let Some(name) = section(line) {
+                has_sections = true;
+                root = name.eq_ignore_ascii_case("General");
+                if root && std::mem::replace(&mut general, true) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            if root
+                && let Some((name, _)) = key(line)
                 && let Some((k, v)) = changes.iter().find(|p| p.0 == name)
             {
                 if !seen.insert(*k) {
@@ -354,18 +383,29 @@ impl Config {
             } else {
                 out.push_str(line)
             }
+            if root {
+                insert_at = out.len();
+            }
+        }
+        let mut additions = String::new();
+        if has_sections && !general {
+            insert_at = start;
+            additions.push_str(&format!("[General]{eol}"));
+        } else if insert_at > start
+            && !out[..insert_at].ends_with('\n')
+            && changes.iter().any(|(k, _)| !seen.contains(k))
+        {
+            additions.push_str(eol);
         }
         for (k, v) in changes {
             if v.contains(['\r', '\n']) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             if !seen.contains(k) {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push_str(eol)
-                }
-                out.push_str(&format!("{k}={v}{eol}"));
+                additions.push_str(&format!("{k}={v}{eol}"));
             }
         }
+        out.insert_str(insert_at, &additions);
         Ok(out)
     }
     pub fn save(&mut self, values: &Changes) -> io::Result<()> {
@@ -386,6 +426,9 @@ impl Config {
             return Err(io::ErrorKind::InvalidData.into());
         }
         replace(&self.path, &next)?;
+        if small(&self.path)? != next {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         self.raw = next;
         Ok(())
     }
@@ -939,6 +982,44 @@ mod tests {
             assert_eq!(found.version, version);
             assert_eq!(Path::new(&found.path), exe);
         }
+    }
+    #[test]
+    fn prism_settings_stay_in_general() -> io::Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("instance.cfg");
+        let ui = "[UI]\r\nJvmArgs=unrelated\r\nMaxMemAlloc=123\r\n";
+        for prefix in [
+            "[General]\r\nname=Test\r\n",
+            "",
+            "[Other]\r\nname=A\r\n[General]\r\nOverrideMemory=false\r\n",
+        ] {
+            let raw = format!("\u{feff}{prefix}{ui}");
+            fs::write(&path, &raw)?;
+            let mut cfg = Config::load(d.path()).unwrap();
+            assert_eq!(cfg.old("JvmArgs"), "—");
+            let patch = changes(
+                4096,
+                "-XX:MaxGCPauseMillis=100",
+                Some("C:/Java/bin/java.exe"),
+            );
+            cfg.save(&patch)?;
+            let saved = small(&path)?;
+            assert_eq!(small(&d.path().join("instance.cfg.bak"))?, raw);
+            assert!(saved.ends_with(ui));
+            let general = saved
+                .split_once("[General]\r\n")
+                .unwrap()
+                .1
+                .split_once("[UI]")
+                .unwrap()
+                .0;
+            for (key, value) in &patch {
+                assert!(general.contains(&format!("{key}={value}\r\n")));
+                assert_eq!(cfg.old(key), value);
+            }
+            assert_eq!(cfg.render(&patch)?, saved);
+        }
+        Ok(())
     }
     #[test]
     fn prism_backup_and_stale_preview() -> io::Result<()> {

@@ -355,6 +355,7 @@ impl View {
         }
         .unwrap_or_default();
         let zgc = flags(1, ver, max).is_some() && j.is_none_or(|v| v >= 21);
+        let previous_mode = self.mode;
         if !zgc && self.mode == 1 {
             self.mode = 0
         }
@@ -365,6 +366,9 @@ impl View {
                 });
             }
         });
+        if self.mode != previous_mode {
+            self.status = None;
+        }
         if !zgc {
             ui.weak(l.zgc);
         }
@@ -384,7 +388,7 @@ impl View {
         if let Some(cfg) = &mut data.cfg {
             ui.separator();
             ui.strong(format!("instance.cfg · {} -> {}", l.before, l.after));
-            ui.weak("instance.cfg.bak");
+            ui.colored_label(ui.visuals().warn_fg_color, l.close_prism);
             for (k, v) in &values {
                 ui.monospace(format!("{k}    {} -> {v}", cfg.old(k)));
             }
@@ -659,6 +663,7 @@ fn launch_tab_in_both_languages() {
                 l.resolution,
                 l.gb,
                 l.apply,
+                l.close_prism,
                 " -> ",
                 "sodium",
                 "lithium",
