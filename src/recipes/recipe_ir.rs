@@ -225,26 +225,28 @@ impl UniversalRecipe {
         let smith = recipe_type.starts_with("minecraft:smithing");
         for (key, val) in v.as_object().into_iter().flatten() {
             let k = key.to_ascii_lowercase().replace('_', "");
-            let output = matches!(
-                k.as_str(),
-                "result"
-                    | "results"
-                    | "output"
-                    | "outputs"
-                    | "fluidresult"
-                    | "fluidoutput"
-                    | "fluidoutputs"
-                    | "itemoutputs"
-                    | "itemoutput"
-                    | "byproducts"
-                    | "secondary"
-                    | "primary"
-                    | "output1"
-                    | "output2"
-                    | "secondaryoutput"
-                    | "mainoutput"
-                    | "chancedoutputs"
-            );
+            // Numeric primary/secondary values are slot indices, not stacks.
+            let output = !(val.is_number() && matches!(k.as_str(), "primary" | "secondary"))
+                && matches!(
+                    k.as_str(),
+                    "result"
+                        | "results"
+                        | "output"
+                        | "outputs"
+                        | "fluidresult"
+                        | "fluidoutput"
+                        | "fluidoutputs"
+                        | "itemoutputs"
+                        | "itemoutput"
+                        | "byproducts"
+                        | "secondary"
+                        | "primary"
+                        | "output1"
+                        | "output2"
+                        | "secondaryoutput"
+                        | "mainoutput"
+                        | "chancedoutputs"
+                );
             let catalyst = matches!(k.as_str(), "catalyst" | "tool" | "mold" | "die" | "circuit");
             let energy = k == "energy" && val.is_number();
             if energy {

@@ -1124,6 +1124,59 @@ fn restore_missing_input(
     true
 }
 
+// JEI can emit one entry per accepted fluid interleaved with empty
+// item placeholders. Only combine identical tank bounds and equal amounts.
+fn merge_tank_alternatives(slots: &mut Vec<recipe_dump::Slot>) {
+    if !slots.iter().any(|s| s.fluid() && s.height > 18) {
+        return;
+    }
+    let mut groups = BTreeMap::new();
+    for (i, s) in slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.height > 18 && s.role == "input")
+    {
+        groups
+            .entry((s.x, s.y, s.width, s.height))
+            .or_insert_with(Vec::new)
+            .push(i);
+    }
+    let mut skip = vec![false; slots.len()];
+    for indices in groups.values().filter(|ids| ids.len() > 1) {
+        let Some(&first) = indices.iter().find(|&&i| slots[i].fluid()) else {
+            continue;
+        };
+        if !indices.iter().all(|&i| {
+            let s = &slots[i];
+            (s.kind == "item" && s.entries.is_empty() && !s.extra.contains_key("variants"))
+                || (s.fluid()
+                    && s.count == slots[first].count
+                    && !s.entries.is_empty()
+                    && !s.extra.contains_key("variants")
+                    && !s.extra.contains_key("components"))
+        }) {
+            continue;
+        }
+        for &i in indices {
+            if i == first {
+                continue;
+            }
+            skip[i] = true;
+            for id in std::mem::take(&mut slots[i].entries) {
+                if !slots[first].entries.contains(&id) {
+                    slots[first].entries.push(id);
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    slots.retain(|_| {
+        let keep = !skip[n];
+        n += 1;
+        keep
+    });
+}
+
 // Some adapters append registry fallback inputs after the positioned JEI
 // slots. A concrete ID may already be one alternative of an expanded tag.
 fn trim_duplicate_inputs(slots: &mut Vec<recipe_dump::Slot>, frame: &Layout, expected: usize) {
@@ -1195,9 +1248,67 @@ fn agrees_with_card(raw: &Value, card: &recipe_dump::Recipe, tags: &recipe_dump:
     !matched.is_empty()
 }
 
+// A decorative gauge may be painted into the background without any JEI
+// fluid slot. Look for a single pair of long recessed edges at logical scale.
+fn recessed_gauge(
+    icon: &crate::recipe_assets::Icon,
+    w: u32,
+    h: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    let (w, h) = (w as usize, h as usize);
+    if !(20..=512).contains(&w) || !(36..=512).contains(&h) || icon.width < w || icon.height < h {
+        return None;
+    }
+    let light = |x: usize, y: usize| {
+        let px = (2 * x + 1) * icon.width / (2 * w);
+        let py = (2 * y + 1) * icon.height / (2 * h);
+        let rgb = &icon.rgba[4 * (py * icon.width + px)..];
+        if rgb[3] < 180 {
+            return -1000;
+        }
+        (rgb[0] as i32 + rgb[1] as i32 + rgb[2] as i32) / 3
+    };
+    let mut edges = Vec::new();
+    for x in 1..w - 1 {
+        let mut start = 0;
+        for y in 0..=h {
+            if y < h {
+                let center = light(x, y);
+                if center >= 0 && light(x - 1, y) - center >= 22 && light(x + 1, y) - center >= 22 {
+                    continue;
+                }
+            }
+            if y >= start + 32 && (y - start) * 2 >= h {
+                edges.push((x, start, y));
+            }
+            start = y + 1;
+        }
+    }
+    let mut candidate = None;
+    for (i, &(left, top, end)) in edges.iter().enumerate() {
+        for &(right, t, b) in &edges[i + 1..] {
+            if !(10..=26).contains(&(right - left)) || top.abs_diff(t) > 2 || end.abs_diff(b) > 2 {
+                continue;
+            }
+            if candidate.is_some() {
+                return None;
+            }
+            let y = top.max(t);
+            candidate = Some((
+                (left + 1) as i32,
+                y as i32,
+                (right - left - 1) as u32,
+                (end.min(b) - y) as u32,
+            ));
+        }
+    }
+    candidate
+}
+
 // A viewer integration may use a different namespace, or split one serializer
 // into several stations by a type parameter. Join only one-to-one matches.
 fn join_station_cards(
+    game: &Path,
     categories: &mut BTreeMap<String, recipe_dump::Category>,
     tags: &recipe_dump::Tags,
 ) {
@@ -1314,13 +1425,25 @@ fn join_station_cards(
         .filter_map(|(target, source)| Some((source?, target)))
         .collect();
     transfers.sort_unstable();
+    let mut gauges = BTreeMap::new();
     for ((ty, i), (station, j)) in transfers.into_iter().rev() {
         let source = categories.get_mut(&ty).unwrap();
         let mut registry = source.recipes.swap_remove(i);
         if source.recipes.is_empty() {
             categories.remove(&ty);
         }
-        let card = &mut categories.get_mut(&station).unwrap().recipes[j];
+        let category = categories.get_mut(&station).unwrap();
+        let gauge = if registry.slots.iter().filter(|s| s.fluid()).count() == 1
+            && !category.recipes[j].slots.iter().any(|s| s.fluid())
+        {
+            *gauges.entry(station.clone()).or_insert_with(|| {
+                let icon = recipe_dump::background(game, category.background_png.as_deref()?)?;
+                recessed_gauge(&icon, category.width, category.height)
+            })
+        } else {
+            None
+        };
+        let card = &mut category.recipes[j];
         let mut slots = std::mem::take(&mut card.slots);
         if let Some(original) = registry.slots.iter().find(|s| s.output())
             && let Some(output) = slots.iter_mut().find(|s| s.output())
@@ -1347,6 +1470,17 @@ fn join_station_cards(
                 s.y = card.height;
                 s.width = 18;
                 s.height = 18;
+                if extra.fluid()
+                    && let Some((x, y, w, h)) = gauge
+                    && !slots.iter().any(|v| {
+                        v.x < x + w as i32
+                            && v.y < y + h as i32
+                            && v.x.saturating_add_unsigned(v.width) > x
+                            && v.y.saturating_add_unsigned(v.height) > y
+                    })
+                {
+                    (s.x, s.y, s.width, s.height) = (x, y, w, h);
+                }
                 slots.push(s);
             }
         }
@@ -1878,6 +2012,35 @@ impl Snapshot {
                 && !explicit_empty
             {
                 if let Ok(mut slots) = parse_slots(slots) {
+                    if row["category_id"].is_string() {
+                        merge_tank_alternatives(&mut slots);
+                    }
+                    // Some registry projections include inputs and fluid tanks
+                    // but leave item results only in outputs and raw_json.
+                    if row["source"] == "recipe_manager"
+                        && row["category_id"].is_null()
+                        && ir.raw_json["results"].is_array()
+                        && !slots.iter().any(|s| s.output() && s.kind == "item")
+                        && let Some(outputs) = outputs
+                    {
+                        let items: Vec<_> = r
+                            .slots
+                            .iter()
+                            .filter(|s| s.output() && s.kind == "item")
+                            .collect();
+                        let declared: Vec<_> =
+                            outputs.iter().filter(|v| v["kind"] == "item").collect();
+                        if !items.is_empty()
+                            && items.len() == declared.len()
+                            && items.iter().zip(declared).all(|(s, v)| {
+                                v["id"].as_str().is_some_and(|id| s.entries == [id])
+                                    && v["count"].as_u64().unwrap_or(1) == s.count
+                            })
+                        {
+                            slots.extend(items.into_iter().cloned());
+                            recovered = true;
+                        }
+                    }
                     if row["source"] == "recipe_manager"
                         && row["category_id"].is_string()
                         && let Some((_, frame)) = layout
@@ -2055,9 +2218,12 @@ impl Snapshot {
                 r.grid_fallback = true;
                 if let Some((_, frame)) = layout
                     && frame.background_png.is_some()
-                    && let Some(grid) = nested_grid_frame(frame, rows)
                 {
-                    grid.apply_grid(r, &ir.inputs);
+                    if table && ir.recipe_type == "minecraft:crafting_shaped" {
+                        frame.apply_grid(r, &ir.inputs);
+                    } else if let Some(grid) = nested_grid_frame(frame, rows) {
+                        grid.apply_grid(r, &ir.inputs);
+                    }
                 }
             } else if let Some((_, layout)) = layout
                 && layout.background_png.is_some()
@@ -2072,7 +2238,16 @@ impl Snapshot {
                     && is_fallback_slots(&r.slots, layout)
                     && layout.apply_grid(r, &ir.inputs);
                 if !applied {
-                    let use_positioned = !recovered
+                    let generic_grid = row["category_id"].is_null()
+                        && !table
+                        && !r.slots.iter().any(|s| s.output())
+                        && layout.slots.iter().any(|s| s.role == "input")
+                        && ir.raw_json["ingredients"].is_array()
+                        && r.slots.iter().all(|s| {
+                            s.x % 18 == 0 && s.y % 18 == 0 && s.width == 18 && s.height == 18
+                        });
+                    let use_positioned = !generic_grid
+                        && !recovered
                         && positioned
                         && !(row["category_id"].is_null() && is_fallback_slots(&r.slots, layout));
                     r.grid_fallback = true;
@@ -2250,7 +2425,7 @@ impl Snapshot {
             notes,
         } = batch;
         match_component_layouts(&mut categories, &component_candidates);
-        join_station_cards(&mut categories, &item_tags);
+        join_station_cards(game, &mut categories, &item_tags);
         // A station item with the exact same ID is stronger evidence than a recipe output.
         for item in self.rows("names") {
             if item["kind"] == "item"
@@ -2266,6 +2441,47 @@ impl Snapshot {
                 if c.icon_item.is_none() && c.workstations.is_empty() {
                     c.icon_item = Some(id.into());
                 }
+            }
+        }
+        // A prefixed machine item can provide an icon for a station with
+        // no viewer assets. Never use this hint to associate recipes.
+        let mut hints = BTreeMap::new();
+        for row in self.rows("names") {
+            if row["kind"] != "item" {
+                continue;
+            }
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
+            let Some((ns, path)) = id.split_once(':') else {
+                continue;
+            };
+            let Some((_, suffix)) = path.rsplit_once('_') else {
+                continue;
+            };
+            if suffix.len() < 5 {
+                continue;
+            }
+            let station = format!("{ns}:{suffix}");
+            if categories.get(&station).is_some_and(|c| {
+                c.title == station
+                    && c.background_png.is_none()
+                    && c.icon_item.is_none()
+                    && c.workstations.is_empty()
+            }) {
+                hints
+                    .entry(station)
+                    .and_modify(|candidate| {
+                        if *candidate != Some(id) {
+                            *candidate = None
+                        }
+                    })
+                    .or_insert(Some(id));
+            }
+        }
+        for (station, icon) in hints {
+            if let Some(id) = icon {
+                categories.get_mut(&station).unwrap().icon_item = Some(id.into());
             }
         }
         let mut counts = BTreeMap::new();
@@ -3085,4 +3301,94 @@ fn recover_single_wrapped_inputs_before_source_classification() {
         assert_eq!(r.slots.len(), 2);
         assert_eq!(r.raw_json.as_ref().unwrap(), &raw);
     }
+}
+
+#[test]
+fn wrapped_table_recipe_keeps_serializer_and_slot_indices() {
+    let raw = json!({"type":"demo:tiered","pattern":{"key":{"a":{"item":"demo:a"},"b":{"tag":"demo:b"}},"pattern":["a a","bbb","a a"],"other":true},"primary":3,"secondary":5,"result":{"id":"demo:a","count":1}});
+    let rows = json!([{"id":"demo:upgrade","source":"recipe_manager","recipe_type":"demo:tiered","station_type":"minecraft:crafting","raw_json":raw,"slots":[{"kind":"item","role":"output","x":90,"y":18,"entries":["demo:a"]}]}]);
+    let mut frame =
+        vec![json!({"kind":"item","role":"output","x":94,"y":18,"width":18,"height":18})];
+    for i in 0..9 {
+        frame.push(
+            json!({"kind":"item","role":"input","x":18*(i%3),"y":18*(i/3),"width":18,"height":18}),
+        );
+    }
+    let cats = json!([{"id":"minecraft:crafting","recipe_types":["minecraft:crafting_shaped"],"width":116,"height":54,"background_png":"bg.png","slots":frame}]);
+    let dump = Snapshot {
+        manifest: json!({"mods":[]}),
+        sections: [("recipes", rows), ("categories", cats)].into(),
+    }
+    .dump(Path::new("."))
+    .unwrap();
+    let r = &dump.categories[0].recipes[0];
+    assert_eq!(r.category_id, "minecraft:crafting_shaped");
+    assert_eq!(r.source, Source::RecipeManager);
+    assert_eq!(r.slots.len(), 8);
+    assert_eq!(r.slots[1].x, 36);
+    assert_eq!(r.slots[7].x, 94);
+    let mut edited = r.slots.clone();
+    edited[0].entries = vec!["demo:new".into()];
+    let result =
+        crate::recipe_patch::patch_original(&raw, &r.slots, &edited, None, &dump.tags).unwrap();
+    let v: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(v["type"], raw["type"]);
+    assert_eq!(v["pattern"]["other"], true);
+    assert_eq!(v["primary"], 3);
+    assert_eq!(v["secondary"], 5);
+    assert!(result.contains("demo:new"));
+    assert_eq!(r.raw_json.as_ref().unwrap(), &raw);
+}
+
+#[test]
+fn combines_alternatives_only_in_same_tank() {
+    let mut slots=parse_slots(json!([
+{"role":"input","kind":"fluid","x":2,"y":2,"width":15,"height":47,"amount":1000,"id":"demo:water"},
+{"role":"input","kind":"item","x":2,"y":2,"width":15,"height":47,"entries":[]},
+{"role":"input","kind":"fluid","x":2,"y":2,"width":15,"height":47,"amount":1000,"id":"demo:brine"},
+{"role":"output","kind":"fluid","x":80,"y":2,"width":15,"height":47,"amount":500,"id":"demo:salt"}])).unwrap();
+    let mut different = slots.clone();
+    different[2].count = 200;
+    merge_tank_alternatives(&mut different);
+    assert_eq!(different.len(), 4);
+    merge_tank_alternatives(&mut slots);
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].entries, ["demo:water", "demo:brine"]);
+    assert_eq!(slots[1].count, 500);
+}
+
+#[test]
+fn detect_only_one_recessed_gauge() {
+    let mut icon = crate::recipe_assets::Icon {
+        width: 120,
+        height: 140,
+        rgba: vec![255; 120 * 140 * 4],
+    };
+    for left in [4, 35] {
+        for x in [left, left + 16] {
+            for y in 7..65 {
+                icon.rgba[((y * 2 + 1) * 120 + x * 2 + 1) * 4..][..3].fill(32);
+            }
+        }
+        assert_eq!(
+            recessed_gauge(&icon, 60, 70),
+            (left == 4).then_some((5, 7, 15, 58))
+        );
+    }
+}
+
+#[test]
+fn recover_missing_results_from_agreeing_registry_data() {
+    let rows = json!([{"id":"demo:mill/a","recipe_type":"demo:mill","source":"recipe_manager","raw_json":{"type":"demo:mill","ingredients":[{"item":"demo:ore"}],"results":[{"id":"demo:dust","count":3}]},"slots":[{"role":"input","kind":"item","entries":["demo:ore"],"x":0,"y":0}],"outputs":[{"kind":"item","id":"demo:dust","count":3}]}]);
+    let cats = json!([{"id":"demo:mill","width":130,"height":70,"background_png":"bg.png","slots":[{"role":"input","kind":"item","x":32,"y":20,"width":18,"height":18},{"role":"output","kind":"item","x":93,"y":20,"width":18,"height":18}]}]);
+    let dump = Snapshot {
+        manifest: json!({"mods":[]}),
+        sections: [("recipes", rows), ("categories", cats)].into(),
+    }
+    .dump(Path::new("."))
+    .unwrap();
+    let r = &dump.categories[0].recipes[0];
+    assert!(!r.grid_fallback);
+    assert_eq!(r.slots.len(), 2);
+    assert_eq!((r.slots[0].x, r.slots[1].x, r.slots[1].count), (32, 93, 3));
 }

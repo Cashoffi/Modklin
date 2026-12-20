@@ -231,7 +231,9 @@ pub fn resolve_slot_targets(
     let requires_raw_json = raw.is_some_and(requires_raw);
     let template = raw.and_then(crate::recipes::parse_machine_template);
     let craft_grid = raw.is_some_and(|j| {
-        (j["pattern"].is_array() && j["key"].is_object()) || craft_mode(j).is_some()
+        (j["pattern"].is_array() && j["key"].is_object())
+            || craft_mode(j).is_some()
+            || (j["pattern"].is_object() && custom_shaped(j))
     });
     let mut ordinals = [0usize; 2];
 
@@ -387,7 +389,12 @@ impl<'a> RecipePatch<'a> {
 }
 // A custom grid keeps its serializer. Never offer vanilla mode conversion for it.
 pub fn custom_shaped(raw: &Value) -> bool {
-    let (Some(rows), Some(keys)) = (raw["pattern"].as_array(), raw["key"].as_object()) else {
+    let grid = if raw["pattern"].is_object() && raw.get("key").is_none() {
+        &raw["pattern"]
+    } else {
+        raw
+    };
+    let (Some(rows), Some(keys)) = (grid["pattern"].as_array(), grid["key"].as_object()) else {
         return false;
     };
     let result = &raw["result"];
@@ -1869,12 +1876,17 @@ pub fn patch_original(
         return None;
     }
     let vanilla = craft_mode(&json);
-    let grid = (json["pattern"].is_array() && json["key"].is_object())
+    let nested = json["pattern"].is_object() && custom_shaped(&json);
+    let grid = (nested || (json["pattern"].is_array() && json["key"].is_object()))
         .then_some(Kind::Shaped)
         .or(vanilla);
     if let Some(from) = grid {
         patch_grid(
-            &mut json,
+            if nested {
+                &mut json["pattern"]
+            } else {
+                &mut json
+            },
             original,
             edited,
             from,
