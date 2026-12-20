@@ -4,6 +4,11 @@
 
 <!-- Add each version under its own "## x.y.z" heading in both languages before running the release workflow. -->
 
+## 0.1.3
+
+- Fixed an issue in Launch and FPS where Prism Launcher could ignore memory settings, JVM arguments or the Java path. Modklin now writes missing settings to the correct section of `instance.cfg` and verifies the saved file.
+- If your changes did not appear in Prism Launcher, quit it completely, including the system tray, reapply the settings in Modklin and reopen Prism Launcher.
+
 ## 0.1.2
 
 - Find recipe stations by mod with `@mod`. Large Bridge dumps load in batches, and catalog searches run in the background.
