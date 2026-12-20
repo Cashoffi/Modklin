@@ -1757,8 +1757,10 @@ impl Snapshot {
         let key = |id: &str| {
             if id.contains(':') {
                 id.to_owned()
-            } else {
+            } else if id.contains('.') {
                 id.replacen('.', ":", 1)
+            } else {
+                crate::recipe_ir::normalize(id)
             }
         };
         // A station's own ID takes precedence over other stations' recipe_types.
@@ -1891,7 +1893,17 @@ impl Snapshot {
                     "minecraft:crafting_special"
                 }
                 .into();
-            } else if special(&ir.recipe_type) || row["recipe_type"].as_str().is_some_and(special) {
+            // The IR already expands the default namespace. Compare Bridge
+            // aliases in the same form without rewriting the source JSON.
+            } else if special(&ir.recipe_type)
+                || row["recipe_type"].as_str().is_some_and(|ty| {
+                    if ty.contains(':') {
+                        special(ty)
+                    } else {
+                        special(&crate::recipe_ir::normalize(ty))
+                    }
+                })
+            {
                 ir.recipe_type = "minecraft:crafting_special".into();
             }
             let explicit_empty = row["slots"].as_array().is_some_and(Vec::is_empty);

@@ -5033,6 +5033,75 @@ mod tests {
     }
 
     #[test]
+    fn short_table_types_keep_registry_targets_and_patch_original_json() {
+        use serde_json::json;
+        for (ty, mut raw) in [
+            (
+                "crafting_shaped",
+                json!({"pattern":[" A ","ABA"," A "],"key":{"A":{"item":"demo:a"},"B":{"tag":"demo:b"}}}),
+            ),
+            (
+                "crafting_shapeless",
+                json!({"ingredients":[{"tag":"demo:b"},{"item":"demo:a"}]}),
+            ),
+        ] {
+            raw["type"] = json!(ty);
+            raw["result"] = json!({"id":"demo:out","components":{"demo:custom":7}});
+            raw["neoforge:conditions"] = json!([{"type":"demo:enabled"}]);
+            let mut slots =
+                vec![json!({"kind":"item","role":"output","x":94,"y":18,"entries":["demo:out"]})];
+            for i in 0..9 {
+                let entries = match (ty, i) {
+                    ("crafting_shaped", 1 | 3 | 5 | 7) | ("crafting_shapeless", 0) => {
+                        vec!["demo:a"]
+                    }
+                    ("crafting_shaped", 4) | ("crafting_shapeless", 1) => vec!["demo:y", "demo:x"],
+                    _ => vec![],
+                };
+                slots.push(
+                    json!({"kind":"item","role":"input","x":i%3*18,"y":i/3*18,"entries":entries}),
+                );
+            }
+            let data = Arc::new(bridge_catalog(
+                json!([{"id":"demo:exact","source":"recipe_manager","id_origin":"registry","station_type":"minecraft:crafting","category_id":"minecraft:crafting","recipe_type":ty,"raw_json":raw,"slots":slots}]),
+                json!([{"id":"minecraft:crafting","recipe_types":[ty],"width":116,"height":54,"background_png":"bg.png"}]),
+            ));
+            let mut browser = Browser {
+                data: Some(data.clone()),
+                ..Default::default()
+            };
+            browser.filter(None);
+            assert_eq!(browser.target(None).as_deref(), Some("demo:exact"));
+            let c = &data.categories[0];
+            assert_eq!(c.id, format!("minecraft:{ty}"));
+            assert_eq!(c.background_png.as_deref(), Some("bg.png"));
+            let r = &c.recipes[0];
+            assert!(!r.grid_fallback);
+            let before = recipe_dump::normalize_crafting_slots(&c.id, r.slots.clone());
+            let mut after = before.clone();
+            after
+                .iter_mut()
+                .find(|s| s.entries == ["demo:a"])
+                .unwrap()
+                .entries = vec!["demo:replacement".into()];
+            let tags = Tags::from([("demo:b".into(), vec!["demo:x".into(), "demo:y".into()])]);
+            let patch = crate::recipe_patch::patch_original(
+                r.raw_json.as_ref().unwrap(),
+                &before,
+                &after,
+                None,
+                &tags,
+            )
+            .unwrap();
+            let edited: serde_json::Value = serde_json::from_str(&patch).unwrap();
+            assert!(patch.contains("demo:replacement") && patch.contains("demo:b"));
+            for k in ["type", "result", "neoforge:conditions"] {
+                assert_eq!(edited[k], raw[k]);
+            }
+        }
+    }
+
+    #[test]
     fn bridge_special_and_jei_visibility() {
         use serde_json::json;
         let mut rows = vec![];

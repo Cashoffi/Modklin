@@ -533,16 +533,21 @@ fn patch_grid(
             if slot.entries.is_empty() {
                 continue;
             }
-            let pos = old.iter().position(|(_, v)| {
-                let id = v
-                    .as_str()
+            let mut candidates = old.iter().enumerate().filter(|(_, (_, v))| {
+                if let Some(tag) = v["tag"].as_str() {
+                    return matches_id(slot, &format!("#{tag}"), tags);
+                }
+                v.as_str()
                     .or_else(|| v["item"].as_str())
-                    .or_else(|| v["items"].as_str());
-                slot.entries.iter().any(|entry| {
-                    Some(entry.as_str()) == id
-                        || (entry.starts_with('#') && entry.strip_prefix('#') == v["tag"].as_str())
-                })
-            })?;
+                    .or_else(|| v["items"].as_str())
+                    .is_some_and(|id| slot.entries == [id])
+            });
+            let (pos, (_, first)) = candidates.next()?;
+            // Equal repeated ingredients are interchangeable, distinct
+            // predicates with the same displayed members are not.
+            if candidates.any(|(_, (_, v))| v != first) {
+                return None;
+            }
             ordered.push(old.remove(pos));
         }
         if !old.is_empty() {
