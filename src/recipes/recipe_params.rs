@@ -201,6 +201,8 @@ fn is_item_context(
                 | "results"
                 | "output"
                 | "outputs"
+                | "outputitem"
+                | "inputitem"
                 | "ingredient"
                 | "ingredients"
                 | "input"

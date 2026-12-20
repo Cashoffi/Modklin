@@ -47,6 +47,7 @@ pub fn show(
     editable: bool,
     inputs: &mut BTreeMap<String, String>,
     invalid: &mut bool,
+    modern: bool,
     edited: &mut Option<Value>,
     paint: &mut PaintIcon<'_>,
 ) {
@@ -63,7 +64,14 @@ pub fn show(
     {
         return;
     }
-    let has_prominent = tree.nodes.iter().any(form_field) || tree.ambiguous_count > 0;
+    let settings = crate::recipe_patch::parameters(source, modern);
+    let compact = |n: &ParamNode| {
+        form_field(n)
+            && !settings
+                .iter()
+                .any(|f| f.parent.is_empty() && f.key == n.key)
+    };
+    let has_prominent = tree.nodes.iter().any(compact) || tree.ambiguous_count > 0;
     *invalid = false;
     ui.push_id((id_salt, "recursive_params"), |ui| {
         CollapsingHeader::new(RichText::new(t.recipe_params[0]).strong())
@@ -81,7 +89,7 @@ pub fn show(
                 let active = edited.as_ref().unwrap_or(source);
                 let active_snapshot = active.clone();
                 for node in &tree.nodes {
-                    if !show_all && !form_field(node) {
+                    if !show_all && !compact(node) {
                         continue;
                     }
                     render_node(
@@ -144,6 +152,11 @@ fn field_label(t: &Text, node: &ParamNode, advanced: bool) -> String {
         "max_requirements",
         "level",
         "experience",
+        "modifier",
+        "input_item",
+        "output_item",
+        "input_fluid",
+        "amount",
     ];
     if let Some(i) = keys.iter().position(|k| *k == node.key) {
         return t.param_labels[i].into();
@@ -343,6 +356,7 @@ mod tests {
                         false,
                         &mut BTreeMap::new(),
                         &mut false,
+                        true,
                         &mut None,
                         &mut |_, kind, id| icons.push((kind, id.to_owned())),
                     );
@@ -377,6 +391,7 @@ mod tests {
                         true,
                         &mut inputs,
                         &mut invalid,
+                        true,
                         &mut edited,
                         &mut |_, _, _| {},
                     );
@@ -397,6 +412,7 @@ mod tests {
                         true,
                         &mut inputs,
                         &mut invalid,
+                        true,
                         &mut edited,
                         &mut |_, _, _| {},
                     );

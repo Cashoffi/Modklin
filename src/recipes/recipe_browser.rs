@@ -2384,8 +2384,11 @@ impl RecipeView {
                 } else {
                     vec![]
                 };
-                let captions =
-                    dynamic_captions(active_json.as_ref().or(r.raw_json.as_ref()), &b.slots);
+                let active_raw=active_json.as_ref().or(r.raw_json.as_ref());
+                let mut captions = dynamic_captions(active_raw,&b.slots);
+                if !b.slots.iter().any(Slot::output)&&let Some(modifier)=active_raw.and_then(|v|v["modifier"].as_str()){
+                    captions.push((t.param_labels[13].into(),modifier.into()));
+                }
                 let mut used_universal_bg = false;
                 let inner_frame = Frame::new()
                     .fill(EMI_SURFACE)
@@ -3403,7 +3406,7 @@ impl RecipeView {
                     ui.horizontal_wrapped(|ui| {
                         if let Some(m) = r.layout_match.as_deref() {
                             let label = match m {
-                                "signature" => Some(t.recipe_layout_info[2]),
+                                "signature" | "station_inputs" => Some(t.recipe_layout_info[2]),
                                 "output_unique" => Some(t.recipe_layout_info[3]),
                                 _ => None,
                             };
@@ -3614,6 +3617,7 @@ impl RecipeView {
                         editable,
                         &mut b.param_inputs,
                         &mut b.param_invalid,
+                        self.profile.format==crate::mc_version_profile::Format::Components,
                         &mut edited,
                         &mut |ui,kind,id|{
 let (rect,_)=ui.allocate_exact_size(Vec2::splat(20.),eframe::egui::Sense::hover());
